@@ -604,3 +604,27 @@ free-text-invalid = Deze tekst bevat tekens die we niet kunnen bewaren. Typ hem 
 
 # --- free text display ---
 free-text-note-label = Uitleg:
+
+# --- contract types (lastenboek 6.7) ---
+contract-type-title = Contracttypes
+contract-type-intro = Welke soorten contract komen voor in je organisatie, bijvoorbeeld contractueel, flexi-job of student? Je kiest ze daarna per persoon in het blok “Contract”. De code kan mee in een export.
+contract-type-empty = Er zijn nog geen contracttypes. Voeg er eerst een toe.
+contract-type-add = Toevoegen
+contract-type-new-title = Nieuw contracttype
+contract-type-edit-title = Contracttype bewerken
+contract-type-code = Code
+contract-type-code-placeholder = Bijv. contractueel
+contract-type-name = Naam
+contract-type-save = Opslaan
+contract-type-cancel = Annuleren
+contract-type-edit = Bewerken
+contract-type-deactivate = Uitschakelen
+contract-type-activate = Inschakelen
+contract-type-active = Actief
+contract-type-inactive = Uitgeschakeld
+contract-type-err-code = Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens.
+contract-type-err-name = Vul een naam in van hoogstens 60 tekens.
+contract-type-err-taken = Deze code bestaat al.
+contract-type-label = Soort contract
+contract-type-none = Geen
+contract-type-inactive-option = { $name } (uitgeschakeld)

@@ -1,5 +1,5 @@
-//! "Contract" of the person panel (HR and admins): contract time per weekday and the payroll
-//! number, which stays hidden until it is asked for.
+//! "Contract" of the person panel (HR and admins): the contract type, contract time per weekday
+//! and the payroll number, which stays hidden until it is asked for.
 
 use dioxus::prelude::*;
 use uuid::Uuid;
@@ -9,7 +9,10 @@ use super::flow::{ErrorNotice, error_code, report_error};
 use super::hours_fmt::{format_duration, format_hhmm, parse_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
-use crate::api::hours::{ContractDto, person_contract, set_contract, set_payroll_number};
+use crate::api::hours::{
+    ContractDto, ContractTypeDto, contract_types, person_contract, set_contract,
+    set_payroll_number, set_person_contract_type,
+};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -50,26 +53,59 @@ fn check_payroll_number(text: &str) -> Result<Option<String>, ()> {
     Ok((!text.is_empty()).then(|| text.to_string()))
 }
 
+/// The types to choose from: the active ones and the person's own type, also when it was
+/// deactivated after it was chosen (it stays assigned and can still be replaced).
+fn options(types: &[ContractTypeDto], current: Option<Uuid>) -> Vec<ContractTypeDto> {
+    types
+        .iter()
+        .filter(|t| t.active || Some(t.id) == current)
+        .cloned()
+        .collect()
+}
+
+fn option_label(t: &ContractTypeDto) -> String {
+    if t.active {
+        t.label.clone()
+    } else {
+        fl!(
+            LANGUAGE_LOADER,
+            "contract-type-inactive-option",
+            name = t.label.as_str()
+        )
+    }
+}
+
+/// `can_set_type` is false for HR on a person they may not change: the select is shown, but off.
 #[component]
-pub fn ContractSection(person_id: Uuid) -> Element {
+pub fn ContractSection(person_id: Uuid, can_set_type: bool) -> Element {
     let loaded = use_loaded(move || person_contract(person_id));
+    let types = use_loaded(contract_types);
     rsx! {
         section { class: "st-panel-section st-stretch",
             h3 { {fl!(LANGUAGE_LOADER, "contract-title")} }
-            match loaded.get() {
-                Some(contract) => rsx! { ContractForm { person_id, contract } },
-                None if loaded.failed() => rsx! {
+            match (loaded.get(), types.get()) {
+                (Some(contract), Some(types)) => rsx! {
+                    ContractForm { person_id, contract, types, can_set_type }
+                },
+                _ if loaded.failed() || types.failed() => rsx! {
                     p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} }
                 },
-                None => rsx! { Skeleton { rows: 3 } },
+                _ => rsx! { Skeleton { rows: 3 } },
             }
         }
     }
 }
 
 #[component]
-fn ContractForm(person_id: Uuid, contract: ContractDto) -> Element {
+fn ContractForm(
+    person_id: Uuid,
+    contract: ContractDto,
+    types: Vec<ContractTypeDto>,
+    can_set_type: bool,
+) -> Element {
     let week = contract.minutes_per_weekday;
+    let current = contract.contract_type_id;
+    let options = options(&types, current);
     let mut texts = use_signal(|| week.map(format_hhmm));
     let mut payroll = use_signal(|| contract.payroll_number.clone().unwrap_or_default());
     let mut revealed = use_signal(|| false);
@@ -80,6 +116,43 @@ fn ContractForm(person_id: Uuid, contract: ContractDto) -> Element {
     let total = parse_week(&texts.read()).map(|w| w.iter().sum::<u32>());
     rsx! {
         ErrorNotice { message }
+        div { class: "st-form",
+            Field {
+                control_id: "contract-type",
+                label: fl!(LANGUAGE_LOADER, "contract-type-label"),
+                select {
+                    id: "contract-type",
+                    class: "st-input",
+                    disabled: !can_set_type,
+                    onchange: move |e| {
+                        // Chosen and saved at once, like the role and the schools above.
+                        let picked = Uuid::parse_str(&e.value()).ok();
+                        saved.set(None);
+                        if picked == current {
+                            return;
+                        }
+                        spawn(async move {
+                            match set_person_contract_type(person_id, picked).await {
+                                Ok(()) => saved.set(Some("type")),
+                                Err(e) => report_error(&e, message),
+                            }
+                        });
+                    },
+                    option { value: "", selected: current.is_none(), {fl!(LANGUAGE_LOADER, "contract-type-none")} }
+                    for t in options.iter() {
+                        option {
+                            key: "{t.id}",
+                            value: "{t.id}",
+                            selected: current == Some(t.id),
+                            {option_label(t)}
+                        }
+                    }
+                }
+            }
+            if saved() == Some("type") {
+                span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
+            }
+        }
         form {
             class: "st-form",
             novalidate: true,
@@ -218,6 +291,37 @@ mod tests {
     fn one_wrong_day_refuses_the_week() {
         assert_eq!(parse_week(&texts(["7:36", "x", "", "", "", "", ""])), None);
         assert_eq!(parse_week(&texts(["", "", "", "", "", "", "24:01"])), None);
+    }
+
+    fn dto(id: Uuid, label: &str, active: bool) -> ContractTypeDto {
+        ContractTypeDto {
+            id,
+            code: label.to_lowercase(),
+            label: label.to_string(),
+            active,
+        }
+    }
+
+    #[test]
+    fn the_list_offers_active_types_and_the_persons_own_deactivated_one() {
+        let (on, off, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let all = [
+            dto(on, "Aan", true),
+            dto(off, "Uit", false),
+            dto(gone, "Weg", false),
+        ];
+        let names = |current: Option<Uuid>| {
+            options(&all, current)
+                .iter()
+                .map(|t| t.label.clone())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(names(None), ["Aan"]);
+        assert_eq!(names(Some(on)), ["Aan"]);
+        assert_eq!(names(Some(off)), ["Aan", "Uit"]);
+        assert_eq!(names(Some(gone)), ["Aan", "Weg"]);
+        assert_eq!(option_label(&all[0]), "Aan");
+        assert_eq!(option_label(&all[1]), "Uit (uitgeschakeld)");
     }
 
     #[test]

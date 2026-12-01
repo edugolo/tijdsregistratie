@@ -2,6 +2,7 @@
 //! Instellingen.
 
 mod contract;
+mod contract_types;
 mod devices;
 mod download;
 pub mod enroll;

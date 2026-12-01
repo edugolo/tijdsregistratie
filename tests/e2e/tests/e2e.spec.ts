@@ -547,7 +547,7 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await panel.getByRole('button', { name: 'Sluiten' }).click();
 });
 
-test('7f. admin sets contract, payroll number and cost centre', async () => {
+test('7f. admin sets a contract type, contract, payroll number and cost centre', async () => {
   const { page } = admin;
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
@@ -591,6 +591,33 @@ test('7f. admin sets contract, payroll number and cost centre', async () => {
   await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
   await page.getByRole('button', { name: 'Bewerken: Basisschool Voorbeeld' }).click();
   await expect(page.getByLabel('Kostenplaats')).toHaveValue('KP-1');
+
+  // Contract types are made under Instellingen, then chosen per person in the panel.
+  await page.getByRole('button', { name: 'Contracttypes', exact: true }).click();
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await page.getByLabel('Code', { exact: true }).fill('met spatie');
+  await page.getByLabel('Naam', { exact: true }).fill('Contractueel');
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(
+    page.getByText('Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens.'),
+  ).toBeVisible();
+  await page.getByLabel('Code', { exact: true }).fill('contractueel');
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  const type = page.getByRole('listitem').filter({ hasText: 'Contractueel' });
+  await expect(type).toContainText('contractueel');
+  await expect(type).toContainText('Actief');
+  await shot(page, '23b-admin-contract-types');
+
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await panel.getByLabel('Soort contract').selectOption({ label: 'Contractueel' });
+  await expect(panel.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  // The chosen type is still selected after the panel is reopened.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
+    'Contractueel',
+  );
 });
 
 /** Yesterday in the organisation time zone as `<input type="date">` writes it. */
