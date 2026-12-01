@@ -406,6 +406,7 @@ hours-form-time = Tijdstip
 hours-form-reason = Reden
 hours-err-time-empty = Kies een tijdstip.
 hours-err-time = Dit tijdstip kan niet. Kies een tijdstip op deze dag, niet in de toekomst.
+hours-err-same-time = Dit is dezelfde tijd. Kies een andere tijd.
 hours-err-reason = Geef een reden van 3 tot 500 tekens.
 contract-title = Contract
 contract-week = Contracturen per weekdag

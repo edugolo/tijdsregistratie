@@ -12,8 +12,8 @@ use super::flow::{ErrorNotice, error_code, report_error};
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
     Coverage, Issues, MAX_RANGE_DAYS, Preset, Sign, coverage, day_label, format_deviation,
-    format_duration, open_issues, parse_clock, parse_date, preset_range, range_is_valid,
-    reason_error, sign_of, validation_range,
+    format_duration, is_same_time, open_issues, parse_clock, parse_date, preset_range,
+    range_is_valid, reason_error, sign_of, validation_range,
 };
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
@@ -1070,6 +1070,9 @@ fn CorrectionForm(
                         Ok(_) => on_done.call(()),
                         Err(e) => match error_code(&e) {
                             Some(409) => message.set(Some(fl!(LANGUAGE_LOADER, "hours-locked"))),
+                            Some(400) if is_same_time(&e) => {
+                                message.set(Some(fl!(LANGUAGE_LOADER, "hours-err-same-time")))
+                            }
                             Some(400) => message.set(Some(fl!(LANGUAGE_LOADER, "hours-err-time"))),
                             _ => report_error(&e, message),
                         },
