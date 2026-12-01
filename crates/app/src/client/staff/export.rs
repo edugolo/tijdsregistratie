@@ -16,6 +16,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
 use super::hours_fmt::{Preset, day_label, parse_date, preset_range};
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::toggle_site;
 use super::timing::{date_label, time_label, today_date};
@@ -23,7 +24,6 @@ use crate::api::export::{
     ExportBatchDto, ExportPreviewDto, ExportProblemsDto, export_file, export_history,
     export_preview, export_profiles, export_verify,
 };
-use crate::api::staff::StaffContext;
 use crate::client::Route;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -85,7 +85,7 @@ pub fn ExportTab(
     tabs: Element,
     on_open_hours: EventHandler<(Uuid, NaiveDate, NaiveDate)>,
 ) -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let today = use_hook(today_date);
     let profiles = use_loaded(export_profiles);
     let history = use_loaded(|| export_history(HISTORY_LIMIT));

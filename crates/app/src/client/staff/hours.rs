@@ -16,6 +16,7 @@ use super::hours_fmt::{
     reason_error, sign_of, validation_range,
 };
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::matches_query;
 use super::people::Confirmable;
@@ -25,7 +26,6 @@ use crate::api::hours::{
     EffectiveEventDto, PersonHoursDto, ValidationDto, correct, day_detail, hours, period_status,
     reopen_period, validate_period,
 };
-use crate::api::staff::StaffContext;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -60,7 +60,7 @@ struct Focus {
 /// `/beheer/uren`: the overview, and for HR and admins the export next to it.
 #[component]
 pub fn StaffHoursPage() -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let can_export = ctx.can_view_all_sites();
     let mut tab = use_signal(|| HoursTab::Overview);
     let mut focus = use_signal(|| None::<Focus>);
@@ -108,7 +108,7 @@ pub fn StaffHoursPage() -> Element {
 /// The period, the validation bar of a school and the hours of each person.
 #[component]
 fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let today = use_hook(today_date);
     // From the export the stretch of a problem opens, cut to what the overview shows.
     let focused = focus.map(|f| {
