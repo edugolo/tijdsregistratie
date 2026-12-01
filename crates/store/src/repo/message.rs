@@ -783,6 +783,54 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn with_both_roles_at_the_site_the_surviving_row_keeps_the_earliest_start(pool: PgPool) {
+        let k = keys();
+        let hr = mk_person(&pool, &k, "Hanna Hr").await;
+        let a = mk_person(&pool, &k, "Eva Employee").await;
+        let site_a = mk_site(&pool, &k, "School A").await;
+        // She joined as an employee before the old message (nothing guards this column, so the
+        // row simply gets the time it would have had), and became manager only after it.
+        assign(&pool, a, Role::Employee, Some(site_a)).await;
+        sqlx::query(
+            "UPDATE role_assignment SET created_at = $3 \
+             WHERE person_id = $1 AND site_id = $2 AND role = 'employee'",
+        )
+        .bind(a)
+        .bind(site_a)
+        .bind(AT() - Duration::days(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old = insert_backdated(
+            &pool,
+            &k,
+            hr,
+            Audience::Site(site_a),
+            "oud aan school A",
+            AT(),
+        )
+        .await;
+        assign(&pool, a, Role::Manager, Some(site_a)).await;
+        assert_eq!(ids(&pool, &k, a).await, [old]);
+
+        // Employee becomes manager while both rows exist: the manager row that stays takes the
+        // earlier start, so the message from before her manager row stays in her inbox.
+        let mut conn = pool.acquire().await.unwrap();
+        role::swap_role_at_site(&mut conn, a, site_a, Role::Employee, Role::Manager, None)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            role::roles_of(&pool, a).await.unwrap(),
+            [role::RoleAssignment {
+                role: Role::Manager,
+                site_id: Some(site_a)
+            }]
+        );
+        assert_eq!(ids(&pool, &k, a).await, [old]);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn inbox_shows_unread_visible_messages_oldest_first_up_to_twenty(pool: PgPool) {
         let k = keys();
         let hr = mk_person(&pool, &k, "Hanna Hr").await;

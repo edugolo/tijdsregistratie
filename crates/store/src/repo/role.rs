@@ -1,6 +1,7 @@
 //! Role assignments: employee and manager are per site, admin and hr (personeelsdienst) are
-//! organisation-wide. The `created_at` of a site role is when the person joined the site: a
-//! change between employee and manager at the same site keeps it ([`swap_role_at_site`]).
+//! organisation-wide. The `created_at` and `created_by` of a site role are when and by whom the
+//! person joined the site; a change between employee and manager at the same site keeps both
+//! ([`swap_role_at_site`]), and the role change itself is in `audit_log`.
 
 use std::str::FromStr;
 
@@ -70,10 +71,16 @@ pub async fn assign<'e>(
     Ok(done.rows_affected() > 0)
 }
 
-/// Changes the role `from` into `to` at one site in place, so the row keeps the moment the
-/// person joined the site (`created_at`): a site message from before a promotion from employee
-/// to manager (or back) still reaches them. Who ends with which role is exactly as with
-/// [`revoke`] and [`assign`]: someone who has no `from` there or `to` already gets that too.
+/// Changes the role `from` into `to` at one site in place, so the row keeps when and by whom
+/// the person joined the site (`created_at` and `created_by`): a site message from before a
+/// promotion from employee to manager (or back) still reaches them. The role change itself is
+/// not stored on the row; the caller writes it to `audit_log`. Who ends with which role is
+/// exactly as with [`revoke`] and [`assign`]: someone who has no `from` there or `to` already
+/// gets that too. With both rows, the `to` row that stays takes the earlier of the two starts,
+/// so the membership start never moves later.
+///
+/// Both roles must be employee or manager, and different: anything else is
+/// [`RepoError::InvalidValue`] and changes nothing.
 pub async fn swap_role_at_site(
     conn: &mut PgConnection,
     person_id: Uuid,
@@ -82,6 +89,10 @@ pub async fn swap_role_at_site(
     to: Role,
     by: Option<Uuid>,
 ) -> Result<()> {
+    let is_site_role = |role: Role| matches!(role, Role::Employee | Role::Manager);
+    if !is_site_role(from) || !is_site_role(to) || from == to {
+        return Err(RepoError::InvalidValue("site role swap"));
+    }
     let moved = sqlx::query(
         "UPDATE role_assignment SET role = $4 \
          WHERE person_id = $1 AND site_id = $2 AND role = $3 \
@@ -96,6 +107,21 @@ pub async fn swap_role_at_site(
     .execute(&mut *conn)
     .await?;
     if moved.rows_affected() == 0 {
+        // The person has `to` already: the row that stays takes the earlier start, then `from`
+        // goes. (Without a `from` this changes nothing and `assign` starts the membership now.)
+        sqlx::query(
+            "UPDATE role_assignment AS staying \
+             SET created_at = LEAST(staying.created_at, leaving.created_at) \
+             FROM role_assignment AS leaving \
+             WHERE staying.person_id = $1 AND staying.site_id = $2 AND staying.role = $4 \
+               AND leaving.person_id = $1 AND leaving.site_id = $2 AND leaving.role = $3",
+        )
+        .bind(person_id)
+        .bind(site_id)
+        .bind(from.as_str())
+        .bind(to.as_str())
+        .execute(&mut *conn)
+        .await?;
         revoke(&mut *conn, person_id, from, Some(site_id)).await?;
         assign(&mut *conn, person_id, to, Some(site_id), by).await?;
     }

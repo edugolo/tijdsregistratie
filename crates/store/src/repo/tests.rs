@@ -257,6 +257,45 @@ async fn site_crud_and_zone(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn only_employee_and_manager_are_swapped_at_a_site(pool: PgPool) {
+    let (k, b) = keys();
+    let s = site::create_site(&pool, &k, &site_input("A"))
+        .await
+        .unwrap();
+    let p = person::create_person(&pool, &k, &b, "Eva Employee", None)
+        .await
+        .unwrap();
+    role::assign(&pool, p.id, Role::Employee, Some(s.id), None)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    for (from, to) in [
+        (Role::Employee, Role::Hr),
+        (Role::Employee, Role::Admin),
+        (Role::Hr, Role::Manager),
+        (Role::Admin, Role::Employee),
+        (Role::Manager, Role::Manager),
+    ] {
+        assert!(
+            matches!(
+                role::swap_role_at_site(&mut conn, p.id, s.id, from, to, None).await,
+                Err(super::RepoError::InvalidValue(_))
+            ),
+            "{from:?} into {to:?} is refused"
+        );
+    }
+    drop(conn);
+    // Nothing changed.
+    assert_eq!(
+        role::roles_of(&pool, p.id).await.unwrap(),
+        vec![role::RoleAssignment {
+            role: Role::Employee,
+            site_id: Some(s.id),
+        }]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn roles_assign_revoke_duplicate(pool: PgPool) {
     let (k, b) = keys();
     let s = site::create_site(&pool, &k, &site_input("A"))
