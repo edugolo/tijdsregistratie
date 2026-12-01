@@ -199,9 +199,10 @@ pub fn validate_school(raw: &SchoolSignals) -> Result<SignalsForm, Vec<SignalFie
     }
 }
 
-/// The time from which a missing start counts, as `<input type="time">` writes it. The value is
-/// only written back when the browser commits it (`change`): clearing one segment of a time input
-/// empties its value, and writing that back would wipe the whole field.
+/// The time from which a missing start counts, as `<input type="time">` writes it. A complete
+/// time is written back as it is typed (so Enter submits what was typed) and again when the
+/// browser commits it; an empty value never is: clearing one segment of a time input empties its
+/// value, and writing that back would wipe the whole field.
 #[component]
 pub fn StartTimeInput(
     id: &'static str,
@@ -221,6 +222,12 @@ pub fn StartTimeInput(
             aria_label: aria_label.map(|l| l.to_string()),
             aria_invalid: invalid,
             aria_describedby: invalid.then(|| error_id(id)),
+            oninput: move |e| {
+                let text = e.value();
+                if !text.is_empty() {
+                    on_change.call(text);
+                }
+            },
             onchange: move |e| on_change.call(e.value()),
         }
     }
