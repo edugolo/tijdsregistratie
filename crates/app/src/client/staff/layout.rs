@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use super::flow::SIGN_IN;
 use super::load::{Skeleton, use_loaded};
 use crate::api::auth::logout;
-use crate::api::staff::{StaffContext, staff_context};
+use crate::api::staff::{StaffContext, staff_context, today_overview};
 use crate::client::Route;
 use crate::client::employee::use_org_name;
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -86,6 +86,14 @@ pub fn StaffLayout() -> Element {
         .next()
         .map(String::from)
         .unwrap_or_default();
+    // The badge on "Vandaag" counts the signals of the whole scope; reading the route makes it
+    // refresh on every navigation.
+    let router = router();
+    let overview = use_loaded(move || {
+        let _ = router.full_route_string();
+        today_overview(None)
+    });
+    let signals = overview.get().map_or(0, |o| o.signals);
     rsx! {
         document::Stylesheet { href: STAFF_CSS }
         div { class: "st-shell",
@@ -102,6 +110,12 @@ pub fn StaffLayout() -> Element {
                             class: if Some(item) == active { "st-tab st-tab-active" } else { "st-tab" },
                             "aria-current": if Some(item) == active { "page" } else { "false" },
                             {item.label()}
+                            if item == StaffNav::Today && signals > 0 {
+                                span { class: "st-tab-badge", aria_hidden: "true", "{signals}" }
+                                span { class: "st-visually-hidden",
+                                    {fl!(LANGUAGE_LOADER, "signal-badge", count = signals)}
+                                }
+                            }
                         }
                     }
                 }

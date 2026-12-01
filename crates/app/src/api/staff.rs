@@ -34,9 +34,15 @@ pub enum TodayStatusDto {
     Started(String),
     Stopped(String),
     OutOfZone(String),
-    /// The last event overall is a start on an earlier day that was never stopped; `since` is
-    /// preformatted in the organisation time zone, like `di 18/11 07:42`.
+    /// A start without a stop: the last event overall is a start on an earlier day, or today's
+    /// start is open longer than the configured time; `since` is preformatted in the organisation
+    /// time zone, like `di 18/11 07:42` or `08:00`.
     MissingStop {
+        since: String,
+    },
+    /// No start on a day with contract time while the local time is past the configured time
+    /// (a signal); `since` is that time, like `10:00`.
+    MissingStart {
         since: String,
     },
 }
@@ -67,6 +73,8 @@ pub struct TodayOverviewDto {
     pub not_started: u32,
     pub out_of_zone: u32,
     pub not_stopped: u32,
+    /// People with a signal (not stopped or no start) in this overview.
+    pub signals: u32,
     /// Not stopped, out of the zone, then not started; each group sorted by name.
     pub attention: Vec<TodayRowDto>,
     pub working_rows: Vec<TodayRowDto>,
@@ -127,6 +135,9 @@ pub struct SiteRowDto {
     pub active: bool,
     /// Payroll cost centre, set by admins.
     pub cost_centre: Option<String>,
+    /// Overrides of the signal settings; `None` means "as the organisation".
+    pub missing_start_after: Option<String>,
+    pub missing_stop_after_minutes: Option<u32>,
 }
 
 /// Validated on the server again. `id` is `None` for a new site.
@@ -140,6 +151,10 @@ pub struct SiteFormDto {
     pub radius_m: u32,
     pub break_minutes: u32,
     pub break_after_minutes: u32,
+    /// Signal overrides of the school: `missing_start_after` as `HH:MM`, the stop signal in
+    /// minutes (1 to 1440); `None` means "as the organisation".
+    pub missing_start_after: Option<String>,
+    pub missing_stop_after_minutes: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

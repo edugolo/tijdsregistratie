@@ -16,8 +16,12 @@ pub struct DayFlagsDto {
     pub out_of_zone: bool,
     /// A recorded start or stop without a location.
     pub no_location: bool,
-    /// A start without a stop on a day that is over.
+    /// A start without a stop: on a day that is over, or today once the configured time has
+    /// passed since the start (a signal).
     pub missing_stop: bool,
+    /// No start on a day with contract time while the local time is past the configured time (a
+    /// signal).
+    pub missing_start: bool,
     /// An event was replaced, added or voided by a correction.
     pub corrected: bool,
     /// The day lies in a validated period of one of the person's sites.

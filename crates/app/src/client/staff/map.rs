@@ -115,6 +115,8 @@ pub fn site_from_dto(dto: SiteRowDto) -> SiteRow {
         break_after_minutes: dto.break_after_minutes,
         active: dto.active,
         cost_centre: dto.cost_centre.unwrap_or_default(),
+        missing_start_after: dto.missing_start_after,
+        missing_stop_after_minutes: dto.missing_stop_after_minutes,
     }
 }
 
@@ -128,6 +130,8 @@ pub fn site_form_to_dto(form: SiteForm) -> SiteFormDto {
         radius_m: form.radius_m,
         break_minutes: form.break_minutes,
         break_after_minutes: form.break_after_minutes,
+        missing_start_after: form.missing_start_after,
+        missing_stop_after_minutes: form.missing_stop_after_minutes,
     }
 }
 
@@ -292,10 +296,14 @@ mod tests {
             break_minutes: 30,
             break_after_minutes: 360,
             cost_centre: None,
+            missing_start_after: Some("09:15".into()),
+            missing_stop_after_minutes: Some(600),
         });
         assert_eq!(dto.id, Some(id(3)));
         assert_eq!(dto.radius_m, 150);
         assert_eq!(dto.break_after_minutes, 360);
+        assert_eq!(dto.missing_start_after.as_deref(), Some("09:15"));
+        assert_eq!(dto.missing_stop_after_minutes, Some(600));
     }
 
     #[test]
@@ -311,10 +319,19 @@ mod tests {
             break_after_minutes: 0,
             active: false,
             cost_centre: Some("KP-7".into()),
+            missing_start_after: None,
+            missing_stop_after_minutes: Some(480),
         });
         assert!(!row.active);
         assert_eq!(row.radius_m, 100);
         assert_eq!(row.cost_centre, "KP-7");
+        assert_eq!(
+            (
+                row.missing_start_after.clone(),
+                row.missing_stop_after_minutes
+            ),
+            (None, Some(480))
+        );
     }
 
     #[test]

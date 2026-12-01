@@ -604,3 +604,31 @@ free-text-invalid = Deze tekst bevat tekens die we niet kunnen bewaren. Typ hem 
 
 # --- free text display ---
 free-text-note-label = Uitleg:
+
+# --- signals for missing registrations (Vandaag, Uren, Instellingen) ---
+signal-title = Signalen
+signal-intro = Vanaf wanneer krijgt een dag zonder start of zonder stop aandacht?
+signal-missing-start = Geen start sinds { $time }
+signal-missing-start-after = Geen start na
+signal-missing-start-hint = Iemand met contracturen die dan nog niet gestart is, krijgt aandacht.
+signal-missing-stop-after = Niet gestopt na
+signal-missing-stop-hint = Na zoveel tijd zonder stop krijgt de dag aandacht. Gebruik uren en minuten, bijvoorbeeld 12:00.
+signal-off = Uit
+signal-inherit = Zoals de organisatie
+signal-own = Zelf instellen
+signal-start-time-label = Tijdstip
+signal-stop-after-label = Uren en minuten
+signal-site-hint = Zoals de organisatie: deze school volgt de waarden bij Organisatie.
+signal-save = Bewaren
+signal-saved = Bewaard
+signal-err-start-time = Kies een tijdstip.
+signal-err-stop-after = Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.
+signal-flag-missing-start = Geen start
+signal-issue-missing-start = { $count ->
+    [one] 1 dag zonder start
+    *[other] { $count } dagen zonder start
+}
+signal-badge = { $count ->
+    [one] 1 signaal
+    *[other] { $count } signalen
+}

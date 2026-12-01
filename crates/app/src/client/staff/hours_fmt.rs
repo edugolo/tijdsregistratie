@@ -199,6 +199,7 @@ pub fn coverage(validated: &[(NaiveDate, NaiveDate)], from: NaiveDate, to: Naive
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Issues {
     pub missing_stop: u32,
+    pub missing_start: u32,
     pub out_of_zone: u32,
 }
 
@@ -206,6 +207,7 @@ pub fn open_issues(people: &[PersonHoursDto]) -> Issues {
     let mut issues = Issues::default();
     for day in people.iter().flat_map(|p| &p.days) {
         issues.missing_stop += u32::from(day.flags.missing_stop);
+        issues.missing_start += u32::from(day.flags.missing_start);
         issues.out_of_zone += u32::from(day.flags.out_of_zone);
     }
     issues
@@ -458,6 +460,7 @@ mod tests {
             deviation_minutes: 0,
             flags: DayFlagsDto {
                 missing_stop,
+                missing_start: !missing_stop && out_of_zone,
                 out_of_zone,
                 ..DayFlagsDto::default()
             },
@@ -479,6 +482,7 @@ mod tests {
             open_issues(&people),
             Issues {
                 missing_stop: 2,
+                missing_start: 1,
                 out_of_zone: 2
             }
         );

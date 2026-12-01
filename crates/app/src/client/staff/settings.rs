@@ -9,6 +9,7 @@ use super::integrations::IntegrationsSection;
 use super::load::{Skeleton, use_loaded};
 use super::map::{site_form_to_dto, site_from_dto};
 use super::profiles::ProfilesSection;
+use super::signals::SignalsCard;
 use super::sites::{SaveRequest, SitesPage};
 use super::timing::{date_label, time_label};
 use crate::api::hours::set_site_cost_centre;
@@ -94,6 +95,7 @@ pub fn StaffSettingsPage() -> Element {
                     match current {
                         Section::Organisation => rsx! {
                             OrgSettingsPage {}
+                            SignalsCard {}
                             LocationPurgeLine {}
                         },
                         Section::Sites => rsx! { SitesSection {} },

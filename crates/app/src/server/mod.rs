@@ -11,6 +11,7 @@ pub mod location_purge;
 pub mod passkey;
 pub mod session;
 pub mod setup;
+pub mod signals;
 pub mod staff;
 pub mod state;
 pub mod theme;
