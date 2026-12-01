@@ -5,18 +5,19 @@ use dioxus::prelude::*;
 use domain::EventKind;
 use uuid::Uuid;
 
-use super::env;
 use super::logic::{
     Aftermath, Destination, ZoneNotice, after_accepted, after_zone_ok, destination_for,
-    elapsed_minutes, local_text, refusal_needs_message, server_message,
+    elapsed_minutes, install_hint, local_text, refusal_needs_message, server_message,
 };
-use super::{go, use_org_name};
+use super::{env, go, use_can_prompt_install, use_org_name};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
 use crate::client::Route;
-use crate::client::components::StaffLinkVisible;
+use crate::client::components::{
+    StaffLinkVisible, install_hint_dismissed_at, store_install_hint_dismissed,
+};
 use crate::client::screens::employee::{
-    Home, LoadFailed, Loading, NoteState, OutOfZone, Stopped, Working,
+    Home, IosInstall, LoadFailed, Loading, NoteState, OutOfZone, Stopped, Working,
 };
 
 const TICK_MS: u32 = 30_000;
@@ -151,6 +152,30 @@ fn Clocking(me: Me) -> Element {
     let today = use_signal(|| None::<TodayDto>);
     let mut phase = use_signal(|| Phase::Loading);
     let mut now = use_signal(Utc::now);
+    // The install hint (E4, E7) is for a browser that is not the installed app. The device
+    // facts do not change while the page is open.
+    let standalone = use_hook(env::is_standalone);
+    let ios_safari = use_hook(env::is_ios_safari);
+    let mut can_install = use_can_prompt_install();
+    let mut dismissed_at = use_signal(install_hint_dismissed_at);
+    let mut ios_steps = use_signal(|| false);
+
+    // The primary button: the browser's install dialog where there is one, else the iPhone steps.
+    let install = move |_| {
+        if env::can_prompt_install() {
+            spawn(async move {
+                env::prompt_install().await;
+                can_install.set(env::can_prompt_install());
+            });
+        } else {
+            ios_steps.set(true);
+        }
+    };
+    let install_later = move |_| {
+        let at = Utc::now().timestamp();
+        store_install_hint_dismissed(at);
+        dismissed_at.set(Some(at));
+    };
 
     let reload = move || {
         spawn(async move {
@@ -203,6 +228,21 @@ fn Clocking(me: Me) -> Element {
         };
     };
 
+    // "Toon hoe" on the install hint (iOS Safari): the steps over the current screen, then back.
+    if ios_steps() {
+        return rsx! {
+            IosInstall { org_name, on_done: move |_| ios_steps.set(false) }
+        };
+    }
+
+    let hint = install_hint(
+        standalone,
+        can_install(),
+        ios_safari,
+        dismissed_at(),
+        now().timestamp(),
+    );
+
     match phase() {
         Phase::Loading | Phase::LoadFailed => rsx! { Loading { org_name } },
         Phase::Zone {
@@ -231,6 +271,9 @@ fn Clocking(me: Me) -> Element {
                 stopped: local_text(stopped),
                 break_minutes: day.break_minutes,
                 worked_minutes: day.worked_minutes,
+                install_hint: hint,
+                on_install: install,
+                on_install_later: install_later,
             }
         },
         Phase::Ready {
@@ -247,6 +290,10 @@ fn Clocking(me: Me) -> Element {
                     notice,
                     failed,
                     busy,
+                    // Not while a tap is being processed.
+                    install_hint: hint.filter(|_| !busy),
+                    on_install: install,
+                    on_install_later: install_later,
                     on_start: move |_| tap(EventKind::Start),
                 }
             },

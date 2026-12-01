@@ -125,10 +125,10 @@ Employee (mobile first):
 | E1b | Zet de app op je iPhone | 3 illustrated steps; shown in Safari when not installed |
 | E2 | Maak je sleutel aan | passkey registration |
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
-| E4 | Startscherm | greeting, site chip, START, optional message card |
+| E4 | Startscherm | greeting, site chip, START, optional install hint and message card |
 | E5 | Bezig | "Gestart om …", elapsed time, STOP |
 | E6 | Niet op school | warning after an out-of-zone registration; never blocks |
-| E7 | Gestopt | day summary |
+| E7 | Gestopt | day summary; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
 
 Manager (laptop and mobile):
@@ -181,4 +181,8 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
 
 - Standalone display, brand colour as theme colour, maskable icon.
 - Install guidance is part of enrollment (E1/E1b), not a separate help page.
+- People who skip it get the offer again on E4 and E7 as a compact, dismissible card (Android with an
+  install prompt: "Installeer de app"; iOS Safari: "Toon hoe" opens E1b). Only when the app is not
+  installed; never on E5 or while a tap is being processed. "Niet nu" hides it for 30 days on that
+  device (`localStorage`).
 - Opening the installed app goes straight to E4/E5 when the session is valid.

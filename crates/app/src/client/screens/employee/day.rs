@@ -2,9 +2,10 @@ use dioxus::prelude::*;
 use domain::{FREE_TEXT_MAX_CHARS, FreeTextError, check_free_text};
 
 use crate::client::components::{
-    ActionKind, DaySummaryCard, Icon, MainActionButton, NoticeCard, PrimaryButton, Screen,
-    SecondaryButton, StatusChip, Tone,
+    ActionKind, DaySummaryCard, Icon, InstallHintCard, MainActionButton, NoticeCard, PrimaryButton,
+    Screen, SecondaryButton, StatusChip, Tone,
 };
+use crate::client::employee::InstallHint;
 use crate::client::i18n::{LANGUAGE_LOADER, break_rule_note, format_duration};
 use i18n_embed_fl::fl;
 
@@ -29,7 +30,7 @@ fn Feedback(notice: Option<String>, failed: bool, on_retry: EventHandler<()>) ->
     }
 }
 
-/// E4: greeting, site chip, START, optional message.
+/// E4: greeting, site chip, START, optional message, optional install hint.
 #[component]
 pub fn Home(
     org_name: String,
@@ -39,6 +40,9 @@ pub fn Home(
     #[props(default)] notice: Option<String>,
     #[props(default)] failed: bool,
     busy: bool,
+    #[props(default)] install_hint: Option<InstallHint>,
+    #[props(default)] on_install: EventHandler<()>,
+    #[props(default)] on_install_later: EventHandler<()>,
     on_start: EventHandler<()>,
 ) -> Element {
     rsx! {
@@ -50,6 +54,9 @@ pub fn Home(
             MainActionButton { kind: ActionKind::Start, busy, onclick: move |_| on_start.call(()) }
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
             Feedback { notice, failed, on_retry: on_start }
+            if let Some(hint) = install_hint {
+                InstallHintCard { hint, on_install, on_install_later }
+            }
             div { class: "spacer" }
             if let Some(message) = message {
                 NoticeCard { icon: "message-square",
@@ -199,7 +206,7 @@ fn free_text_hint(error: FreeTextError) -> String {
     }
 }
 
-/// E7: day summary after STOP.
+/// E7: day summary after STOP, with the optional install hint.
 #[component]
 pub fn Stopped(
     org_name: String,
@@ -208,6 +215,9 @@ pub fn Stopped(
     stopped: String,
     break_minutes: u32,
     worked_minutes: u32,
+    #[props(default)] install_hint: Option<InstallHint>,
+    #[props(default)] on_install: EventHandler<()>,
+    #[props(default)] on_install_later: EventHandler<()>,
 ) -> Element {
     let title = fl!(LANGUAGE_LOADER, "stopped-title", time = stopped.as_str());
     rsx! {
@@ -215,6 +225,9 @@ pub fn Stopped(
             div { class: "icon-tile ok", Icon { name: "check", size: 36 } }
             h1 { {title} }
             DaySummaryCard { started, stopped, break_minutes, worked_minutes }
+            if let Some(hint) = install_hint {
+                InstallHintCard { hint, on_install, on_install_later }
+            }
             div { class: "spacer" }
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "stopped-bye")} }
         }

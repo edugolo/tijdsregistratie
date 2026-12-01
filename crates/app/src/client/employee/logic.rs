@@ -91,6 +91,45 @@ pub fn ios_steps_offered(ios_safari: bool, standalone: bool) -> bool {
     ios_safari && !standalone
 }
 
+/// How the home screens help someone who skipped the install button at enrollment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallHint {
+    /// The browser has an install prompt (Android Chrome and similar): one button.
+    Prompt,
+    /// iOS Safari has no prompt: the steps of E1b.
+    IosSteps,
+}
+
+/// Days that "Niet nu" keeps the install hint away.
+const INSTALL_HINT_DISMISSED_DAYS: i64 = 30;
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+
+/// The install hint for the Home and Stopped screens. `None` when the app is installed, the
+/// browser offers no way to install (desktop Firefox and the like), or the hint was dismissed
+/// in the last 30 days. Times are unix seconds.
+pub fn install_hint(
+    standalone: bool,
+    can_prompt: bool,
+    ios_safari: bool,
+    dismissed_at: Option<i64>,
+    now: i64,
+) -> Option<InstallHint> {
+    if standalone {
+        return None;
+    }
+    // A dismissal in the future (clock changed) also counts as recent.
+    let recently_dismissed = dismissed_at
+        .is_some_and(|at| now.saturating_sub(at) < INSTALL_HINT_DISMISSED_DAYS * SECONDS_PER_DAY);
+    if recently_dismissed {
+        return None;
+    }
+    match (can_prompt, ios_safari) {
+        (true, _) => Some(InstallHint::Prompt),
+        (false, true) => Some(InstallHint::IosSteps),
+        (false, false) => None,
+    }
+}
+
 /// The location explanation is shown to people who clock, and only when the browser has not
 /// been given permission yet.
 pub fn needs_location_step(destination: Destination, permission_granted: bool) -> bool {
@@ -274,6 +313,70 @@ mod tests {
         assert!(ios_steps_offered(true, false));
         assert!(!ios_steps_offered(true, true));
         assert!(!ios_steps_offered(false, false));
+    }
+
+    const DAY: i64 = 24 * 60 * 60;
+    const NOW: i64 = 1_764_547_200;
+
+    #[test]
+    fn installed_app_gets_no_install_hint() {
+        assert_eq!(install_hint(true, true, true, None, NOW), None);
+        assert_eq!(install_hint(true, false, false, None, NOW), None);
+    }
+
+    #[test]
+    fn install_prompt_offers_the_button() {
+        assert_eq!(
+            install_hint(false, true, false, None, NOW),
+            Some(InstallHint::Prompt)
+        );
+    }
+
+    #[test]
+    fn ios_safari_gets_the_steps() {
+        assert_eq!(
+            install_hint(false, false, true, None, NOW),
+            Some(InstallHint::IosSteps)
+        );
+    }
+
+    #[test]
+    fn other_browsers_get_no_install_hint() {
+        assert_eq!(install_hint(false, false, false, None, NOW), None);
+    }
+
+    #[test]
+    fn recent_dismissal_hides_the_hint() {
+        assert_eq!(
+            install_hint(false, true, false, Some(NOW - 10 * DAY), NOW),
+            None
+        );
+        assert_eq!(
+            install_hint(false, false, true, Some(NOW - 10 * DAY), NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn old_dismissal_shows_the_hint_again() {
+        assert_eq!(
+            install_hint(false, true, false, Some(NOW - 31 * DAY), NOW),
+            Some(InstallHint::Prompt)
+        );
+        // Thirty days exactly is over.
+        assert_eq!(
+            install_hint(false, false, true, Some(NOW - 30 * DAY), NOW),
+            Some(InstallHint::IosSteps)
+        );
+    }
+
+    #[test]
+    fn install_prompt_wins_over_ios_steps() {
+        // Cannot happen on a real device; the button is the shortest path.
+        assert_eq!(
+            install_hint(false, true, true, None, NOW),
+            Some(InstallHint::Prompt)
+        );
     }
 
     #[test]

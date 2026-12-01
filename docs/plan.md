@@ -188,6 +188,8 @@ Goal: a leaked database dump or backup, or an SQL-injection read, yields no usab
 - Service worker: cache app shell + WASM; network-first for server functions.
 - Android: Chrome installs a WebAPK; capture `beforeinstallprompt` → own "Installeer de app" button.
 - iOS: no install prompt; detect Safari + not standalone → 3-step "Deel → Zet op beginscherm" screen.
+- After enrollment the offer returns on E4 and E7 as a dismissible hint when the app is not installed
+  and the browser can install (captured prompt, or iOS Safari); "Niet nu" hides it for 30 days per device.
 - Offline clocking: action queued in IndexedDB with client timestamp + location, sent on reconnect;
   UI shows "Bewaard, wordt verstuurd".
 - **Passkeys are bound to the domain (RP ID).** The domain must be final before real enrollment;

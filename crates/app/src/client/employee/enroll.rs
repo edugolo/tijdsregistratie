@@ -8,7 +8,7 @@ use super::logic::{
     Destination, EnrollStep, code_error_message, destination_for, first_step, ios_steps_offered,
     needs_location_step, passkey_message, server_error_message, token_from_hash,
 };
-use super::{go, use_org_name};
+use super::{go, use_can_prompt_install, use_org_name};
 use crate::api::auth::{
     EnrollmentInfo, Me, begin_registration, begin_registration_with_code, enrollment_code_info,
     enrollment_info, finish_registration,
@@ -57,26 +57,13 @@ pub fn EnrollPage() -> Element {
     });
     let mut step = use_signal(|| first_step(env::is_standalone()));
     let mut destination = use_signal(|| Destination::Home);
-    let mut can_install = use_signal(|| false);
+    let can_install = use_can_prompt_install();
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     // A typed code the server accepted, with what it may tell about it.
     let mut typed = use_signal(|| None::<(String, EnrollmentInfo)>);
     let mut code_busy = use_signal(|| false);
     let mut code_error = use_signal(|| None::<String>);
-
-    // The install prompt event can arrive a moment after the page has loaded.
-    use_effect(move || {
-        spawn(async move {
-            for _ in 0..20 {
-                if env::can_prompt_install() {
-                    can_install.set(true);
-                    break;
-                }
-                env::sleep_ms(500).await;
-            }
-        });
-    });
 
     let (credential, loaded) = if let Some((code, info)) = typed() {
         (Credential::Code(code), info)
