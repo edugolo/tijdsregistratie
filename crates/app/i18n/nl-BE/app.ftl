@@ -187,7 +187,6 @@ today-working-title = Aan het werk ({ $count })
 people-no-device-hint = Nog geen toestel. Laat { $name } de QR-code scannen.
 enroll-countdown = Nog { $time } geldig
 enroll-for = Toestel koppelen voor { $name }
-home-message = Bericht van { $from }: { $text }
 
 # Staff screens
 more-others = { $count ->
@@ -604,3 +603,12 @@ free-text-invalid = Deze tekst bevat tekens die we niet kunnen bewaren. Typ hem 
 
 # --- free text display ---
 free-text-note-label = Uitleg:
+
+# --- internal messages: the cards on the employee day screens ---
+msg-from-at = { $name }, { $date } om { $time }
+msg-new-count = { $count ->
+    [one] Je hebt 1 nieuw bericht
+    *[other] Je hebt { $count } nieuwe berichten
+}
+msg-read = Gelezen
+msg-read-of = Gelezen: bericht van { $name }

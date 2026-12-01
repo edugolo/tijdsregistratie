@@ -2,6 +2,8 @@
 //! inert stand-ins, which are never reached because effects and event handlers only run in the
 //! browser.
 
+use dioxus::prelude::*;
+
 use crate::api::clock::FixDto;
 
 /// Why a passkey ceremony did not complete.
@@ -75,6 +77,17 @@ mod imp {
         geolocation::permission_granted().await
     }
 
+    pub fn init_foreground_listener() {
+        platform::on_visible(|| {
+            let mut count = super::FOREGROUND.signal();
+            count += 1;
+        });
+    }
+
+    pub fn foreground() -> u32 {
+        super::FOREGROUND()
+    }
+
     fn map_error(error: webauthn::WebauthnClientError) -> PasskeyError {
         match error {
             webauthn::WebauthnClientError::NotAllowed => PasskeyError::Cancelled,
@@ -139,6 +152,12 @@ mod imp {
         false
     }
 
+    pub fn init_foreground_listener() {}
+
+    pub fn foreground() -> u32 {
+        0
+    }
+
     pub async fn create_passkey(
         _options: CreationChallengeResponse,
     ) -> Result<RegisterPublicKeyCredential, PasskeyError> {
@@ -151,5 +170,10 @@ mod imp {
         Err(PasskeyError::Unsupported)
     }
 }
+
+/// How often the app came back to the foreground since it started. Effects that read it run
+/// again every time, so they can reload what may have changed meanwhile.
+#[cfg(feature = "web")]
+static FOREGROUND: GlobalSignal<u32> = Signal::global(|| 0);
 
 pub use imp::*;

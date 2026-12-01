@@ -7,17 +7,21 @@ use uuid::Uuid;
 
 use super::env;
 use super::logic::{
-    Aftermath, Destination, ZoneNotice, after_accepted, after_zone_ok, destination_for,
-    elapsed_minutes, local_text, refusal_needs_message, server_message,
+    Aftermath, Cards, Destination, ZoneNotice, after_accepted, after_zone_ok, destination_for,
+    elapsed_minutes, local_text, message_cards, refusal_needs_message, server_message,
 };
 use super::{go, use_org_name};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
+use crate::api::messages::{InboxMessageDto, mark_messages_read, my_unread_messages};
 use crate::client::Route;
 use crate::client::components::StaffLinkVisible;
+use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::screens::employee::{
-    Home, LoadFailed, Loading, NoteState, OutOfZone, Stopped, Working,
+    Home, LoadFailed, Loading, Message, MessageList, NoteState, OutOfZone, Stopped, Working,
 };
+use crate::client::staff::timing::{date_label, set_org_timezone, time_label};
+use i18n_embed_fl::fl;
 
 const TICK_MS: u32 = 30_000;
 const FIX_TIMEOUT_MS: u32 = 10_000;
@@ -100,6 +104,61 @@ impl Phase {
     }
 }
 
+/// The unread messages of the day screens. Only the newest load may write them: a slow answer
+/// must not bring back a card that was marked read meanwhile.
+#[derive(Clone, Copy)]
+struct Inbox {
+    list: Signal<Vec<InboxMessageDto>>,
+    loads: Signal<u32>,
+}
+
+impl Inbox {
+    /// Loads again. Messages never hold up the clock screen: a failed load changes nothing.
+    async fn load(mut self) {
+        self.loads += 1;
+        let ticket = *self.loads.peek();
+        if let Ok(list) = my_unread_messages().await
+            && *self.loads.peek() == ticket
+        {
+            self.list.set(list);
+        }
+    }
+
+    /// Marks one message read. Its card goes away once the server confirmed; `false` when that
+    /// failed, so the card stays and says so.
+    async fn read(mut self, id: Uuid) -> bool {
+        match mark_messages_read(vec![id]).await {
+            Ok(()) => {
+                self.loads += 1;
+                self.list.write().retain(|m| m.id != id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// The card of an unread message: who wrote it and when, in the organisation time zone.
+fn card(m: &InboxMessageDto) -> Message {
+    Message {
+        id: m.id,
+        from: m.author_first_name.clone(),
+        at: fl!(
+            LANGUAGE_LOADER,
+            "msg-from-at",
+            name = m.author_first_name.as_str(),
+            date = date_label(m.created_at),
+            time = time_label(m.created_at)
+        ),
+        text: m.body.clone(),
+    }
+}
+
+/// Which message cards the day screens show now.
+fn cards(inbox: &Inbox) -> Cards<InboxMessageDto> {
+    message_cards(&inbox.list.read())
+}
+
 /// Reloads the own day. Returns false when that failed.
 async fn load(mut today: Signal<Option<TodayDto>>) -> bool {
     match my_today().await {
@@ -151,14 +210,26 @@ fn Clocking(me: Me) -> Element {
     let today = use_signal(|| None::<TodayDto>);
     let mut phase = use_signal(|| Phase::Loading);
     let mut now = use_signal(Utc::now);
+    let inbox = Inbox {
+        list: use_signal(Vec::new),
+        loads: use_signal(|| 0u32),
+    };
+    let mut reading = use_signal(|| None::<Uuid>);
+    let mut read_failed = use_signal(|| None::<Uuid>);
+    // The message cards show their times in the organisation time zone, like the staff pages.
+    let timezone = me.timezone.clone();
+    use_effect(move || set_org_timezone(&timezone));
 
     let reload = move || {
+        let inbox = inbox;
         spawn(async move {
             phase.set(if load(today).await {
                 Phase::idle()
             } else {
                 Phase::LoadFailed
             });
+            // Only now: messages never delay the day state.
+            inbox.load().await;
         });
     };
 
@@ -172,6 +243,14 @@ fn Clocking(me: Me) -> Element {
         });
     });
 
+    // Back from the background: a manager may have sent something meanwhile. The first run only
+    // subscribes; the day load brings the first messages.
+    use_effect(move || {
+        if env::foreground() > 0 && today.peek().is_some() {
+            spawn(async move { inbox.load().await });
+        }
+    });
+
     let mut tap = move |kind: EventKind| {
         if matches!(phase(), Phase::Ready { busy: true, .. }) {
             return;
@@ -181,6 +260,19 @@ fn Clocking(me: Me) -> Element {
             let fix = env::current_fix(FIX_TIMEOUT_MS).await;
             let result = clock(kind, fix, Some(Utc::now())).await;
             phase.set(settle(kind, result, today).await);
+            // After every registration, so a message that came in while working shows.
+            inbox.load().await;
+        });
+    };
+
+    let mut read = move |id: Uuid| {
+        reading.set(Some(id));
+        read_failed.set(None);
+        spawn(async move {
+            if !inbox.read(id).await {
+                read_failed.set(Some(id));
+            }
+            reading.set(None);
         });
     };
 
@@ -193,6 +285,17 @@ fn Clocking(me: Me) -> Element {
             };
             set_note(phase, state);
         });
+    };
+
+    let shown = cards(&inbox);
+    let messages = rsx! {
+        MessageList {
+            messages: shown.shown.iter().map(card).collect(),
+            more: shown.more,
+            reading: reading(),
+            failed: read_failed(),
+            on_read: EventHandler::new(move |id: Uuid| read(id)),
+        }
     };
 
     let person_name = me.first_name;
@@ -231,6 +334,7 @@ fn Clocking(me: Me) -> Element {
                 stopped: local_text(stopped),
                 break_minutes: day.break_minutes,
                 worked_minutes: day.worked_minutes,
+                messages,
             }
         },
         Phase::Ready {
@@ -243,7 +347,7 @@ fn Clocking(me: Me) -> Element {
                     org_name,
                     person_name,
                     site_name: day.site_name,
-                    message: None,
+                    messages,
                     notice,
                     failed,
                     busy,
@@ -258,6 +362,7 @@ fn Clocking(me: Me) -> Element {
                     elapsed_minutes: day.started_at.map_or(0, |s| elapsed_minutes(s, now())),
                     break_rule_minutes: day.break_rule_minutes,
                     break_after_minutes: day.break_after_minutes,
+                    messages,
                     notice,
                     failed,
                     busy,

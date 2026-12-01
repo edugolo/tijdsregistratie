@@ -1,11 +1,12 @@
 //! Dev-only preview of every employee screen with fake data.
 
 use dioxus::prelude::*;
+use uuid::Uuid;
 
 use super::components::{StatusChip, Tone};
 use super::screens::employee::{
-    CreateKey, Home, IosInstall, LocationExplain, Login, Message, OutOfZone, Stopped, Welcome,
-    Working,
+    CreateKey, Home, IosInstall, LocationExplain, Login, Message, MessageList, OutOfZone, Stopped,
+    Welcome, Working,
 };
 use crate::client::i18n::{LANGUAGE_LOADER, format_time};
 use i18n_embed_fl::fl;
@@ -27,8 +28,18 @@ fn person() -> String {
 }
 
 /// Screen ids accepted by `/preview/:screen`.
-const SCREENS: [&str; 10] = [
-    "e1", "e1b", "e2", "e3", "e4", "e4busy", "e5", "e6", "e7", "e8",
+const SCREENS: [&str; 11] = [
+    "e1",
+    "e1b",
+    "e2",
+    "e3",
+    "e4",
+    "e4busy",
+    "e4messages",
+    "e5",
+    "e6",
+    "e7",
+    "e8",
 ];
 
 /// A validated screen id. A fallible type is needed as route parameter: the router derive emits
@@ -54,6 +65,32 @@ impl std::fmt::Display for ScreenId {
     }
 }
 
+/// The message cards of the preview: `(who, when, text)` per unread message.
+fn messages(unread: &[(&str, &str, &str)], more: Option<usize>) -> Element {
+    rsx! {
+        MessageList {
+            messages: unread
+                .iter()
+                .map(|(from, at, text)| Message {
+                    id: Uuid::new_v4(),
+                    from: from.to_string(),
+                    at: at.to_string(),
+                    text: text.to_string(),
+                })
+                .collect(),
+            more,
+            failed: None,
+            on_read: EventHandler::new(|_: Uuid| {}),
+        }
+    }
+}
+
+const FIRST_MESSAGE: (&str, &str, &str) = (
+    "Els",
+    "Els, di 10 mrt om 08:00",
+    "Morgen speelpleinwerking om 9 uur.\nTot dan!",
+);
+
 fn screen(id: &str) -> Element {
     let started = format_time(7, 42);
     match id {
@@ -72,19 +109,44 @@ fn screen(id: &str) -> Element {
                 site_name: Some(SITE.to_string()),
                 notice: None,
                 failed: false,
-                message: Some(Message { from: "Els".to_string(), text: "morgen start om 8u.".to_string() }),
+                messages: if id == "e4busy" {
+                    messages(&[], None)
+                } else {
+                    messages(&[FIRST_MESSAGE], None)
+                },
                 busy: id == "e4busy",
                 on_start: noop(),
             }
         },
+        "e4messages" => rsx! {
+            Home {
+                org_name: org(),
+                person_name: person(),
+                site_name: Some(SITE.to_string()),
+                notice: None,
+                failed: false,
+                messages: messages(
+                    &[
+                        FIRST_MESSAGE,
+                        ("Els", "Els, di 10 mrt om 07:30", "Vergeet je badge niet."),
+                        ("Beheerder", "Beheerder, ma 9 mrt om 16:12", "Wie morgen aanwezig is op de vergadering, meldt zich aan bij Els."),
+                        ("Els", "Els, ma 9 mrt om 09:05", "Bedankt voor gisteren."),
+                        ("Els", "Els, vr 6 mrt om 14:40", "Volgende week starten we om 8u."),
+                    ],
+                    Some(5),
+                ),
+                busy: false,
+                on_start: noop(),
+            }
+        },
         "e5" => {
-            rsx! { Working { org_name: org(), person_name: person(), started_time: started, elapsed_minutes: 135, break_rule_minutes: 30, break_after_minutes: 360, notice: None, failed: false, busy: false, on_stop: noop() } }
+            rsx! { Working { org_name: org(), person_name: person(), started_time: started, elapsed_minutes: 135, break_rule_minutes: 30, break_after_minutes: 360, messages: messages(&[FIRST_MESSAGE], None), notice: None, failed: false, busy: false, on_stop: noop() } }
         }
         "e6" => {
             rsx! { OutOfZone { org_name: org(), person_name: person(), saved_time: started, on_note: Some(EventHandler::new(|_: String| {})), on_ok: noop() } }
         }
         "e7" => {
-            rsx! { Stopped { org_name: org(), person_name: person(), started, stopped: format_time(15, 30), break_minutes: 30, worked_minutes: 438 } }
+            rsx! { Stopped { org_name: org(), person_name: person(), started, stopped: format_time(15, 30), break_minutes: 30, worked_minutes: 438, messages: messages(&[FIRST_MESSAGE], None) } }
         }
         "e8" => rsx! { Login { org_name: org(), busy: false, error: None, on_login: noop() } },
         _ => rsx! { p { "Unknown screen" } },

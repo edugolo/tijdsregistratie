@@ -125,10 +125,10 @@ Employee (mobile first):
 | E1b | Zet de app op je iPhone | 3 illustrated steps; shown in Safari when not installed |
 | E2 | Maak je sleutel aan | passkey registration |
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
-| E4 | Startscherm | greeting, site chip, START, optional message card |
-| E5 | Bezig | "Gestart om …", elapsed time, STOP |
+| E4 | Startscherm | greeting, site chip, START, unread messages as notice cards with "Gelezen" |
+| E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
 | E6 | Niet op school | warning after an out-of-zone registration; never blocks |
-| E7 | Gestopt | day summary |
+| E7 | Gestopt | day summary, unread messages |
 | E8 | Aanmelden | only when the session expired; one button |
 
 Manager (laptop and mobile):

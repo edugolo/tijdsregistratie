@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 use domain::{FREE_TEXT_MAX_CHARS, FreeTextError, check_free_text};
+use uuid::Uuid;
 
 use crate::client::components::{
     ActionKind, DaySummaryCard, Icon, MainActionButton, NoticeCard, PrimaryButton, Screen,
@@ -8,11 +9,90 @@ use crate::client::components::{
 use crate::client::i18n::{LANGUAGE_LOADER, break_rule_note, format_duration};
 use i18n_embed_fl::fl;
 
-/// A message from the manager, shown unobtrusively on the home screen.
+/// An unread message on a day screen. `at` is "Els, di 10 mrt om 08:00" in the organisation
+/// time zone; `text` is what the author typed, shown as it is.
 #[derive(Clone, PartialEq)]
 pub struct Message {
+    pub id: Uuid,
     pub from: String,
+    pub at: String,
     pub text: String,
+}
+
+/// The unread messages under a day screen: at most [`MESSAGES_SHOWN`] cards, oldest first, and
+/// above them how many are new when more are waiting. They stand below the START or STOP button
+/// and never hold up a registration.
+#[component]
+pub fn MessageList(
+    messages: Vec<Message>,
+    /// How many messages are new in total, only when more than the cards shown are waiting.
+    #[props(default)]
+    more: Option<usize>,
+    /// The message whose "Gelezen" is on its way to the server.
+    #[props(default)]
+    reading: Option<Uuid>,
+    /// The message whose "Gelezen" failed: its card stays and says so.
+    #[props(default)]
+    failed: Option<Uuid>,
+    on_read: EventHandler<Uuid>,
+) -> Element {
+    rsx! {
+        div { class: "messages",
+            if let Some(total) = more {
+                p { class: "text-sub", role: "status",
+                    {fl!(LANGUAGE_LOADER, "msg-new-count", count = total)}
+                }
+            }
+            for message in messages {
+                {
+                    let id = message.id;
+                    rsx! {
+                        MessageCard {
+                            key: "{id}",
+                            message,
+                            busy: reading == Some(id),
+                            failed: failed == Some(id),
+                            on_read,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One message in the look of a notice card: who wrote it and when, the text itself, and
+/// "Gelezen", which removes the card once the server confirmed.
+#[component]
+fn MessageCard(message: Message, busy: bool, failed: bool, on_read: EventHandler<Uuid>) -> Element {
+    let Message { id, from, at, text } = message;
+    rsx! {
+        div { class: "notice-card message", role: "note",
+            Icon { name: "message-square", size: 18 }
+            div { class: "message-content",
+                div { class: "message-head",
+                    span { class: "text-sub", {at} }
+                    button {
+                        class: "btn-read",
+                        r#type: "button",
+                        disabled: busy,
+                        "aria-busy": "{busy}",
+                        aria_label: fl!(LANGUAGE_LOADER, "msg-read-of", name = from.as_str()),
+                        onclick: move |_| on_read.call(id),
+                        {fl!(LANGUAGE_LOADER, "msg-read")}
+                    }
+                }
+                // What the author typed, as text: never HTML, with its line breaks.
+                p { class: "message-text", bdi { dir: "auto", {text} } }
+                if failed {
+                    p { class: "message-error", role: "alert",
+                        Icon { name: "alert-triangle", size: 16 }
+                        {fl!(LANGUAGE_LOADER, "error-generic")}
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Inline feedback under the main button: a server message and/or a failed attempt with a retry.
@@ -29,13 +109,13 @@ fn Feedback(notice: Option<String>, failed: bool, on_retry: EventHandler<()>) ->
     }
 }
 
-/// E4: greeting, site chip, START, optional message.
+/// E4: greeting, site chip, START, then the unread messages.
 #[component]
 pub fn Home(
     org_name: String,
     person_name: String,
     site_name: Option<String>,
-    message: Option<Message>,
+    messages: Element,
     #[props(default)] notice: Option<String>,
     #[props(default)] failed: bool,
     busy: bool,
@@ -51,11 +131,7 @@ pub fn Home(
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
             Feedback { notice, failed, on_retry: on_start }
             div { class: "spacer" }
-            if let Some(message) = message {
-                NoticeCard { icon: "message-square",
-                    {fl!(LANGUAGE_LOADER, "home-message", from = message.from.as_str(), text = message.text.as_str())}
-                }
-            }
+            {messages}
         }
     }
 }
@@ -69,6 +145,7 @@ pub fn Working(
     elapsed_minutes: u32,
     break_rule_minutes: u32,
     break_after_minutes: u32,
+    messages: Element,
     #[props(default)] notice: Option<String>,
     #[props(default)] failed: bool,
     busy: bool,
@@ -91,6 +168,7 @@ pub fn Working(
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "working-stop-hint")} }
             Feedback { notice, failed, on_retry: on_stop }
             div { class: "spacer" }
+            {messages}
             if let Some(note) = break_rule_note(break_rule_minutes, break_after_minutes) {
                 p { class: "text-sub text-small", {note} }
             }
@@ -208,6 +286,7 @@ pub fn Stopped(
     stopped: String,
     break_minutes: u32,
     worked_minutes: u32,
+    messages: Element,
 ) -> Element {
     let title = fl!(LANGUAGE_LOADER, "stopped-title", time = stopped.as_str());
     rsx! {
@@ -216,6 +295,7 @@ pub fn Stopped(
             h1 { {title} }
             DaySummaryCard { started, stopped, break_minutes, worked_minutes }
             div { class: "spacer" }
+            {messages}
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "stopped-bye")} }
         }
     }

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use dioxus::core::Runtime;
 use js_sys::{Function, Reflect};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -108,6 +109,36 @@ pub fn vibrate(ms: u32) {
     }
 }
 
+/// Whether the page is on screen, from what `document.visibilityState` says. Hidden, prerendered
+/// and anything unknown count as "not on screen".
+pub fn page_is_visible(visibility_state: Option<&str>) -> bool {
+    visibility_state == Some("visible")
+}
+
+/// Calls `on_visible` whenever the page becomes visible again (the app returns to the
+/// foreground). Call it once, early, from inside the Dioxus runtime: the callback then runs
+/// there too, through `Runtime::wrap_closure`. Listens for as long as the page lives.
+pub fn on_visible(on_visible: impl Fn() + 'static) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let page = document.clone();
+    let on_change = Runtime::wrap_closure(move |_: web_sys::Event| {
+        let state: String = Reflect::get(page.as_ref(), &"visibilityState".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        if page_is_visible(Some(state.as_str())) {
+            on_visible();
+        }
+    });
+    let handler = Closure::<dyn FnMut(web_sys::Event)>::new(on_change);
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", handler.as_ref().unchecked_ref());
+    // Lives for the whole page.
+    handler.forget();
+}
+
 thread_local! {
     /// The deferred `beforeinstallprompt` event, once captured.
     static INSTALL_EVENT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
@@ -198,5 +229,13 @@ mod tests {
         assert_eq!(platform_from_user_agent(mac, 0), Platform::Other);
         assert_eq!(platform_from_user_agent(linux, 0), Platform::Other);
         assert_eq!(platform_from_user_agent("", 0), Platform::Other);
+    }
+
+    #[test]
+    fn only_a_visible_page_is_on_screen() {
+        assert!(page_is_visible(Some("visible")));
+        assert!(!page_is_visible(Some("hidden")));
+        assert!(!page_is_visible(Some("prerender")));
+        assert!(!page_is_visible(None));
     }
 }

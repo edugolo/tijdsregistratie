@@ -60,6 +60,7 @@ const THEME_CSS: &str = "/theme.css";
 #[component]
 pub fn App() -> Element {
     use_hook(employee::init_install_prompt);
+    use_hook(employee::init_foreground_listener);
     employee::provide_branding();
     use_hook(components::apply_stored_appearance);
     rsx! {

@@ -145,6 +145,28 @@ pub fn code_error_message(error: &ServerFnError) -> String {
     }
 }
 
+/// The most unread message cards one day screen shows.
+pub const MESSAGES_SHOWN: usize = 3;
+
+/// The message cards of a day screen and the line above them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cards<T> {
+    /// The oldest unread messages, at most [`MESSAGES_SHOWN`].
+    pub shown: Vec<T>,
+    /// How many new messages there are in total, only when more than [`MESSAGES_SHOWN`] wait.
+    pub more: Option<usize>,
+}
+
+/// Which unread messages the day screens show as cards, and whether the line "Je hebt N nieuwe
+/// berichten" is needed above them. The inbox comes oldest first.
+pub fn message_cards<T: Clone>(unread: &[T]) -> Cards<T> {
+    let (shown, waiting) = unread.split_at(unread.len().min(MESSAGES_SHOWN));
+    Cards {
+        shown: shown.to_vec(),
+        more: (!waiting.is_empty()).then_some(unread.len()),
+    }
+}
+
 /// What the home screen shows after the server accepted a tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aftermath {
@@ -376,5 +398,32 @@ mod tests {
         assert!(!refusal_needs_message(EventKind::Start, EventKind::Stop));
         // Blocked start: START is still next.
         assert!(refusal_needs_message(EventKind::Start, EventKind::Start));
+    }
+
+    #[test]
+    fn up_to_three_message_cards_show_without_a_count_line() {
+        let cards = message_cards(&["a", "b", "c"]);
+        assert_eq!(cards.shown, ["a", "b", "c"]);
+        assert_eq!(cards.more, None);
+        assert!(message_cards::<&str>(&[]).shown.is_empty());
+        assert_eq!(
+            message_cards(&["a"]).shown,
+            ["a"],
+            "the oldest come first, in the order of the inbox"
+        );
+    }
+
+    #[test]
+    fn more_than_three_messages_show_three_cards_and_the_total() {
+        let cards = message_cards(&["a", "b", "c", "d", "e"]);
+        assert_eq!(cards.shown, ["a", "b", "c"]);
+        assert_eq!(cards.more, Some(5));
+        // One read: the next card takes its place and the line counts what is left.
+        let cards = message_cards(&["b", "c", "d", "e"]);
+        assert_eq!(cards.shown, ["b", "c", "d"]);
+        assert_eq!(cards.more, Some(4));
+        // Down to three: the line goes.
+        let cards = message_cards(&["c", "d", "e"]);
+        assert_eq!(cards.more, None);
     }
 }
