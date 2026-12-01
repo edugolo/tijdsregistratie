@@ -11,7 +11,7 @@ use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
     Anomaly, BreakRule, DaySummary, EffectiveEvent, Event, ZoneStatus, apply_corrections,
-    contract_minutes_on, deviation_minutes, free_text, summarize_day,
+    characters_allowed, contract_minutes_on, deviation_minutes, free_text, summarize_day,
 };
 use sqlx::{PgConnection, PgPool};
 use store::repo::clock_note;
@@ -199,13 +199,14 @@ pub(super) fn validate_code(value: &str, max: usize, what: &'static str) -> Resu
     Ok(value.to_string())
 }
 
-/// A contract type code: trimmed, 1 to 20 ASCII letters, digits, `_` or `-`. The code ends up in
-/// exports and in the API, so nothing else is allowed (the database enforces the same).
+/// A contract type code: trimmed, 1 to 20 ASCII letters, digits, `_` or `-`, the first a letter
+/// or digit. The code ends up in exports and in the API, so nothing else is allowed (the database
+/// enforces the same).
 fn validate_contract_type_code(code: &str) -> Result<String> {
     let code = code.trim();
-    let plain = code
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let mut chars = code.chars();
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
     if plain {
         validate_code(code, contract_type::CODE_MAX_CHARS, "code")
     } else {
@@ -213,9 +214,15 @@ fn validate_contract_type_code(code: &str) -> Result<String> {
     }
 }
 
-/// A contract type label: trimmed, 1 to 60 characters, no control characters.
+/// A contract type label: trimmed, 1 to 60 characters, with the character rule of free text (no
+/// control, bidi, zero-width or format character, no unassigned or private-use code point).
 fn validate_contract_type_label(label: &str) -> Result<String> {
-    validate_code(label, contract_type::LABEL_MAX_CHARS, "label")
+    let label = label.trim();
+    let n = label.chars().count();
+    if n == 0 || n > contract_type::LABEL_MAX_CHARS || !characters_allowed(label) {
+        return Err(HoursError::Invalid("label"));
+    }
+    Ok(label.to_string())
 }
 
 /// A contract type from the repository; a taken code is a conflict.
@@ -1309,13 +1316,16 @@ mod tests {
             validate_contract_type_code(&"a".repeat(20)).unwrap().len(),
             20
         );
-        for bad in ["", "  ", "met spatie", "bevé", "a.b", "a\nb"] {
+        for bad in ["", "  ", "-1", "_x", "met spatie", "bevé", "a.b", "a\nb"] {
             assert_eq!(
                 validate_contract_type_code(bad).unwrap_err(),
                 HoursError::Invalid("code"),
                 "{bad:?}"
             );
         }
+        // The first character is a letter or digit; the rest may also be `_` or `-`.
+        assert_eq!(validate_contract_type_code("A-1").unwrap(), "A-1");
+        assert_eq!(validate_contract_type_code("7").unwrap(), "7");
         assert!(validate_contract_type_code(&"1".repeat(21)).is_err());
         assert_eq!(
             validate_contract_type_label(" Contractueel ").unwrap(),
@@ -1329,6 +1339,28 @@ mod tests {
             validate_contract_type_label("a\tb").unwrap_err(),
             HoursError::Invalid("label")
         );
+        assert_eq!(validate_contract_type_label("café").unwrap(), "café");
+        assert_eq!(
+            validate_contract_type_label("Flexi-job 👩\u{200D}🏫").unwrap(),
+            "Flexi-job 👩\u{200D}🏫"
+        );
+        // Bidi controls, zero-width and format characters are refused, like in free text.
+        for bad in [
+            "abc\u{202E}def",
+            "abc\u{200B}",
+            "a\u{FEFF}",
+            "abc\u{061C}def",
+            "abc\u{00AD}def",
+            "abc\u{3164}",
+            "\u{0301}abc",
+            "abc\u{2065}",
+        ] {
+            assert_eq!(
+                validate_contract_type_label(bad).unwrap_err(),
+                HoursError::Invalid("label"),
+                "{bad:?}"
+            );
+        }
         assert!(validate_contract_type_label(&"x".repeat(61)).is_err());
         assert!(validate_contract_type_label(&"x".repeat(60)).is_ok());
     }

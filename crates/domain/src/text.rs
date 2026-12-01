@@ -35,6 +35,13 @@ pub fn free_text(value: &str) -> Option<&str> {
     check_free_text(value).ok()
 }
 
+/// The character rule of [`check_free_text`] on its own, for short texts with their own length
+/// rule (names and labels): true when no character of the trimmed `value` is refused. The
+/// length is not looked at, so an empty text has allowed characters too.
+pub fn characters_allowed(value: &str) -> bool {
+    chars_allowed(&value.trim().chars().collect::<Vec<_>>())
+}
+
 /// Checks a correction reason or clock note and returns it trimmed.
 ///
 /// Surrounding whitespace (spaces, tabs, CR/LF, line and paragraph separators) is trimmed
@@ -248,6 +255,34 @@ mod tests {
         // Characters, not bytes.
         assert!(free_text(&"é".repeat(FREE_TEXT_MAX_CHARS)).is_some());
         assert_eq!(FREE_TEXT_MIN_CHARS, 3);
+    }
+
+    #[test]
+    fn the_character_rule_alone_does_not_look_at_length() {
+        for plain in ["", "x", "a b", "café", "👩\u{200D}🏫", "cafe\u{0301}"] {
+            assert!(characters_allowed(plain), "{plain:?}");
+        }
+        for refused in [
+            "abc\u{202E}def",
+            "abc\u{200B}",
+            "a\u{FEFF}bc",
+            "abc\u{061C}def",
+            "abc\u{00AD}def",
+            "abc\u{3164}",
+            "\u{FE0F}abc",
+            "\u{0301}abc",
+            "ab \u{0301}c",
+            "abc\u{2065}",
+            "abc\u{E000}",
+            "a\tb",
+            "a\u{0007}b",
+            "🏴\u{E0067}\u{E007F}",
+            "a\n\u{200D}b",
+        ] {
+            assert!(!characters_allowed(refused), "{refused:?}");
+        }
+        // Not the length rule: a text far over the free-text maximum has allowed characters.
+        assert!(characters_allowed(&"x".repeat(4 * FREE_TEXT_MAX_CHARS + 1)));
     }
 
     #[test]

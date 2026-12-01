@@ -243,8 +243,8 @@ Encrypted columns marked 🔒.
   validation that overlaps an active one of the same site. A manager cannot correct their own
   hours (HR and admins can). Night shifts crossing midnight are split per local day (known
   limitation): each day is computed, corrected and validated on its own.
-- `contract_type` — id, code (1 to 20 chars `A-Za-z0-9_-`, unique without regard to case), label (1 to
-  60 chars), active, created_at. What kind of contract a person has (lastenboek 6.7): organisation
+- `contract_type` — id, code (1 to 20 chars `A-Za-z0-9_-`, the first a letter or digit, unique without
+  regard to case), label (1 to 60 chars, free-text character rule), active, created_at. What kind of contract a person has (lastenboek 6.7): organisation
   configuration in plaintext, not personal data. `person.contract_type_id` points at it. Admins manage
   the list under Instellingen › Contracttypes; HR and admins choose a person's type (HR not for admins or
   HR members). Deactivating a type keeps every assignment; only active types can be assigned. The code

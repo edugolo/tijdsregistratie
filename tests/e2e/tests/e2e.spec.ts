@@ -599,7 +599,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await page.getByLabel('Naam', { exact: true }).fill('Contractueel');
   await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
   await expect(
-    page.getByText('Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens.'),
+    page.getByText('Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens, die begint met een letter of cijfer.'),
   ).toBeVisible();
   await page.getByLabel('Code', { exact: true }).fill('contractueel');
   await page.getByRole('button', { name: 'Opslaan', exact: true }).click();

@@ -185,8 +185,16 @@ async fn contract_type(pool: &PgPool, code: &str, label: &str) -> Result<Uuid, s
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn contract_type_code_is_short_plain_and_unique(pool: PgPool) {
-    // Letters, digits, underscore and hyphen only, 1 to 20 characters.
-    for bad in ["", "met spatie", "bevé", "a.b", "123456789012345678901"] {
+    // Letters, digits, underscore and hyphen only, 1 to 20 characters, the first a letter or digit.
+    for bad in [
+        "",
+        "-1",
+        "_x",
+        "met spatie",
+        "bevé",
+        "a.b",
+        "123456789012345678901",
+    ] {
         assert!(
             contract_type(&pool, bad, "Fout").await.is_err(),
             "code {bad:?} must be refused"
@@ -202,6 +210,7 @@ async fn contract_type_code_is_short_plain_and_unique(pool: PgPool) {
             .is_err()
     );
     assert!(contract_type(&pool, "Flexi_job", "Flexi-job").await.is_ok());
+    assert!(contract_type(&pool, "A-1", "Tijdelijk").await.is_ok());
     // The label is 1 to 60 characters.
     assert!(contract_type(&pool, "student", "").await.is_err());
     assert!(

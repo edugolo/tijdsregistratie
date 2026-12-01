@@ -3,6 +3,7 @@
 //! in the Contract block of the person panel.
 
 use dioxus::prelude::*;
+use domain::characters_allowed;
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
@@ -28,19 +29,20 @@ enum TypeFormError {
 }
 
 /// The code and the label to submit, trimmed; `Err` says which one is not acceptable. The code
-/// is what an export hands out, so only plain characters are allowed.
+/// is what an export hands out, so only plain characters are allowed and the first is a letter
+/// or digit. The label follows the character rule of free text (no invisible characters).
 fn check_type_form(code: &str, label: &str) -> Result<(String, String), TypeFormError> {
     let code = code.trim();
-    let plain = code
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let mut chars = code.chars();
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
     let length = code.chars().count();
     if length == 0 || length > CODE_MAX_CHARS || !plain {
         return Err(TypeFormError::Code);
     }
     let label = label.trim();
     let length = label.chars().count();
-    if length == 0 || length > LABEL_MAX_CHARS || label.chars().any(char::is_control) {
+    if length == 0 || length > LABEL_MAX_CHARS || !characters_allowed(label) {
         return Err(TypeFormError::Label);
     }
     Ok((code.to_string(), label.to_string()))
@@ -301,7 +303,9 @@ mod tests {
             Ok(("Contractueel-26".into(), "Contractueel".into()))
         );
         assert_eq!(check_type_form(&"a".repeat(20), "x").unwrap().0.len(), 20);
-        for bad in ["", "   ", "met spatie", "bevé", "a.b", "a\nb"] {
+        // The first character is a letter or digit; the rest may also be `_` or `-`.
+        assert_eq!(check_type_form("A-1", "x").unwrap().0, "A-1");
+        for bad in ["", "   ", "-1", "_x", "met spatie", "bevé", "a.b", "a\nb"] {
             assert_eq!(
                 check_type_form(bad, "x").unwrap_err(),
                 TypeFormError::Code,
@@ -312,7 +316,16 @@ mod tests {
             check_type_form(&"1".repeat(21), "x").unwrap_err(),
             TypeFormError::Code
         );
-        for bad in ["", "  ", "a\tb"] {
+        assert_eq!(check_type_form("ok", "café").unwrap().1, "café");
+        for bad in [
+            "",
+            "  ",
+            "a\tb",
+            "abc\u{200B}",
+            "abc\u{202E}def",
+            "abc\u{00AD}def",
+            "abc\u{3164}",
+        ] {
             assert_eq!(
                 check_type_form("ok", bad).unwrap_err(),
                 TypeFormError::Label,
