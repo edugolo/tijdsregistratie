@@ -196,7 +196,7 @@ Goal: a leaked database dump or backup, or an SQL-injection read, yields no usab
 ## 8. Screens
 
 Employee: E1 welcome/install, E1b iPhone steps, E2 create passkey, E3 location explanation, E4 START,
-E5 started/STOP, E6 out of zone, E7 day summary, E8 passkey login.
+E5 started/STOP, E6 out of zone, E7 day summary, E8 passkey login, E9 own hours ("Mijn uren").
 Manager: M1 Mijn team (add employee, link device, status today), M2 QR code (countdown, switches to
 "Gekoppeld").
 Admin: A0 organisation settings (name, short name, colour, logo, time zone), A1 sites, A2 people
@@ -452,3 +452,25 @@ same link.
   `X-Forwarded-For`, set `TRUST_PROXY_HEADERS=true`, or every client shares one per-client bucket of
   50. Every failure is one generic `token-invalid`, and the database holds only a keyed hash of the
   short-lived code.
+
+## v0.0.1: own hours ("Mijn uren")
+
+Employees consult their own history (lastenboek 6.5) on `/mijn-uren`: a quiet text link at the
+bottom of E4 and E7 opens a screen with this week and the three weeks before it, one week at a
+time ("Vorige week" / "Volgende week", no date pickers). One row per day with events or contract
+time (`ma 24 nov · 07:42 – 15:30 · 7 u 18`) with the marks "aangepast", "niet gestopt" and
+"buiten de school", and the totals of the week (worked, contract, difference).
+
+- **Server**: `POST /api/hours/my` (`my_hours(from, to)`) is for any signed-in person and reads
+  only that person: the person comes from the session, no request can name another one. It reuses
+  the day computation of the Uren overview (`server::hours::hours_of`: effective events after
+  corrections, the break rule of the site of the day's first event, contract minutes per weekday),
+  over at most 62 days, and `to` is not after today in the organisation time zone. The answer
+  holds no coordinates, no correction reasons or authors (only that a day was corrected) and
+  nothing of other people; start and stop are `HH:MM` on the wall clock of the organisation time
+  zone. Reading writes no audit row.
+- **Days and weeks**: a day is listed when it has events or corrections, or (up to and including
+  today) contract minutes, exactly as in Uren. So the contract of today already counts in the
+  totals of the running week, and a start on a past day without a stop counts minutes until now
+  (marked "niet gestopt") until a manager corrects it. Every week (Monday to Sunday) of the period
+  has its totals.
