@@ -6,10 +6,11 @@ use domain::EventKind;
 use uuid::Uuid;
 
 use super::logic::{
-    Aftermath, Destination, ZoneNotice, after_accepted, after_zone_ok, destination_for,
-    elapsed_minutes, install_hint, local_text, refusal_needs_message, server_message,
+    Aftermath, Destination, InstallHint, ZoneNotice, after_accepted, after_zone_ok,
+    destination_for, elapsed_minutes, install_hint, install_offer, local_text,
+    refusal_needs_message, server_message,
 };
-use super::{env, go, use_can_prompt_install, use_org_name};
+use super::{InstallState, env, go, use_install_state, use_org_name};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
 use crate::client::Route;
@@ -23,6 +24,10 @@ use crate::client::screens::employee::{
 const TICK_MS: u32 = 30_000;
 const FIX_TIMEOUT_MS: u32 = 10_000;
 const VIBRATE_MS: u32 = 30;
+/// Where focus goes after the install hint closes: the START button, or on the day summary the
+/// heading, since there is no button there.
+const MAIN_ACTION: &str = ".main-action";
+const SCREEN_TITLE: &str = ".screen-body h1";
 
 /// `/`: needs a session; sends everyone else to where they belong.
 #[component]
@@ -153,28 +158,36 @@ fn Clocking(me: Me) -> Element {
     let mut phase = use_signal(|| Phase::Loading);
     let mut now = use_signal(Utc::now);
     // The install hint (E4, E7) is for a browser that is not the installed app. The device
-    // facts do not change while the page is open.
-    let standalone = use_hook(env::is_standalone);
+    // facts do not change while the page is open; whether the app is installed can.
+    let InstallState {
+        standalone,
+        mut can_prompt,
+    } = use_install_state();
     let ios_safari = use_hook(env::is_ios_safari);
-    let mut can_install = use_can_prompt_install();
     let mut dismissed_at = use_signal(install_hint_dismissed_at);
     let mut ios_steps = use_signal(|| false);
+    // Counts the times the hint closed, to move focus after the DOM has changed.
+    let mut hint_closed = use_signal(|| 0u32);
 
-    // The primary button: the browser's install dialog where there is one, else the iPhone steps.
-    let install = move |_| {
-        if env::can_prompt_install() {
-            spawn(async move {
-                env::prompt_install().await;
-                can_install.set(env::can_prompt_install());
-            });
-        } else {
-            ios_steps.set(true);
-        }
-    };
+    // The hint's button, decided again at tap time: the browser's install dialog while one is
+    // waiting, else the iPhone steps on iOS Safari; Android and desktop browsers, where the
+    // prompt gets used up, get nothing rather than the iPhone steps.
+    let install =
+        move |_| match install_offer(env::is_standalone(), env::can_prompt_install(), ios_safari) {
+            Some(InstallHint::Prompt) => {
+                spawn(async move {
+                    env::prompt_install().await;
+                    can_prompt.set(env::can_prompt_install());
+                });
+            }
+            Some(InstallHint::IosSteps) => ios_steps.set(true),
+            None => {}
+        };
     let install_later = move |_| {
         let at = Utc::now().timestamp();
         store_install_hint_dismissed(at);
         dismissed_at.set(Some(at));
+        hint_closed += 1;
     };
 
     let reload = move || {
@@ -195,6 +208,20 @@ fn Clocking(me: Me) -> Element {
                 now.set(Utc::now());
             }
         });
+    });
+
+    // After "Niet nu", and after "Klaar" on the iPhone steps, focus moves on from the button
+    // that disappeared: to START, or on the day summary to the heading. The effect runs once the
+    // DOM change is applied.
+    use_effect(move || {
+        if hint_closed() > 0 {
+            let target = if matches!(*phase.peek(), Phase::Summary { .. }) {
+                SCREEN_TITLE
+            } else {
+                MAIN_ACTION
+            };
+            env::focus(target);
+        }
     });
 
     let mut tap = move |kind: EventKind| {
@@ -231,13 +258,19 @@ fn Clocking(me: Me) -> Element {
     // "Toon hoe" on the install hint (iOS Safari): the steps over the current screen, then back.
     if ios_steps() {
         return rsx! {
-            IosInstall { org_name, on_done: move |_| ios_steps.set(false) }
+            IosInstall {
+                org_name,
+                on_done: move |_| {
+                    ios_steps.set(false);
+                    hint_closed += 1;
+                },
+            }
         };
     }
 
     let hint = install_hint(
-        standalone,
-        can_install(),
+        standalone(),
+        can_prompt(),
         ios_safari,
         dismissed_at(),
         now().timestamp(),

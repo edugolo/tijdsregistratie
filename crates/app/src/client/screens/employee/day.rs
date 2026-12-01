@@ -206,7 +206,8 @@ fn free_text_hint(error: FreeTextError) -> String {
     }
 }
 
-/// E7: day summary after STOP, with the optional install hint.
+/// E7: day summary after STOP, with the optional install hint. The heading takes focus when
+/// the hint closes, so it must be focusable.
 #[component]
 pub fn Stopped(
     org_name: String,
@@ -223,7 +224,7 @@ pub fn Stopped(
     rsx! {
         Screen { org_name, person_name: Some(person_name),
             div { class: "icon-tile ok", Icon { name: "check", size: 36 } }
-            h1 { {title} }
+            h1 { tabindex: "-1", {title} }
             DaySummaryCard { started, stopped, break_minutes, worked_minutes }
             if let Some(hint) = install_hint {
                 InstallHintCard { hint, on_install, on_install_later }

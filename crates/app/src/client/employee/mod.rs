@@ -28,20 +28,48 @@ fn go(nav: Navigator, destination: Destination) {
     };
 }
 
-/// Whether the browser offers an install prompt. The `beforeinstallprompt` event can arrive a
-/// moment after the page has loaded, so it is polled for ten seconds.
-fn use_can_prompt_install() -> Signal<bool> {
-    let mut can_install = use_signal(env::can_prompt_install);
+/// What the browser says about installing the app right now, for the install hint.
+#[derive(Clone, Copy)]
+struct InstallState {
+    /// This is the installed app.
+    standalone: Signal<bool>,
+    /// An install prompt is waiting to be shown.
+    can_prompt: Signal<bool>,
+}
+
+/// The `beforeinstallprompt` event can arrive a moment after the page has loaded, so the prompt
+/// is polled for ten seconds for its first value. From then on the browser's own events keep both
+/// signals current (a late prompt, `appinstalled`, the standalone display mode), so the hint
+/// disappears the moment the app gets installed while the page is open.
+fn use_install_state() -> InstallState {
+    let standalone = use_signal(env::is_standalone);
+    let mut can_prompt = use_signal(env::can_prompt_install);
     use_effect(move || {
         spawn(async move {
             for _ in 0..20 {
-                if can_install() {
+                if can_prompt() {
                     break;
                 }
                 env::sleep_ms(500).await;
-                can_install.set(env::can_prompt_install());
+                can_prompt.set(env::can_prompt_install());
             }
         });
     });
-    can_install
+    use_hook(|| {
+        env::on_install_change(move || {
+            // Once this screen is closed its signals are gone; writing to them is then skipped.
+            let mut standalone = standalone;
+            let mut can_prompt = can_prompt;
+            let _ = standalone
+                .try_write()
+                .map(|mut value| *value = env::is_standalone());
+            let _ = can_prompt
+                .try_write()
+                .map(|mut value| *value = env::can_prompt_install());
+        })
+    });
+    InstallState {
+        standalone,
+        can_prompt,
+    }
 }

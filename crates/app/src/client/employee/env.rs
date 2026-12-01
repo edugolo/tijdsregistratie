@@ -53,6 +53,14 @@ mod imp {
         let _ = platform::prompt_install().await;
     }
 
+    pub fn on_install_change(on_change: impl Fn() + 'static) {
+        platform::on_install_change(on_change);
+    }
+
+    pub fn focus(selector: &str) {
+        platform::focus(selector);
+    }
+
     pub fn vibrate(ms: u32) {
         platform::vibrate(ms);
     }
@@ -124,6 +132,10 @@ mod imp {
     }
 
     pub async fn prompt_install() {}
+
+    pub fn on_install_change(_on_change: impl Fn() + 'static) {}
+
+    pub fn focus(_selector: &str) {}
 
     pub fn vibrate(_ms: u32) {}
 

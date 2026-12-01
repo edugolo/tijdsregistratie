@@ -100,27 +100,12 @@ pub enum InstallHint {
     IosSteps,
 }
 
-/// Days that "Niet nu" keeps the install hint away.
-const INSTALL_HINT_DISMISSED_DAYS: i64 = 30;
-const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
-
-/// The install hint for the Home and Stopped screens. `None` when the app is installed, the
-/// browser offers no way to install (desktop Firefox and the like), or the hint was dismissed
-/// in the last 30 days. Times are unix seconds.
-pub fn install_hint(
-    standalone: bool,
-    can_prompt: bool,
-    ios_safari: bool,
-    dismissed_at: Option<i64>,
-    now: i64,
-) -> Option<InstallHint> {
+/// What this device can offer right now to install the app: `None` when it is installed already
+/// or has no way to install (desktop Firefox and the like). The hint's button follows this when
+/// tapped, so Android and desktop browsers, where the prompt may be used up, never get the
+/// iPhone steps.
+pub fn install_offer(standalone: bool, can_prompt: bool, ios_safari: bool) -> Option<InstallHint> {
     if standalone {
-        return None;
-    }
-    // A dismissal in the future (clock changed) also counts as recent.
-    let recently_dismissed = dismissed_at
-        .is_some_and(|at| now.saturating_sub(at) < INSTALL_HINT_DISMISSED_DAYS * SECONDS_PER_DAY);
-    if recently_dismissed {
         return None;
     }
     match (can_prompt, ios_safari) {
@@ -128,6 +113,25 @@ pub fn install_hint(
         (false, true) => Some(InstallHint::IosSteps),
         (false, false) => None,
     }
+}
+
+/// Days that "Niet nu" keeps the install hint away.
+const INSTALL_HINT_DISMISSED_DAYS: i64 = 30;
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+
+/// The install hint for the Home and Stopped screens: the offer, unless "Niet nu" was chosen in
+/// the last 30 days. Times are unix seconds.
+pub fn install_hint(
+    standalone: bool,
+    can_prompt: bool,
+    ios_safari: bool,
+    dismissed_at: Option<i64>,
+    now: i64,
+) -> Option<InstallHint> {
+    // A dismissal in the future (clock changed) also counts as recent.
+    let recently_dismissed = dismissed_at
+        .is_some_and(|at| now.saturating_sub(at) < INSTALL_HINT_DISMISSED_DAYS * SECONDS_PER_DAY);
+    install_offer(standalone, can_prompt, ios_safari).filter(|_| !recently_dismissed)
 }
 
 /// The location explanation is shown to people who clock, and only when the browser has not
@@ -317,6 +321,31 @@ mod tests {
 
     const DAY: i64 = 24 * 60 * 60;
     const NOW: i64 = 1_764_547_200;
+
+    #[test]
+    fn install_offer_follows_the_device() {
+        assert_eq!(install_offer(true, true, false), None, "installed");
+        assert_eq!(
+            install_offer(false, true, false),
+            Some(InstallHint::Prompt),
+            "prompt waiting"
+        );
+        assert_eq!(
+            install_offer(false, false, true),
+            Some(InstallHint::IosSteps),
+            "iOS Safari"
+        );
+        assert_eq!(
+            install_offer(false, false, false),
+            None,
+            "prompt used up, or desktop"
+        );
+        assert_eq!(
+            install_offer(false, true, true),
+            Some(InstallHint::Prompt),
+            "the prompt is the shortest path"
+        );
+    }
 
     #[test]
     fn installed_app_gets_no_install_hint() {

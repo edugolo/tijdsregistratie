@@ -8,7 +8,7 @@ use super::logic::{
     Destination, EnrollStep, code_error_message, destination_for, first_step, ios_steps_offered,
     needs_location_step, passkey_message, server_error_message, token_from_hash,
 };
-use super::{go, use_can_prompt_install, use_org_name};
+use super::{go, use_install_state, use_org_name};
 use crate::api::auth::{
     EnrollmentInfo, Me, begin_registration, begin_registration_with_code, enrollment_code_info,
     enrollment_info, finish_registration,
@@ -57,7 +57,7 @@ pub fn EnrollPage() -> Element {
     });
     let mut step = use_signal(|| first_step(env::is_standalone()));
     let mut destination = use_signal(|| Destination::Home);
-    let can_install = use_can_prompt_install();
+    let can_install = use_install_state().can_prompt;
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     // A typed code the server accepted, with what it may tell about it.
