@@ -462,23 +462,33 @@ problem is now configurable, and the app draws attention to it.
 
 - **Settings**: `organisation_settings.missing_start_after` (local time of day in the organisation
   time zone, default 10:00, NULL = signal off) and `missing_stop_after_minutes` (default 720,
-  1 to 1440). A school may override either value (`site.missing_start_after`,
-  `site.missing_stop_after_minutes`; NULL = as the organisation). The setting that applies to a
-  person's day comes from the school of the day's first recorded event, otherwise from the
-  person's first employee school, otherwise from the organisation. Configuration, not personal
-  data, so plaintext. Admins change them under Instellingen › Organisatie ("Signalen") and ›
-  Scholen; changes are audited as `settings.updated` and `site.updated` with field names only.
+  1 to 1440). A school may override either value or switch the start signal off
+  (`site.missing_start_after`, `site.missing_stop_after_minutes`, `site.missing_start_off`; NULL =
+  as the organisation; off and a time together is refused). The settings that apply to a person's
+  day (`domain::settings_at`, `domain::most_lenient`) come from the school of the day's first
+  recorded effective event; without events, the most lenient of the person's employee schools
+  (off as soon as one school is off, else the latest start time, the largest stop time); without
+  schools, the organisation. Configuration, not personal data, so plaintext. Admins change them
+  under Instellingen › Organisatie ("Signalen") and › Scholen; the audit rows (`settings.updated`,
+  `site.updated`) name the changed fields only, and an unchanged save writes nothing.
 - **Decision** (`domain::missing_signal`, pure): a day with an open start is "niet gestopt" once
   the day is over, or today once `missing_stop_after_minutes` have passed since the open start; a
   day with contract minutes for that weekday and no start is "geen start" once the local time has
   reached `missing_start_after` (also on a day that is over). A missing stop wins: whoever never
   stopped cannot have started again. Corrections count: the effective events decide.
-- **Vandaag**: both signals appear under "Aandacht nodig" with a chip ("Geen start sinds 10:00",
-  "Niet gestopt sinds 08:00") and are counted (`not_started`, `not_stopped`, `signals`); the
-  "Vandaag" tab of the staff app bar shows the number of signals in the scope. Same scope as the
-  rest of the page (managers their schools, HR and admins all). The forgotten stop of an earlier
-  day stays as it was.
+- **Vandaag**: the day's status comes from its effective events, so a start added by a correction
+  shows as started. Both signals appear under "Aandacht nodig" with a chip ("Geen start sinds
+  10:00", "Niet gestopt sinds 08:00") and are counted (`not_started`, `not_stopped`, `signals`);
+  the "Vandaag" tab of the staff app bar shows the number of signals in the scope
+  (`POST /api/staff/today/signal-count`: the same decision as the overview, decrypting nothing).
+  Same scope as the rest of the page (managers their schools, HR and admins all). The forgotten
+  stop of an earlier day is decided on that day's effective events, so a correction fixes it.
 - **Uren**: the day flag "Geen start" next to "Niet gestopt" (today's "Niet gestopt" now also
   appears once the configured time has passed, not only the next day); both count as open points
   before a period is validated.
+- **Limits**: the signals do not know holidays or absences yet (the absence model is on the
+  roadmap), so a day off with contract time shows as "Geen start" until the contract or the day is
+  corrected. A night shift that crosses midnight is flagged by the earlier-day rule (the previous
+  day's start is still open), not by the minutes setting. Nobody gets a missing start from before
+  their earliest role at a school.
 - No push or e-mail (roadmap); the API gets nothing new.
