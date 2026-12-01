@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 use super::devices::MyDevices;
 use super::flow::{ErrorNotice, report_error};
 use super::integrations::IntegrationsSection;
+use super::layout::{use_staff_context, use_staff_reload};
 use super::load::{Skeleton, use_loaded};
 use super::map::{site_form_to_dto, site_from_dto};
 use super::profiles::ProfilesSection;
@@ -13,7 +14,7 @@ use super::sites::{SaveRequest, SitesPage};
 use super::timing::{date_label, time_label};
 use crate::api::hours::set_site_cost_centre;
 use crate::api::setup::{LocationPurgeStatus, location_purge_status};
-use crate::api::staff::{StaffContext, list_sites, save_site, set_site_active};
+use crate::api::staff::{list_sites, save_site, set_site_active};
 use crate::client::components::AppearancePicker;
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::setup::OrgSettingsPage;
@@ -65,7 +66,7 @@ impl Section {
 /// `/beheer/instellingen`.
 #[component]
 pub fn StaffSettingsPage() -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let available = Section::available(ctx.is_admin, ctx.is_hr);
     let mut section = use_signal(|| available[0]);
     // The server refuses the other sections; they are also never rendered for this role.
@@ -141,6 +142,7 @@ fn purge_line(status: &LocationPurgeStatus) -> String {
 fn SitesSection() -> Element {
     let message = use_signal(|| None::<String>);
     let sites = use_loaded(list_sites);
+    let staff = use_staff_reload();
     let Some(list) = sites.get() else {
         return if sites.failed() {
             rsx! { p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} } }
@@ -174,6 +176,7 @@ fn SitesSection() -> Element {
                     match saved {
                         Ok(()) => {
                             sites.reload();
+                            staff.request();
                             request.done.call(true);
                         }
                         Err(e) => {
@@ -190,7 +193,10 @@ fn SitesSection() -> Element {
                 let active = !site.active;
                 spawn(async move {
                     match set_site_active(id, active).await {
-                        Ok(()) => sites.reload(),
+                        Ok(()) => {
+                            sites.reload();
+                            staff.request();
+                        }
                         Err(e) => report_error(&e, message),
                     }
                 });

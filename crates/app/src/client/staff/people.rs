@@ -10,14 +10,15 @@ use super::flow::{
     EnrollFlow, ErrorNotice, ReauthGate, ask_reauth, is_reauth_required, report_error,
 };
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::{
     grantable_roles, highest_role, is_organisation_role, matches_query, person_sites, role_label,
     shown_schools, toggle_site,
 };
 use crate::api::staff::{
-    PersonRowDto, RoleDto, SiteOption, StaffContext, add_member, people as fetch_people,
-    revoke_devices, set_person_active, set_person_role, set_person_sites,
+    PersonRowDto, RoleDto, SiteOption, add_member, people as fetch_people, revoke_devices,
+    set_person_active, set_person_role, set_person_sites,
 };
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -25,7 +26,7 @@ use i18n_embed_fl::fl;
 /// `/beheer/mensen`: `open` is the id of a person to open at once (from "Bekijk" on Vandaag).
 #[component]
 pub fn StaffPeoplePage(open: String) -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let grantable = grantable_roles(ctx.is_admin, ctx.is_hr);
     let mut site_filter = use_signal(|| None::<Uuid>);
     let mut query = use_signal(String::new);

@@ -332,6 +332,31 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
   await expect(page.getByRole('heading', { name: /School bewerken/ })).toHaveCount(0);
 });
 
+test('7b2. a school added in Instellingen can be chosen for a new person without reloading', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
+  await page.getByRole('button', { name: 'School toevoegen' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Derde School');
+  await page.getByLabel('Adres').fill('Voorbeeldlaan 3');
+  await page.getByLabel('Breedtegraad').fill('50,87');
+  await page.getByLabel('Lengtegraad').fill('4.37');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(row(page, 'Derde School')).toBeVisible();
+
+  // Navigate inside the app, as a person would: no page reload.
+  await page.getByRole('link', { name: 'Mensen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Mensen', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
+  const school = page.getByLabel('School', { exact: true });
+  await expect(school.locator('option', { hasText: 'Derde School' })).toHaveCount(1);
+
+  await page.getByLabel('Naam', { exact: true }).fill('Ruben Derde');
+  await school.selectOption({ label: 'Derde School' });
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await expect(row(page, 'Ruben Derde')).toContainText('Derde School');
+});
+
 test('7c. admin adds an HR person (personeelsdienst) without a school', async () => {
   const { page } = admin;
   await openPeople(page);
@@ -668,7 +693,7 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
 
   const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
   expect(file.suggestedFilename()).toMatch(/^[^/\\]+\.(csv|xlsx)$/);
-  await expect(page.getByText(/Bestand gemaakt · controlegetal [0-9a-f]{12}$/)).toBeVisible();
+  await expect(page.getByText(/gedownload · \d+ rij(en)? · controlegetal [0-9a-f]{12}$/)).toBeVisible();
   await shot(page, '26-admin-export-done');
 
   // The history lists the export; checking it again gives the same checksum.
