@@ -128,7 +128,7 @@ migrations/      sqlx migrations (applied at startup)
 config/example/  example configuration
 public/          manifest, icons, service worker
 deploy/          Dockerfile and compose file
-docs/            plan, operations guide, PWA notes, design mockups
+docs/            plan, operations guide, releasing, PWA notes, design mockups
 tests/e2e/       browser tests
 ```
 
