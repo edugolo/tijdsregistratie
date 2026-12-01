@@ -9,7 +9,8 @@ pub mod text;
 pub mod zone;
 
 pub use correction::{
-    Correction, EffectiveEvent, apply_corrections, contract_minutes_on, deviation_minutes,
+    Correction, CorrectionHistory, EffectiveEvent, apply_corrections, contract_minutes_on,
+    correction_history, deviation_minutes,
 };
 pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, summarize_day};
 pub use geo::{GeoPoint, haversine_m};

@@ -93,6 +93,9 @@ pub struct CorrectionDto {
     pub event_kind: EventKind,
     /// The corrected time (for a void: the time of the voided event).
     pub at: i64,
+    /// For a replacement: the time its target had just before (as recorded, set by an earlier
+    /// correction or added with). `None` for an addition or a void.
+    pub previous_at: Option<i64>,
     pub reason: String,
     pub created_by: Uuid,
     pub created_by_name: String,
@@ -106,6 +109,9 @@ pub struct EffectiveEventDto {
     pub kind: EventKind,
     pub at: i64,
     pub corrected: bool,
+    /// The recorded time, when a correction moved a recorded event to another time. `None` for
+    /// additions and for events that kept their recorded time.
+    pub original_at: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -162,6 +168,7 @@ pub async fn day_detail(person_id: Uuid, date: NaiveDate) -> Result<DayDetailDto
 }
 
 /// Refused (409 `period validated`) when the day lies in a validated period; reopen it first.
+/// A replacement in the minute its target already has is refused too (400 `same-time`).
 /// `reason` is 3 to 500 characters. Returns the day as it is afterwards.
 #[post("/api/hours/correct")]
 pub async fn correct(

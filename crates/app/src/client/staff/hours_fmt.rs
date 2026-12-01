@@ -2,6 +2,7 @@
 //! validated period. No browser calls, so everything here is unit tested.
 
 use chrono::{Datelike, Duration, NaiveDate};
+use dioxus::prelude::ServerFnError;
 
 use crate::api::hours::PersonHoursDto;
 
@@ -167,6 +168,15 @@ pub fn day_label(date: NaiveDate) -> String {
 /// Why a correction reason would be refused, by the same rule as the server.
 pub fn reason_error(reason: &str) -> Option<domain::FreeTextError> {
     domain::check_free_text(reason).err()
+}
+
+/// Message of the server error for a replacement to the time the event already has.
+const SAME_TIME: &str = "same-time";
+
+/// Whether the server refused a correction because it changes no time: a replacement in the
+/// minute the event already has (400 `same-time`). The form opens with that minute filled in.
+pub fn is_same_time(error: &ServerFnError) -> bool {
+    matches!(error, ServerFnError::ServerError { message, code: 400, .. } if message == SAME_TIME)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -483,5 +493,22 @@ mod tests {
             }
         );
         assert_eq!(open_issues(&[]), Issues::default());
+    }
+
+    fn server_error(code: u16, message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.into(),
+            code,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn only_the_same_time_refusal_is_told_apart_from_other_invalid_times() {
+        assert!(is_same_time(&server_error(400, "same-time")));
+        // Any other refused input keeps the general message, also with this text on another code.
+        assert!(!is_same_time(&server_error(400, "invalid input")));
+        assert!(!is_same_time(&server_error(409, "same-time")));
+        assert!(!is_same_time(&ServerFnError::new("same-time")));
     }
 }

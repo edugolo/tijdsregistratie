@@ -124,6 +124,7 @@ impl From<HoursError> for ExportError {
             HoursError::Forbidden => Self::Forbidden,
             HoursError::NotFound => Self::NotFound,
             HoursError::Invalid(what) => Self::Invalid(what),
+            HoursError::SameTime => Self::Invalid("time"),
             HoursError::PeriodValidated | HoursError::Conflict(_) | HoursError::Internal => {
                 Self::Internal
             }

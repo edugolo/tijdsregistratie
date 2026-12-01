@@ -12,8 +12,8 @@ use super::flow::{ErrorNotice, error_code, report_error};
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
     Coverage, Issues, MAX_RANGE_DAYS, Preset, Sign, coverage, day_label, format_deviation,
-    format_duration, open_issues, parse_clock, parse_date, preset_range, range_is_valid,
-    reason_error, sign_of, validation_range,
+    format_duration, is_same_time, open_issues, parse_clock, parse_date, preset_range,
+    range_is_valid, reason_error, sign_of, validation_range,
 };
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
@@ -712,12 +712,21 @@ enum Action {
 fn correction_text(c: &CorrectionDto) -> String {
     let kind = kind_label(c.event_kind);
     match c.change {
-        CorrectionKindDto::Replace => fl!(
-            LANGUAGE_LOADER,
-            "hours-corr-replace",
-            kind = kind,
-            time = time_label(c.at)
-        ),
+        CorrectionKindDto::Replace => match c.previous_at {
+            Some(from) => fl!(
+                LANGUAGE_LOADER,
+                "hours-corr-replace",
+                kind = kind,
+                from = time_label(from),
+                time = time_label(c.at)
+            ),
+            None => fl!(
+                LANGUAGE_LOADER,
+                "hours-corr-replace-unknown",
+                kind = kind,
+                time = time_label(c.at)
+            ),
+        },
         CorrectionKindDto::Add => fl!(
             LANGUAGE_LOADER,
             "hours-corr-add",
@@ -942,7 +951,14 @@ fn EffectiveRow(
     rsx! {
         li { class: "st-event st-event-column",
             span { class: "st-event-main",
-                strong { {time_label(event.at)} }
+                strong {
+                    {time_label(event.at)}
+                    if let Some(recorded) = event.original_at {
+                        s { class: "st-event-was",
+                            {fl!(LANGUAGE_LOADER, "hours-was", time = time_label(recorded))}
+                        }
+                    }
+                }
                 {kind_label(event.kind)}
                 if event.corrected {
                     span { class: "st-chip st-chip-neutral",
@@ -1054,6 +1070,9 @@ fn CorrectionForm(
                         Ok(_) => on_done.call(()),
                         Err(e) => match error_code(&e) {
                             Some(409) => message.set(Some(fl!(LANGUAGE_LOADER, "hours-locked"))),
+                            Some(400) if is_same_time(&e) => {
+                                message.set(Some(fl!(LANGUAGE_LOADER, "hours-err-same-time")))
+                            }
                             Some(400) => message.set(Some(fl!(LANGUAGE_LOADER, "hours-err-time"))),
                             _ => report_error(&e, message),
                         },

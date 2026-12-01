@@ -112,6 +112,11 @@ macro_rules! columns {
 
 /// Stores a correction. Takes a pool or a transaction (use the transaction that also holds the
 /// audit row).
+///
+/// `created_at` is the time of the insert itself, not the transaction start: callers insert after
+/// `lock_person`, so concurrent corrections are stamped in lock order, the order in which they
+/// apply. The column default is the same function; the insert sets it so the order never depends
+/// on the schema.
 pub async fn append<'e>(
     executor: impl PgExecutor<'e>,
     keys: &DataKeys,
@@ -126,8 +131,8 @@ pub async fn append<'e>(
     };
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO correction (id, time_event_id, target_correction_id, person_id, kind, \
-         corrected_ts, reason_enc, created_by, voids_event) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
+         corrected_ts, reason_enc, created_by, voids_event, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp()) RETURNING ",
         columns!()
     ))
     .bind(id)
@@ -302,6 +307,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn created_at_is_the_time_of_the_insert_not_of_the_transaction_start(pool: PgPool) {
+        let k = keys();
+        let (p, by) = (
+            mk_person(&pool, &k, "Jan").await,
+            mk_person(&pool, &k, "Mia").await,
+        );
+        let mut tx = pool.begin().await.unwrap();
+        let started: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_sleep(0.05)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let c = append(&mut *tx, &k.0, &new(p, by, Target::None, 16, false))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // Corrections are written under `lock_person`: the stamp must follow the lock (the
+        // insert), so that concurrent corrections are ordered as they were applied.
+        assert!(
+            c.created_at >= started + Duration::milliseconds(40),
+            "{} does not follow {}",
+            c.created_at,
+            started
+        );
+        assert_eq!(
+            get(&pool, c.id).await.unwrap().unwrap().created_at,
+            c.created_at
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]
