@@ -359,6 +359,12 @@
   .st-shell * { transition: none !important; animation: none !important; }
 }
 
+/* Berichten: the compose card and the sent messages */
+.st-count { align-self: flex-end; }
+.st-sent { flex-direction: column; align-items: stretch; gap: 6px; }
+.st-sent-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.st-sent-text { font-size: 16px; color: var(--st-on-surface); }
+
 /* Uren tabs, export, profiles and integrations */
 .st-subnav { display: flex; flex-wrap: wrap; gap: 8px; }
 .st-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }

@@ -2,10 +2,6 @@
 //! listing and withdrawing by staff. The DTOs compile for both targets; the bodies run on the
 //! server only. Timestamps are unix milliseconds. The logic lives in `crate::server::messages`.
 
-// The screens that read these DTOs are the next task; until they exist the client build has no
-// reader for them, which the dead-code lint reports as unused types.
-#![allow(dead_code)]
-
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -33,12 +29,10 @@ pub struct InboxMessageDto {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SentMessageDto {
     pub id: Uuid,
+    /// Who the message goes to; the id of the person or the site is in `audience`.
     pub audience: AudienceDto,
-    /// Who a person message goes to.
-    pub person_id: Option<Uuid>,
+    /// The name of the person or the site a person or site message goes to.
     pub person_name: Option<String>,
-    /// Which site a site message goes to.
-    pub site_id: Option<Uuid>,
     pub site_name: Option<String>,
     pub author_id: Uuid,
     pub author_name: String,

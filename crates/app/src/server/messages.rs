@@ -244,9 +244,7 @@ pub async fn sent(
             SentMessageDto {
                 id: m.id,
                 audience,
-                person_id,
                 person_name: person_id.and_then(|id| names.get(&id).cloned()),
-                site_id,
                 site_name: site_id.and_then(|id| site_names.get(&id).cloned()),
                 author_id: m.author_id,
                 author_name: names.get(&m.author_id).cloned().unwrap_or_default(),
@@ -975,9 +973,7 @@ mod tests {
         assert_eq!(
             (
                 eva.audience,
-                eva.person_id,
                 eva.person_name.as_deref(),
-                eva.site_id,
                 eva.site_name.as_deref(),
                 eva.author_id,
                 eva.author_name.as_str(),
@@ -986,9 +982,7 @@ mod tests {
             ),
             (
                 person(s.emp_a),
-                Some(s.emp_a),
                 Some("Eva Employee"),
-                None,
                 None,
                 s.hr.person_id,
                 "Hanna Hr",
@@ -999,14 +993,20 @@ mod tests {
         let a = sent_row(&all, m1);
         assert_eq!(a.audience, site(s.site_a));
         assert_eq!(
-            (a.site_id, a.site_name.as_deref()),
-            (Some(s.site_a), Some("School A"))
+            (a.audience, a.site_name.as_deref()),
+            (site(s.site_a), Some("School A"))
         );
-        assert_eq!((a.person_id, a.person_name.as_deref()), (None, None));
+        assert_eq!(a.person_name, None);
         assert_eq!(a.author_name, "Mia Manager");
         let org = sent_row(&all, m5);
-        assert_eq!(org.audience, ORG);
-        assert_eq!((org.person_id, org.site_id), (None, None));
+        assert_eq!(
+            (
+                org.audience,
+                org.person_name.as_deref(),
+                org.site_name.as_deref()
+            ),
+            (ORG, None, None)
+        );
         let created: DateTime<Utc> =
             sqlx::query_scalar("SELECT created_at FROM message WHERE id = $1")
                 .bind(m1)

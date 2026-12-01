@@ -35,8 +35,12 @@ enum Route {
         #[layout(StaffLayout)]
             #[route("/beheer")]
             StaffTodayPage {},
-            #[route("/beheer/mensen?:open")]
-            StaffPeoplePage { open: String },
+            #[route("/beheer/mensen?:open&:view&:to")]
+            StaffPeoplePage {
+                open: String,
+                view: Option<String>,
+                to: Option<String>,
+            },
             #[route("/beheer/uren")]
             StaffHoursPage {},
             #[route("/beheer/instellingen")]
@@ -44,7 +48,14 @@ enum Route {
         #[end_layout]
         #[redirect("/beheer/scholen", || Route::StaffSettingsPage {})]
         #[redirect("/beheer/organisatie", || Route::StaffSettingsPage {})]
-        #[redirect("/beheer/personen", || Route::StaffPeoplePage { open: String::new() })]
+        #[redirect(
+            "/beheer/personen",
+            || Route::StaffPeoplePage {
+                open: String::new(),
+                view: None,
+                to: None,
+            }
+        )]
         #[route("/setup")]
         SetupPage {},
         #[route("/preview")]

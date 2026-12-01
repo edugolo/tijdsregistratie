@@ -17,6 +17,7 @@ mod integrations;
 pub mod layout;
 mod load;
 mod map;
+mod messages;
 pub mod people;
 mod profiles;
 pub mod settings;

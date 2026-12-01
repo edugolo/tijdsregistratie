@@ -502,3 +502,16 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   log. The "sent" list shows managers the site messages to their sites (of any author) and the
   person messages they wrote themselves, HR and admins everything, newest first (at most 100);
   names and bodies are decrypted only there and in the inbox of the recipient.
+- **Screens**: on the employee day screens (E4, E5, E7) the unread messages stand under the START
+  or STOP button as notice cards, oldest first, at most three; "Je hebt N nieuwe berichten" only
+  when more are waiting. A card shows the author's first name, the date and time in the
+  organisation time zone (`Me.timezone`), the text as it was typed (never HTML, line breaks kept)
+  and "Gelezen", which removes the card once the server confirmed; a failed "Gelezen" keeps the
+  card and says so. The messages load after the day state and never delay a registration, again
+  after every registration and whenever the app returns to the foreground (`visibilitychange`).
+  On Mensen, a second view `?view=berichten` holds the compose card (Eén persoon via the name
+  search, Een school, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
+  and the server's rule checked client-side) and the sent list (audience, author, date and time,
+  "x van y gelezen", the text or "Tekst verwijderd na de bewaartermijn", "Ingetrokken op" and
+  "Intrekken" for the author, HR and admins). "Bericht sturen" in the person panel opens that
+  view with the person chosen (`&to=<id>`).
