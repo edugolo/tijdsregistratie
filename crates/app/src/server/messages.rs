@@ -879,6 +879,33 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_promotion_at_the_same_site_keeps_the_older_site_messages(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let env = env(&pool, &k);
+        let to_site = send(&env, &s.hr, site(s.site_a), "aan school A")
+            .await
+            .unwrap();
+        assert_eq!(inbox_ids(&inbox_of(&pool, &k, s.emp_a).await), [to_site]);
+
+        // Eva becomes manager of her own site. She joined it as an employee before the message,
+        // so the message stays in her inbox and she can still read it.
+        crate::server::staff::set_person_role(
+            &env,
+            &s.admin,
+            s.emp_a,
+            crate::api::staff::RoleDto::Manager,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inbox_ids(&inbox_of(&pool, &k, s.emp_a).await), [to_site]);
+        mark_read(&pool, s.emp_a, &[to_site]).await.unwrap();
+        let all = sent_of(&env, &s.admin, None).await;
+        let m = sent_row(&all, to_site);
+        assert_eq!((m.recipient_count, m.read_count), (4, 1));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn the_sent_list_follows_the_scope_and_the_site_filter(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;

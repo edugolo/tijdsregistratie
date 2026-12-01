@@ -216,7 +216,9 @@ Encrypted columns marked 🔒.
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
-- `role_assignment` — person_id, role, site_id (nullable), created_by, created_at
+- `role_assignment` — person_id, role, site_id (nullable), created_by, created_at (for a site role:
+  when the person joined the site; a change between employee and manager at the same site keeps it,
+  so site messages from before a promotion still reach them)
 - `enrollment_token` — token_hash, person_id, issued_by, expires_at, used_at
 - `passkey` — id, person_id, credential (JSONB), label (coarse device description from the User-Agent, max 60 chars), created_at, last_used_at, revoked_at, revoked_by
 - `session` — managed by the `tower-sessions` store
@@ -476,10 +478,10 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   message bodies are not part of key rotation; keep older key versions until the messages written
   with them are purged.
 - **Recipients are resolved at read time** (SQL function `message_reaches`): only active people
-  are recipients. A person message reaches that person; a site message reaches everyone with an
-  employee or manager role at the site that existed when the message was sent (so nobody gets
-  messages from before they joined the site); an organisation message reaches every active person
-  who existed when it was sent. The author never receives their own message. The same rule decides
+  are recipients. A person message reaches that person; a site message reaches everyone whose
+  earliest employee or manager role at the site existed when the message was sent (so nobody gets
+  messages from before they joined the site, and a promotion at the same site keeps the older
+  ones); an organisation message reaches every active person who existed when it was sent. The author never receives their own message. The same rule decides
   the inbox (`/api/messages/inbox`: after an indexable prefilter on the audience, unread, not
   withdrawn, not purged, oldest first, at most 20), what `mark_messages_read` may mark (ids
   outside the caller's inbox change nothing; idempotent; at most 100 ids per call) and the

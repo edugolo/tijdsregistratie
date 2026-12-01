@@ -1,5 +1,6 @@
 //! Role assignments: employee and manager are per site, admin and hr (personeelsdienst) are
-//! organisation-wide.
+//! organisation-wide. The `created_at` of a site role is when the person joined the site: a
+//! change between employee and manager at the same site keeps it ([`swap_role_at_site`]).
 
 use std::str::FromStr;
 
@@ -67,6 +68,38 @@ pub async fn assign<'e>(
     .execute(executor)
     .await?;
     Ok(done.rows_affected() > 0)
+}
+
+/// Changes the role `from` into `to` at one site in place, so the row keeps the moment the
+/// person joined the site (`created_at`): a site message from before a promotion from employee
+/// to manager (or back) still reaches them. Who ends with which role is exactly as with
+/// [`revoke`] and [`assign`]: someone who has no `from` there or `to` already gets that too.
+pub async fn swap_role_at_site(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    site_id: Uuid,
+    from: Role,
+    to: Role,
+    by: Option<Uuid>,
+) -> Result<()> {
+    let moved = sqlx::query(
+        "UPDATE role_assignment SET role = $4 \
+         WHERE person_id = $1 AND site_id = $2 AND role = $3 \
+           AND NOT EXISTS (SELECT 1 FROM role_assignment other \
+                           WHERE other.person_id = $1 AND other.site_id = $2 \
+                             AND other.role = $4)",
+    )
+    .bind(person_id)
+    .bind(site_id)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .execute(&mut *conn)
+    .await?;
+    if moved.rows_affected() == 0 {
+        revoke(&mut *conn, person_id, from, Some(site_id)).await?;
+        assign(&mut *conn, person_id, to, Some(site_id), by).await?;
+    }
+    Ok(())
 }
 
 /// Returns false if the person did not have this role.

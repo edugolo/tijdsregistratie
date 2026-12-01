@@ -2,11 +2,11 @@
 -- organisation. The body is personal free text, so it is encrypted (associated data
 -- message || body || id) and becomes NULL when the retention purge removes it.
 -- Recipients are resolved when they read their inbox, by message_reaches(): only active people
--- are recipients; a person message reaches that person, a site message everyone with an employee
--- or manager role at the site that existed when the message was sent, an organisation message
--- every active person who existed when it was sent. Nobody gets a message from before they
--- joined. The author never receives their own message. A read receipt is written once per person
--- and message.
+-- are recipients; a person message reaches that person, a site message everyone whose earliest
+-- employee or manager role at the site existed when the message was sent (a change between the
+-- two roles at the same site keeps that moment), an organisation message every active person who
+-- existed when it was sent. Nobody gets a message from before they joined. The author never
+-- receives their own message. A read receipt is written once per person and message.
 -- Rows are never deleted. The only allowed updates are withdrawing a message once
 -- (withdrawn_at and withdrawn_by together) and the retention purge (body_enc -> NULL).
 
@@ -54,11 +54,12 @@ LANGUAGE sql STABLE AS $$
         SELECT 1 FROM person p
         WHERE p.id = recipient AND p.active AND recipient <> msg.author_id
           AND ((msg.audience = 'person' AND msg.person_id = recipient)
-            OR (msg.audience = 'site' AND EXISTS (
-                   SELECT 1 FROM role_assignment r
+            -- The earliest role at the site: a promotion there does not make older messages vanish.
+            OR (msg.audience = 'site' AND COALESCE((
+                   SELECT min(r.created_at) <= msg.created_at
+                   FROM role_assignment r
                    WHERE r.person_id = recipient AND r.site_id = msg.site_id
-                     AND r.role IN ('employee', 'manager')
-                     AND r.created_at <= msg.created_at))
+                     AND r.role IN ('employee', 'manager')), false))
             OR (msg.audience = 'organisation' AND p.created_at <= msg.created_at)))
 $$;
 

@@ -744,6 +744,45 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_change_of_role_at_the_same_site_keeps_the_older_site_messages(pool: PgPool) {
+        let k = keys();
+        let hr = mk_person(&pool, &k, "Hanna Hr").await;
+        let a = mk_person(&pool, &k, "Eva Employee").await;
+        let b = mk_person(&pool, &k, "Bob Employee").await;
+        let site_a = mk_site(&pool, &k, "School A").await;
+        assign(&pool, a, Role::Employee, Some(site_a)).await;
+        let to_site = insert(&pool, &k, hr, Audience::Site(site_a), "aan school A")
+            .await
+            .unwrap();
+        assert_eq!(ids(&pool, &k, a).await, [to_site]);
+
+        // Eva becomes manager of the same site: the moment she joined does not move, so the
+        // message from before her promotion stays in her inbox and she still counts as a reader.
+        let mut conn = pool.acquire().await.unwrap();
+        role::swap_role_at_site(&mut conn, a, site_a, Role::Employee, Role::Manager, None)
+            .await
+            .unwrap();
+        drop(conn);
+        let roles = role::roles_of(&pool, a).await.unwrap();
+        assert_eq!(
+            roles,
+            [role::RoleAssignment {
+                role: Role::Manager,
+                site_id: Some(site_a)
+            }]
+        );
+        assert_eq!(ids(&pool, &k, a).await, [to_site]);
+        mark_read(&pool, a, &[to_site]).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
+        let m = all.iter().find(|m| m.id == to_site).unwrap();
+        assert_eq!((m.recipient_count, m.read_count), (1, 1));
+
+        // Someone who joins the site after the message still does not get it, whatever role.
+        assign(&pool, b, Role::Manager, Some(site_a)).await;
+        assert!(ids(&pool, &k, b).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn inbox_shows_unread_visible_messages_oldest_first_up_to_twenty(pool: PgPool) {
         let k = keys();
         let hr = mk_person(&pool, &k, "Hanna Hr").await;
