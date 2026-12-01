@@ -209,7 +209,8 @@ UI strings in one i18n module: nl-BE first, fr-BE and en next.
 Encrypted columns marked 🔒.
 
 - `organisation_settings` — single row: display name, short name, brand colour, logo (bytea, nullable),
-  time zone, retention days, zone defaults, setup_completed_at
+  time zone, retention days (`location_retention_days` for coordinates and clock notes,
+  `message_retention_days` for message bodies), zone defaults, setup_completed_at
 - `setup_code` — code_hash, created_at, used_at (only while in setup mode)
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text)
   *(site location is not personal data and is needed in plaintext for the zone check)*
@@ -222,6 +223,12 @@ Encrypted columns marked 🔒.
 - `time_event` — id, person_id, kind (start|stop), server_ts, client_ts, site_id, location 🔒
   (lat, lng, accuracy as one encrypted blob, nullable after purge), zone_status, source, created_at
   — **append-only**
+- `message` — id, author_id → person, audience (`person` | `site` | `organisation`; the database checks
+  that exactly the matching one of person_id → person, site_id → site is set), body 🔒 (NULL after the
+  retention purge), created_at, withdrawn_at, withdrawn_by → person (both NULL or both set). Rows are
+  never deleted: a trigger only allows withdrawing once and the purge (see "v0.0.1: internal messages").
+- `message_receipt` — message_id → message, person_id → person, read_at; primary key (message_id,
+  person_id); append-only.
 - `audit_log` — id, actor_id, action, entity, entity_id, changed_fields, at (no plaintext personal data)
 - `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday
 - `correction` — id, time_event_id | target_correction_id | neither, person_id, kind, corrected_ts,
@@ -242,7 +249,7 @@ Encrypted columns marked 🔒.
   validation that overlaps an active one of the same site. A manager cannot correct their own
   hours (HR and admins can). Night shifts crossing midnight are split per local day (known
   limitation): each day is computed, corrected and validated on its own.
-- Reserved for next steps: `contract_type`, `export_batch`, `message`.
+- Reserved for next steps: `contract_type`, `export_batch`.
 
 ## 10. Repository layout
 
@@ -452,3 +459,40 @@ same link.
   `X-Forwarded-For`, set `TRUST_PROXY_HEADERS=true`, or every client shares one per-client bucket of
   50. Every failure is one generic `token-invalid`, and the database holds only a keyed hash of the
   short-lived code.
+
+## v0.0.1: internal messages
+
+A manager, HR member or admin sends a short text to one person, one site or the whole organisation
+(lastenboek 6.6); the recipients see the unread messages the next time they open the app. Version 1
+is one-way (staff to employees); replies, push and e-mail are later roadmap items.
+
+- **Data model**: `message` (`id`, `author_id`, `audience`, `person_id` | `site_id`, `body_enc`,
+  `created_at`, `withdrawn_at`, `withdrawn_by`) and `message_receipt` (`message_id`, `person_id`,
+  `read_at`, primary key over both). The body is free text, so it is encrypted with associated data
+  `message || body || id`. Rows are never deleted: the trigger `message_guard` only allows setting
+  `withdrawn_at`/`withdrawn_by` together once, and setting `body_enc` to NULL with every other column
+  unchanged; `TRUNCATE` is refused and receipts are append-only. Like locations and clock notes,
+  message bodies are not part of key rotation; keep older key versions until the messages written
+  with them are purged.
+- **Recipients are resolved at read time** (SQL function `message_reaches`): a person message reaches
+  that person, a site message everyone with an employee or manager role at the site at that moment
+  (so someone who joins the site later sees it), an organisation message every active person. The
+  author never receives their own message. The same rule decides the inbox (`/api/messages/inbox`:
+  unread, not withdrawn, not purged, oldest first, at most 20), what `mark_messages_read` may mark
+  (ids outside the caller's inbox change nothing; idempotent) and the recipient and read counts of
+  the "sent" list.
+- **Retention**: the daily retention purge also nulls `body_enc` of messages older than
+  `message_retention_days` (default 365), in its own statement and with its own cutoff, in the same
+  transaction and recorded run (`last_message_purge_count`). Purged messages stay listed without
+  their text and leave the inbox.
+- **Rules (server)**: a body is 1 to 1000 characters once trimmed, with the character rules of
+  correction reasons and clock notes (`domain::check_message`; the client uses
+  `domain::MESSAGE_MAX_CHARS`). A manager sends to one person or one site only when that person has
+  a role at one of their sites, or the site is one of theirs; never to `organisation`. HR and admins
+  reach any person, any active site and the organisation. Nobody sends to an inactive person or
+  site, or to themselves. Withdrawing (`message.withdrawn`) is for the author, HR and admins; a
+  withdrawn message is no longer shown and a second withdrawal changes nothing. `message.sent`
+  records the audience kind (`changed_fields` `["audience:site"]`); the body never reaches the audit
+  log. The "sent" list shows managers the messages to their sites and to the people of their sites,
+  HR and admins everything, newest first (at most 200); names and bodies are decrypted only there
+  and in the inbox of the recipient.
