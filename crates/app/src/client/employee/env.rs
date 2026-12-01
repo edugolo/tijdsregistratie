@@ -57,6 +57,11 @@ mod imp {
         platform::vibrate(ms);
     }
 
+    /// Moves the focus to the element with `id`.
+    pub fn focus(id: &str) {
+        platform::focus(id)
+    }
+
     pub async fn sleep_ms(ms: u32) {
         platform::sleep_ms(i32::try_from(ms).unwrap_or(i32::MAX)).await;
     }
@@ -126,6 +131,8 @@ mod imp {
     pub async fn prompt_install() {}
 
     pub fn vibrate(_ms: u32) {}
+
+    pub fn focus(_id: &str) {}
 
     pub async fn sleep_ms(_ms: u32) {
         std::future::pending::<()>().await;

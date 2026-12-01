@@ -42,13 +42,16 @@ pub struct MyWeekDto {
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct MyHoursDto {
     pub from: NaiveDate,
+    /// The asked end, cut at `today`.
     pub to: NaiveDate,
+    /// Today in the organisation time zone.
+    pub today: NaiveDate,
     pub days: Vec<MyDayDto>,
     pub weeks: Vec<MyWeekDto>,
 }
 
-/// The signed-in person's own hours over `[from, to]`: at most 62 days, and `to` is not after
-/// today in the organisation time zone.
+/// The signed-in person's own hours over `[from, to]`: at most 62 days. The end is cut at today
+/// in the organisation time zone; a start after today is refused.
 #[post("/api/hours/my")]
 pub async fn my_hours(from: NaiveDate, to: NaiveDate) -> Result<MyHoursDto, ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};

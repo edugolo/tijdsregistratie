@@ -108,6 +108,18 @@ pub fn vibrate(ms: u32) {
     }
 }
 
+/// Moves the keyboard and screen reader focus to the element with `id`; nothing without one.
+pub fn focus(id: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if let Some(element) = document.get_element_by_id(id)
+        && let Ok(element) = element.dyn_into::<web_sys::HtmlElement>()
+    {
+        let _ = element.focus();
+    }
+}
+
 thread_local! {
     /// The deferred `beforeinstallprompt` event, once captured.
     static INSTALL_EVENT: RefCell<Option<JsValue>> = const { RefCell::new(None) };

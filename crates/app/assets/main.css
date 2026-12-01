@@ -46,7 +46,7 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 .btn { width: 100%; min-height: 48px; padding: 12px 16px; border-radius: var(--radius); font: inherit; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .btn-primary { background: var(--md-primary); color: var(--md-on-primary); border: 2px solid var(--md-primary); }
 .btn-secondary { background: transparent; color: var(--md-primary); border: 2px solid var(--md-outline); }
-.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
 
 /* Focus visibility. */
 :focus-visible { outline: 3px solid var(--md-primary); outline-offset: 3px; }
@@ -117,16 +117,17 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 .note-input:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 1px; }
 
 /* Quiet text link below everything else (the way in to "Mijn uren"). */
-.quiet-link { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 16px; margin-top: 8px; border-radius: var(--radius); color: var(--md-primary); font-weight: 600; text-decoration: none; }
+.quiet-link { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 16px; margin-top: 8px; border-radius: var(--radius); color: var(--md-primary); font-weight: 400; text-decoration: none; }
 .quiet-link:hover { text-decoration: underline; }
 
 /* Own hours of one week (E9). */
 .week-title { margin: 0; font-size: 1.125rem; }
 .week-nav { width: 100%; display: flex; gap: 8px; }
-.week-nav .btn { flex: 1 1 auto; min-width: 0; padding: 12px 4px; }
+.week-nav .btn { flex: 1 1 auto; min-width: 0; padding: 12px 4px; gap: 6px; }
 .hours-list { list-style: none; margin: 0; padding: 0; width: 100%; display: flex; flex-direction: column; gap: 8px; }
-.hours-list li { padding: 10px 14px; background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant); border-radius: var(--radius); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.hours-marks { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 6px; }
+.hours-list li { padding: 10px 14px; background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant); border-radius: var(--radius); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; text-align: left; }
+.nowrap { white-space: nowrap; }
+.hours-marks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .week-total { font-variant-numeric: tabular-nums; }
 
 /* Typed enrollment code on /koppel. */

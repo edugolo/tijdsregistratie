@@ -1,20 +1,17 @@
-//! Pure helpers of "Mijn uren": the weeks the screen loads, the week on screen and the text of
-//! a day row. No browser calls, so everything here is unit tested.
+//! Pure helpers of "Mijn uren": the weeks the screen asks for and shows, the week on screen and
+//! the text of a day row. No browser calls, so everything here is unit tested.
 
 use chrono::{Duration, NaiveDate};
 use i18n_embed_fl::fl;
 
-use domain::deviation_minutes;
-
 use crate::api::my_hours::{MyDayDto, MyHoursDto};
-use crate::client::fmt::{day_label, monday_of};
+use crate::client::fmt::{day_label, format_deviation, monday_of};
 use crate::client::i18n::{LANGUAGE_LOADER, format_duration};
 
 /// How many weeks the screen holds: this week and the three before.
 pub const WEEK_COUNT: u8 = 4;
 
-/// The weeks the screen loaded, fixed on the day it opened so that a week does not shift under
-/// the person when the clock passes midnight.
+/// The weeks around one day: this week and the three before it, Monday to Sunday.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Window {
     today: NaiveDate,
@@ -58,6 +55,24 @@ impl Window {
     }
 }
 
+/// The period the screen asks for on a device whose date is `today`: whole weeks, from the Monday
+/// of the oldest to the Sunday of this week. The server cuts them at its own today.
+pub fn request(today: NaiveDate) -> Window {
+    Window::new(today)
+}
+
+/// The weeks to show once the data is there: those of the organisation's today, which can be a
+/// day off from the device's date that asked for them. When the organisation's today lies outside
+/// the asked period (a device that is weeks off), the asked weeks are kept: they hold the data.
+pub fn shown_window(data: &MyHoursDto, requested: &Window) -> Window {
+    let shown = Window::new(data.today);
+    if requested.from <= data.today && data.today <= requested.to {
+        shown
+    } else {
+        *requested
+    }
+}
+
 /// One week further back, at most to the oldest week of the window.
 pub fn older(back: u8) -> u8 {
     back.saturating_add(1).min(WEEK_COUNT - 1)
@@ -81,59 +96,72 @@ pub fn has_newer(back: u8) -> bool {
 pub enum Mark {
     /// A manager changed this day.
     Corrected,
+    /// A stop without a start.
+    NoStart,
     /// A start on a day that is over, without a stop.
     MissingStop,
+    /// Today, started and not stopped yet.
+    Running,
     /// A start or stop recorded outside the school.
     OutOfZone,
 }
 
-/// One day on screen.
+/// One day on screen: `ma 24 nov · 07:42 – 15:30 ·` and then `7 u 18`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DayRow {
-    /// `ma 24 nov · 07:42 – 15:30 · 7 u 18`.
-    pub text: String,
+    /// The day and its times, ending in the separator before the duration.
+    pub prefix: String,
+    /// The net worked time; it never breaks inside.
+    pub worked: String,
     pub marks: Vec<Mark>,
 }
 
-fn day_row(day: &MyDayDto) -> DayRow {
-    // A start without a stop (a day that still runs) shows the start alone; without a start
-    // there are no times to show.
-    let times = day.start.as_ref().map(|start| match &day.stop {
-        Some(stop) => fl!(
+fn day_row(day: &MyDayDto, today: NaiveDate) -> DayRow {
+    // A stop without a start shows that stop; a day without either shows no times.
+    let times = match (&day.start, &day.stop) {
+        (Some(start), Some(stop)) => Some(fl!(
             LANGUAGE_LOADER,
             "my-hours-day-times",
             start = start.as_str(),
             stop = stop.as_str()
-        ),
-        None => start.clone(),
-    });
-    let worked = format_duration(day.worked_minutes);
-    let text = match times {
+        )),
+        (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+        (None, None) => None,
+    };
+    let prefix = match times {
         Some(times) => fl!(
             LANGUAGE_LOADER,
             "my-hours-day-with-times",
             date = day_label(day.date),
-            times = times.as_str(),
-            worked = worked.as_str()
+            times = times.as_str()
         ),
         None => fl!(
             LANGUAGE_LOADER,
             "my-hours-day-without-times",
-            date = day_label(day.date),
-            worked = worked.as_str()
+            date = day_label(day.date)
         ),
     };
     let mut marks = Vec::new();
     if day.corrected {
         marks.push(Mark::Corrected);
     }
+    if day.start.is_none() && day.stop.is_some() {
+        marks.push(Mark::NoStart);
+    }
     if day.missing_stop {
         marks.push(Mark::MissingStop);
+    }
+    if day.date == today && day.start.is_some() && day.stop.is_none() {
+        marks.push(Mark::Running);
     }
     if day.out_of_zone {
         marks.push(Mark::OutOfZone);
     }
-    DayRow { text, marks }
+    DayRow {
+        prefix,
+        worked: format_duration(day.worked_minutes),
+        marks,
+    }
 }
 
 /// The days of the week that starts on `monday`, oldest first (the server sorts them).
@@ -144,14 +172,18 @@ fn days_of<'a>(dto: &'a MyHoursDto, monday: NaiveDate) -> impl Iterator<Item = &
         .filter(move |day| monday <= day.date && day.date <= sunday)
 }
 
-/// The rows of the week that starts on `monday`, oldest day first.
-pub fn week_rows(dto: &MyHoursDto, monday: NaiveDate) -> Vec<DayRow> {
-    days_of(dto, monday).map(day_row).collect()
+/// The rows of the week that starts on `monday`, oldest day first. `today` is the organisation's.
+pub fn week_rows(dto: &MyHoursDto, monday: NaiveDate, today: NaiveDate) -> Vec<DayRow> {
+    days_of(dto, monday)
+        .map(|day| day_row(day, today))
+        .collect()
 }
 
-/// `Gewerkt 34 u 25 · contract 34 u 12 · +13 min`, from the totals of the server. A week the
-/// server did not total (it lies outside the loaded period) is counted from its days.
-pub fn week_totals(dto: &MyHoursDto, monday: NaiveDate) -> String {
+/// `Gewerkt 34 u 25 · contract 34 u 12 · verschil +0 u 13`, from the totals of the server, plus
+/// " (tot vandaag)" for the week of the organisation's today. A week the server did not total (it
+/// lies outside the loaded period) is counted from its days; a week without rows or contract has
+/// no totals.
+pub fn week_totals(dto: &MyHoursDto, monday: NaiveDate) -> Option<String> {
     let (worked, contract, difference) = match dto.weeks.iter().find(|week| week.monday == monday) {
         Some(week) => (
             week.worked_minutes,
@@ -162,28 +194,33 @@ pub fn week_totals(dto: &MyHoursDto, monday: NaiveDate) -> String {
             let (worked, contract) = days_of(dto, monday).fold((0, 0), |(w, c), day| {
                 (w + day.worked_minutes, c + day.contract_minutes)
             });
-            (worked, contract, deviation_minutes(worked, contract))
+            (
+                worked,
+                contract,
+                domain::deviation_minutes(worked, contract),
+            )
         }
     };
-    fl!(
+    if contract == 0 && days_of(dto, monday).next().is_none() {
+        return None;
+    }
+    let mut text = fl!(
         LANGUAGE_LOADER,
         "my-hours-totals",
-        worked = format_duration(worked),
-        contract = format_duration(contract),
-        difference = format_difference(difference)
-    )
+        worked = unbreakable(format_duration(worked)),
+        contract = unbreakable(format_duration(contract)),
+        difference = unbreakable(format_deviation(difference))
+    );
+    if monday == monday_of(dto.today) {
+        text.push(' ');
+        text.push_str(&fl!(LANGUAGE_LOADER, "my-hours-so-far"));
+    }
+    Some(text)
 }
 
-/// `+13 min`, `-2 u 05`; zero has no sign.
-pub fn format_difference(minutes: i32) -> String {
-    let text = format_duration(minutes.unsigned_abs());
-    if minutes > 0 {
-        format!("+{text}")
-    } else if minutes < 0 {
-        format!("-{text}")
-    } else {
-        text
-    }
+/// A duration with non-breaking spaces, so that a line never breaks inside "34 u 25".
+fn unbreakable(text: String) -> String {
+    text.replace(' ', "\u{a0}")
 }
 
 #[cfg(test)]
@@ -209,6 +246,28 @@ mod tests {
         }
     }
 
+    /// The row of one day, through the same code as `week_rows`.
+    fn week_row(day: &MyDayDto, today: NaiveDate) -> DayRow {
+        week_rows(
+            &MyHoursDto {
+                from: day.date,
+                to: day.date,
+                today,
+                days: vec![day.clone()],
+                weeks: Vec::new(),
+            },
+            monday_of(day.date),
+            today,
+        )
+        .pop()
+        .unwrap()
+    }
+
+    /// What the screen shows: the prefix, a space, then the duration.
+    fn text(row: &DayRow) -> String {
+        format!("{} {}", row.prefix, row.worked)
+    }
+
     #[test]
     fn the_window_holds_this_week_and_the_three_before() {
         // Tuesday 24 November 2026.
@@ -220,6 +279,13 @@ mod tests {
         // Across the year boundary: Monday 4 January 2027.
         let w = Window::new(d(2027, 1, 4));
         assert_eq!((w.from, w.to), (d(2026, 12, 14), d(2027, 1, 10)));
+    }
+
+    #[test]
+    fn the_request_spans_the_whole_weeks_of_the_device() {
+        // The server cuts the period at its own today; the device asks for whole weeks.
+        let asked = request(d(2026, 11, 25));
+        assert_eq!((asked.from, asked.to), (d(2026, 11, 2), d(2026, 11, 29)));
     }
 
     #[test]
@@ -249,38 +315,116 @@ mod tests {
     }
 
     #[test]
+    fn the_weeks_shown_follow_the_organisation_not_the_device() {
+        // The device thinks it is Monday 30 November; the organisation is still on Sunday 29
+        // November and cuts the period there.
+        let requested = request(d(2026, 11, 30));
+        assert_eq!(
+            (requested.from, requested.to),
+            (d(2026, 11, 9), d(2026, 12, 6))
+        );
+        let dto = MyHoursDto {
+            from: requested.from,
+            to: d(2026, 11, 29),
+            today: d(2026, 11, 29),
+            days: vec![
+                day(d(2026, 11, 23), Some("07:42"), Some("15:30"), 438),
+                day(d(2026, 11, 29), Some("07:42"), None, 65),
+            ],
+            weeks: Vec::new(),
+        };
+        let shown = shown_window(&dto, &requested);
+        assert_eq!(shown.monday(0), d(2026, 11, 23));
+        assert_eq!(shown.title(0), "Deze week");
+        assert!(
+            !has_newer(0),
+            "nothing after the organisation's current week"
+        );
+        assert_eq!(shown.title(1), "Vorige week");
+        // The device's own week has nothing; Sunday still runs.
+        assert!(week_rows(&dto, d(2026, 11, 30), dto.today).is_empty());
+        let sunday = &week_rows(&dto, shown.monday(0), dto.today)[1];
+        assert_eq!(sunday.marks, [Mark::Running]);
+        // A device that is weeks off keeps the weeks it asked for: those hold the data.
+        let far = MyHoursDto {
+            today: d(2026, 11, 1),
+            ..dto.clone()
+        };
+        assert_eq!(shown_window(&far, &requested), requested);
+    }
+
+    #[test]
     fn a_day_row_reads_like_the_design() {
-        let row = |day: &MyDayDto| week_row(day).text;
-        assert_eq!(
-            row(&day(d(2026, 11, 24), Some("07:42"), Some("15:30"), 438)),
-            "di 24 nov · 07:42 – 15:30 · 7 u 18"
+        let today = d(2026, 11, 24);
+        let complete = week_row(
+            &day(d(2026, 11, 24), Some("07:42"), Some("15:30"), 438),
+            today,
         );
-        // A day that still runs: the start alone, no stop.
+        assert_eq!(text(&complete), "di 24 nov · 07:42 – 15:30 · 7 u 18");
+        // The duration stands apart, so it never breaks inside "7 u 18".
         assert_eq!(
-            row(&day(d(2026, 11, 24), Some("07:42"), None, 65)),
-            "di 24 nov · 07:42 · 1 u 05"
+            (complete.prefix.as_str(), complete.worked.as_str()),
+            ("di 24 nov · 07:42 – 15:30 ·", "7 u 18")
         );
-        // A contract day without events, and a day with only a stop.
+        // A contract day without events.
+        let none = week_row(&day(d(2026, 11, 25), None, None, 0), today);
         assert_eq!(
-            row(&day(d(2026, 11, 25), None, None, 0)),
-            "wo 25 nov · 0 min"
-        );
-        assert_eq!(
-            row(&day(d(2026, 11, 25), None, Some("15:30"), 0)),
-            "wo 25 nov · 0 min"
+            (text(&none), none.marks),
+            ("wo 25 nov · 0 min".to_string(), vec![])
         );
     }
 
     #[test]
+    fn a_day_without_start_shows_its_stop_and_says_so() {
+        let row = week_row(
+            &day(d(2026, 11, 23), None, Some("15:30"), 0),
+            d(2026, 11, 24),
+        );
+        assert_eq!(text(&row), "ma 23 nov · 15:30 · 0 min");
+        assert_eq!(row.marks, [Mark::NoStart]);
+    }
+
+    #[test]
+    fn a_running_day_says_so_and_an_older_open_day_too() {
+        // Today, still running: no stop yet is normal, the row says it is busy.
+        let running = week_row(
+            &day(d(2026, 11, 24), Some("07:42"), None, 65),
+            d(2026, 11, 24),
+        );
+        assert_eq!(text(&running), "di 24 nov · 07:42 · 1 u 05");
+        assert_eq!(running.marks, [Mark::Running]);
+        // An earlier day that was never stopped: the server flags it.
+        let mut open = day(d(2026, 11, 23), Some("07:42"), None, 65);
+        open.missing_stop = true;
+        assert_eq!(week_row(&open, d(2026, 11, 24)).marks, [Mark::MissingStop]);
+        // A start without a stop on another day than today is not "busy".
+        let later = week_row(
+            &day(d(2026, 11, 25), Some("07:42"), None, 65),
+            d(2026, 11, 24),
+        );
+        assert_eq!(later.marks, []);
+    }
+
+    #[test]
     fn the_marks_of_a_day_come_in_a_fixed_order() {
-        let mut d = day(d(2026, 11, 24), Some("07:42"), None, 300);
-        d.out_of_zone = true;
-        assert_eq!(week_row(&d).marks, [Mark::OutOfZone]);
-        d.missing_stop = true;
-        d.corrected = true;
+        let today = d(2026, 11, 25);
+        let mut stop_only = day(d(2026, 11, 24), None, Some("15:30"), 300);
+        assert_eq!(week_row(&stop_only, today).marks, [Mark::NoStart]);
+        stop_only.corrected = true;
+        stop_only.out_of_zone = true;
         assert_eq!(
-            week_row(&d).marks,
-            [Mark::Corrected, Mark::MissingStop, Mark::OutOfZone]
+            week_row(&stop_only, today).marks,
+            [Mark::Corrected, Mark::NoStart, Mark::OutOfZone]
+        );
+        stop_only.missing_stop = true;
+        assert_eq!(
+            week_row(&stop_only, today).marks,
+            [
+                Mark::Corrected,
+                Mark::NoStart,
+                Mark::MissingStop,
+                Mark::OutOfZone
+            ]
         );
     }
 
@@ -290,6 +434,7 @@ mod tests {
         let dto = MyHoursDto {
             from: w.from,
             to: w.to,
+            today: w.today,
             days: vec![
                 // Friday of the week before this one.
                 day(d(2026, 11, 20), Some("07:42"), Some("15:30"), 438),
@@ -312,9 +457,9 @@ mod tests {
             ],
         };
         let texts = |monday: NaiveDate| {
-            week_rows(&dto, monday)
-                .into_iter()
-                .map(|r| r.text)
+            week_rows(&dto, monday, dto.today)
+                .iter()
+                .map(text)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -324,43 +469,58 @@ mod tests {
                 "di 24 nov · 07:40 – 15:30 · 7 u 20",
             ]
         );
+        // The current week says that it counts up to today.
         assert_eq!(
-            week_totals(&dto, w.monday(0)),
-            "Gewerkt 14 u 38 · contract 15 u 12 · -34 min"
+            week_totals(&dto, w.monday(0)).as_deref(),
+            Some(
+                "Gewerkt 14\u{a0}u\u{a0}38 · contract 15\u{a0}u\u{a0}12 · verschil -0\u{a0}u\u{a0}34 (tot vandaag)"
+            )
         );
         // The week before has one day and no totals from the server: counted from its days.
         assert_eq!(texts(w.monday(1)), ["vr 20 nov · 07:42 – 15:30 · 7 u 18"]);
         assert_eq!(
-            week_totals(&dto, w.monday(1)),
-            "Gewerkt 7 u 18 · contract 7 u 36 · -18 min"
+            week_totals(&dto, w.monday(1)).as_deref(),
+            Some(
+                "Gewerkt 7\u{a0}u\u{a0}18 · contract 7\u{a0}u\u{a0}36 · verschil -0\u{a0}u\u{a0}18"
+            )
         );
+        // A week without rows or contract has no totals.
         assert!(texts(w.monday(2)).is_empty());
-        assert_eq!(
-            week_totals(&dto, w.monday(2)),
-            "Gewerkt 0 min · contract 0 min · 0 min"
-        );
+        assert_eq!(week_totals(&dto, w.monday(2)), None);
     }
 
     #[test]
-    fn a_difference_carries_its_sign_only_when_not_zero() {
-        assert_eq!(format_difference(13), "+13 min");
-        assert_eq!(format_difference(-125), "-2 u 05");
-        assert_eq!(format_difference(2065), "+34 u 25");
-        assert_eq!(format_difference(0), "0 min");
-    }
-
-    /// The row of one day, through the same code as `week_rows`.
-    fn week_row(day: &MyDayDto) -> DayRow {
-        week_rows(
-            &MyHoursDto {
-                from: day.date,
-                to: day.date,
-                days: vec![day.clone()],
-                weeks: Vec::new(),
-            },
-            monday_of(day.date),
-        )
-        .pop()
-        .unwrap()
+    fn the_totals_name_the_difference_with_its_sign() {
+        let w = Window::new(d(2026, 11, 24));
+        let dto = MyHoursDto {
+            today: w.today,
+            weeks: vec![MyWeekDto {
+                monday: w.monday(0),
+                worked_minutes: 2065,
+                contract_minutes: 2052,
+                deviation_minutes: 13,
+            }],
+            ..MyHoursDto::default()
+        };
+        assert_eq!(
+            week_totals(&dto, w.monday(0)).as_deref(),
+            Some(
+                "Gewerkt 34\u{a0}u\u{a0}25 · contract 34\u{a0}u\u{a0}12 · verschil +0\u{a0}u\u{a0}13 (tot vandaag)"
+            )
+        );
+        let behind = MyHoursDto {
+            weeks: vec![MyWeekDto {
+                monday: w.monday(1),
+                worked_minutes: 0,
+                contract_minutes: 456,
+                deviation_minutes: -456,
+            }],
+            days: vec![day(d(2026, 11, 20), None, None, 0)],
+            ..dto.clone()
+        };
+        assert_eq!(
+            week_totals(&behind, w.monday(1)).as_deref(),
+            Some("Gewerkt 0\u{a0}min · contract 7\u{a0}u\u{a0}36 · verschil -7\u{a0}u\u{a0}36")
+        );
     }
 }

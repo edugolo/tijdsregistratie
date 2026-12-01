@@ -63,7 +63,8 @@ fn d(day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 11, day).unwrap_or_default()
 }
 
-/// This week for the "Mijn uren" preview: a plain day and a day with every mark.
+/// This week for the "Mijn uren" preview (today is Tuesday 24 November): a day that ended
+/// without a start, and today, still running and changed by a manager.
 fn hours_preview() -> MyHoursDto {
     fn day(
         date: NaiveDate,
@@ -71,7 +72,6 @@ fn hours_preview() -> MyHoursDto {
         stop: Option<&str>,
         worked: u32,
         corrected: bool,
-        missing_stop: bool,
         out_of_zone: bool,
     ) -> MyDayDto {
         MyDayDto {
@@ -82,30 +82,23 @@ fn hours_preview() -> MyHoursDto {
             worked_minutes: worked,
             contract_minutes: 456,
             corrected,
-            missing_stop,
+            missing_stop: false,
             out_of_zone,
         }
     }
     MyHoursDto {
-        from: d(23),
-        to: d(29),
+        from: d(2),
+        to: d(24),
+        today: d(24),
         days: vec![
-            day(
-                d(23),
-                Some("07:42"),
-                Some("15:30"),
-                438,
-                false,
-                false,
-                false,
-            ),
-            day(d(24), Some("07:40"), None, 265, true, true, true),
+            day(d(23), None, Some("15:30"), 0, false, false),
+            day(d(24), Some("07:40"), None, 265, true, true),
         ],
         weeks: vec![MyWeekDto {
             monday: d(23),
-            worked_minutes: 703,
+            worked_minutes: 265,
             contract_minutes: 912,
-            deviation_minutes: -209,
+            deviation_minutes: -647,
         }],
     }
 }
@@ -145,18 +138,18 @@ fn screen(id: &str) -> Element {
         "e8" => rsx! { Login { org_name: org(), busy: false, error: None, on_login: noop() } },
         "e9" => {
             let hours = hours_preview();
-            let monday = monday_of(d(24));
+            let monday = monday_of(hours.today);
             rsx! {
                 MyHours {
                     org_name: org(),
                     person_name: person(),
                     week_title: fl!(LANGUAGE_LOADER, "my-hours-this-week"),
-                    rows: week_rows(&hours, monday),
+                    rows: week_rows(&hours, monday, hours.today),
                     totals: week_totals(&hours, monday),
-                    has_older: true,
-                    has_newer: false,
-                    on_older: noop(),
-                    on_newer: noop(),
+                    has_earlier: true,
+                    has_later: false,
+                    on_earlier: noop(),
+                    on_later: noop(),
                     on_back: noop(),
                 }
             }

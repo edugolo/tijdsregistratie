@@ -6,7 +6,7 @@ pub mod my_hours_fmt;
 mod onboarding;
 
 pub use day::{Home, LoadFailed, Loading, Message, NoteState, OutOfZone, Stopped, Working};
-pub use my_hours::{MyHours, MyHoursLink};
+pub use my_hours::{MyHours, MyHoursLink, WEEK_TITLE_ID};
 pub use onboarding::{
     CreateKey, EnterCode, InvalidCode, IosInstall, LocationExplain, Login, Welcome,
 };

@@ -231,7 +231,7 @@ pub fn Loading(org_name: String) -> Element {
     rsx! {
         Screen { org_name,
             Icon { name: "loader", size: 36 }
-            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "common-loading")} }
+            p { class: "text-sub", role: "status", {fl!(LANGUAGE_LOADER, "common-loading")} }
         }
     }
 }
@@ -242,7 +242,7 @@ pub fn LoadFailed(org_name: String, on_retry: EventHandler<()>) -> Element {
     rsx! {
         Screen { org_name,
             div { class: "icon-tile warn", Icon { name: "alert-triangle", size: 36 } }
-            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "error-network")} }
+            p { class: "text-sub", role: "alert", {fl!(LANGUAGE_LOADER, "error-network")} }
             div { class: "spacer" }
             div { class: "actions",
                 PrimaryButton { label: fl!(LANGUAGE_LOADER, "error-retry"), onclick: move |_| on_retry.call(()) }
