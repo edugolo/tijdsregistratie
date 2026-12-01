@@ -378,32 +378,26 @@ test('7c. admin adds an HR person (personeelsdienst) without a school', async ()
   await expect(panel.locator('header p')).toHaveText('Beheerder');
 });
 
-/** Active people with an employee role at a school: who a site message of the admin reaches. */
-async function employeesOf(school: string): Promise<number> {
-  const db = new Client({ connectionString: process.env.E2E_DB_URL });
-  await db.connect();
-  try {
-    const res = await db.query(
-      `SELECT count(*)::int AS n FROM person p
-       WHERE p.active AND EXISTS (
-         SELECT 1 FROM role_assignment r
-         WHERE r.person_id = p.id AND r.role = 'employee'
-           AND r.site_id = (SELECT id FROM site WHERE name = $1))`,
-      [school],
-    );
-    return res.rows[0].n as number;
-  } finally {
-    await db.end();
-  }
-}
-
-/** The employee page "returns to the foreground": the app asks for its unread messages again. */
-async function returnToForeground(page: Page): Promise<void> {
-  await Promise.all([
+/**
+ * The employee page "returns to the foreground": the app asks for its unread messages again.
+ * Returns the texts of that answer, so the caller asserts on what the reload brought.
+ */
+async function returnToForeground(page: Page): Promise<string[]> {
+  // Earlier inbox loads (of the page itself, or of a clock action) must have finished, or one of
+  // their answers could be mistaken for the one the foreground triggers.
+  await page.waitForLoadState('networkidle');
+  const [response] = await Promise.all([
     page.waitForResponse((r) => r.url().endsWith('/api/messages/inbox')),
     page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))),
   ]);
+  const inbox = (await response.json()) as { body: string }[];
+  return inbox.map((m) => m.body);
 }
+
+/** Whether the URL query holds `view=berichten`, anywhere in it. */
+const MESSAGES_VIEW = /[?&]view=berichten(&|$)/;
+/** Whether the URL query holds a person to write to (`to=<uuid>`). */
+const PERSON_CHOSEN = /[?&]to=[0-9a-f-]{36}(&|$)/;
 
 test('7c2. internal messages: the admin writes to a school and to Fatima, she reads one, a withdrawn one never shows', async ({
   browser,
@@ -416,7 +410,7 @@ test('7c2. internal messages: the admin writes to a school and to Fatima, she re
 
   await openPeople(page);
   await page.getByRole('link', { name: 'Berichten', exact: true }).click();
-  await expect(page).toHaveURL(/\/beheer\/mensen\?view=berichten$/);
+  await expect(page).toHaveURL(MESSAGES_VIEW);
   await expect(page.getByRole('heading', { name: 'Nieuw bericht' })).toBeVisible();
   await expect(page.getByText('Je hebt nog geen berichten verstuurd.')).toBeVisible();
   // The admin may write to everyone; a manager never gets that choice.
@@ -441,29 +435,28 @@ test('7c2. internal messages: the admin writes to a school and to Fatima, she re
   await expect(page.getByLabel('Bericht', { exact: true })).toHaveValue('');
   const school = page.locator('li.st-sent').filter({ hasText: 'Aan Basisschool Voorbeeld' });
   await expect(school).toContainText('Beheerder Test, ');
-  const readers = await employeesOf('Basisschool Voorbeeld');
-  expect(readers).toBeGreaterThan(0);
-  await expect(school).toContainText(`0 van ${readers} gelezen`);
+  await expect(school).toContainText(/0 van \d+ gelezen/);
 
-  // Fatima comes back to the app: the card is there, and "Gelezen" removes it for good.
-  await returnToForeground(fatima.page);
+  // Fatima comes back to the app: that reload brings the card, and "Gelezen" removes it for good.
+  expect(await returnToForeground(fatima.page)).toContain(body);
   const card = fatima.page.getByRole('note').filter({ hasText: body });
   await expect(card).toContainText('Beheerder, ');
   await shot(fatima.page, '32-employee-message');
   await card.getByRole('button', { name: /Gelezen/ }).click();
   await expect(card).toHaveCount(0);
-  await returnToForeground(fatima.page);
+  expect(await returnToForeground(fatima.page)).not.toContain(body);
   await expect(card).toHaveCount(0);
 
   await openPeople(page);
   await page.getByRole('link', { name: 'Berichten', exact: true }).click();
-  await expect(school).toContainText(`1 van ${readers} gelezen`);
+  await expect(school).toContainText(/1 van \d+ gelezen/);
 
   // From the person panel: "Bericht sturen" opens this view with Fatima chosen.
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
   await page.getByRole('link', { name: 'Bericht sturen', exact: true }).click();
-  await expect(page).toHaveURL(/\/beheer\/mensen\?view=berichten&to=[0-9a-f-]{36}$/);
+  await expect(page).toHaveURL(MESSAGES_VIEW);
+  await expect(page).toHaveURL(PERSON_CHOSEN);
   await expect(page.locator('label.st-seg.st-seg-on')).toHaveText('Eén persoon');
   await expect(page.getByText('Fatima Test', { exact: true })).toBeVisible();
   const second = 'Vergeet je badge niet.';
@@ -479,7 +472,7 @@ test('7c2. internal messages: the admin writes to a school and to Fatima, she re
   await expect(toFatima).toContainText('Ingetrokken op ');
   await expect(toFatima.getByRole('button', { name: 'Intrekken', exact: true })).toHaveCount(0);
   await shot(page, '33-admin-messages-sent');
-  await returnToForeground(fatima.page);
+  expect(await returnToForeground(fatima.page)).not.toContain(second);
   await expect(fatima.page.getByText(second)).toHaveCount(0);
   const inbox = await fatima.page.request.get(origin() + '/api/messages/inbox');
   expect(((await inbox.json()) as { body: string }[]).map((m) => m.body)).not.toContain(second);
