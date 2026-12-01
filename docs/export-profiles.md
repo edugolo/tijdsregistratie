@@ -136,7 +136,8 @@ People are never silently dropped.
 The shipped profiles have no `contract_type` column: their layout stays as it is, so files made
 earlier keep verifying. To hand the contract type code to your payroll software, copy a profile and
 add a column with `field = "contract_type"`. The cell holds the code (also of a type that was
-deactivated after it was assigned) or stays empty.
+deactivated after it was assigned) or stays empty. Like the payroll number, it is the person's current
+type at export time, so changing someone's type makes older batches fail `export_verify`.
 
 ## Acerta
 
