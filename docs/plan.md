@@ -216,9 +216,10 @@ Encrypted columns marked 🔒.
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
-- `role_assignment` — person_id, role, site_id (nullable), created_by, created_at (for a site role:
-  when the person joined the site; a change between employee and manager at the same site keeps it,
-  so site messages from before a promotion still reach them)
+- `role_assignment` — person_id, role, site_id (nullable), created_by, created_at (for a site role: when
+  and by whom the person joined the site; a change between employee and manager at the same site keeps
+  both, and when someone holds both roles there the row that stays takes the earlier start, so site
+  messages from before a promotion still reach them; the role change itself is only in `audit_log`)
 - `enrollment_token` — token_hash, person_id, issued_by, expires_at, used_at
 - `passkey` — id, person_id, credential (JSONB), label (coarse device description from the User-Agent, max 60 chars), created_at, last_used_at, revoked_at, revoked_by
 - `session` — managed by the `tower-sessions` store
@@ -506,12 +507,15 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   or STOP button as notice cards, oldest first, at most three; "Je hebt N nieuwe berichten" only
   when more are waiting. A card shows the author's first name, the date and time in the
   organisation time zone (`Me.timezone`), the text as it was typed (never HTML, line breaks kept)
-  and "Gelezen", which removes the card once the server confirmed; a failed "Gelezen" keeps the
-  card and says so. The messages load after the day state and never delay a registration, again
-  after every registration and whenever the app returns to the foreground (`visibilitychange`).
+  and "Gelezen", which removes the card once the server confirmed (focus then moves to the next
+  card's button, or to the main button); a failed "Gelezen" keeps the card and says so. The cards
+  sit in a polite live region, so cards that arrive are announced. The messages load after the day
+  state and never delay a registration, again after every registration and whenever the app
+  returns to the foreground (`visibilitychange`).
   On Mensen, a second view `?view=berichten` holds the compose card (Eén persoon via the name
   search, Een school, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
-  and the server's rule checked client-side) and the sent list (audience, author, date and time,
-  "x van y gelezen", the text or "Tekst verwijderd na de bewaartermijn", "Ingetrokken op" and
-  "Intrekken" for the author, HR and admins). "Bericht sturen" in the person panel opens that
+  and the server's rule checked client-side; submitting shows every problem at once, and
+  "Verstuurd." is a status region that is always in the page) and the sent list (audience, author,
+  date and time, "x van y gelezen", the text or "Deze tekst is niet meer bewaard.", "Ingetrokken
+  op" and "Intrekken" for the author, HR and admins). "Bericht sturen" in the person panel opens that
   view with the person chosen (`&to=<id>`).
