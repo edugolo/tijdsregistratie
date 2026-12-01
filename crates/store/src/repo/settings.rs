@@ -1,7 +1,8 @@
 //! Organisation settings (single row, id = 1).
 
+use chrono::NaiveTime;
 use chrono_tz::Tz;
-use domain::ZoneConfig;
+use domain::{SignalSettings, ZoneConfig};
 use sqlx::PgPool;
 
 use super::{RepoError, Result};
@@ -17,49 +18,70 @@ pub struct OrgSettings {
     pub zone: ZoneConfig,
     /// Time zone in which a day starts and ends.
     pub timezone: Tz,
+    /// From when a missing start or stop counts as a signal.
+    pub signals: SignalSettings,
+}
+
+#[derive(sqlx::FromRow)]
+struct SettingsRow {
+    display_name: String,
+    short_name: String,
+    has_logo: bool,
+    brand_color: Option<String>,
+    location_retention_days: i32,
+    max_accuracy_m: f32,
+    tolerance_m: f32,
+    timezone: String,
+    missing_start_after: Option<NaiveTime>,
+    missing_stop_after_minutes: i32,
 }
 
 /// Reads the settings. A plain read: the default row is inserted by the migrations.
 pub async fn get_settings(pool: &PgPool) -> Result<OrgSettings> {
-    let (
-        display_name,
-        short_name,
-        has_logo,
-        brand_color,
-        retention_days,
-        max_accuracy_m,
-        tolerance_m,
-        timezone,
-    ): (
-        String,
-        String,
-        bool,
-        Option<String>,
-        i32,
-        f32,
-        f32,
-        String,
-    ) = sqlx::query_as(
-        "SELECT display_name, short_name, logo IS NOT NULL, brand_color, location_retention_days, max_accuracy_m, tolerance_m, timezone \
-         FROM organisation_settings WHERE id = 1",
+    let row: SettingsRow = sqlx::query_as(
+        "SELECT display_name, short_name, logo IS NOT NULL AS has_logo, brand_color, \
+         location_retention_days, max_accuracy_m, tolerance_m, timezone, missing_start_after, \
+         missing_stop_after_minutes FROM organisation_settings WHERE id = 1",
     )
     .fetch_one(pool)
     .await?;
-    let timezone = timezone
+    let timezone = row
+        .timezone
         .parse()
         .map_err(|_| RepoError::InvalidValue("timezone"))?;
     Ok(OrgSettings {
-        display_name,
-        short_name,
-        has_logo,
-        brand_color,
-        retention_days,
+        display_name: row.display_name,
+        short_name: row.short_name,
+        has_logo: row.has_logo,
+        brand_color: row.brand_color,
+        retention_days: row.location_retention_days,
         zone: ZoneConfig {
-            max_accuracy_m: f64::from(max_accuracy_m),
-            tolerance_m: f64::from(tolerance_m),
+            max_accuracy_m: f64::from(row.max_accuracy_m),
+            tolerance_m: f64::from(row.tolerance_m),
         },
         timezone,
+        signals: SignalSettings {
+            missing_start_after: row.missing_start_after,
+            missing_stop_after_minutes: u32::try_from(row.missing_stop_after_minutes)
+                .map_err(|_| RepoError::InvalidValue("missing_stop_after_minutes"))?,
+        },
     })
+}
+
+/// Saves the signal settings. `None` for the start time switches that signal off. Callers write
+/// the audit row.
+pub async fn update_signals(pool: &PgPool, signals: &SignalSettings) -> Result<()> {
+    sqlx::query(
+        "UPDATE organisation_settings SET missing_start_after = $1, missing_stop_after_minutes = $2, \
+         updated_at = now() WHERE id = 1",
+    )
+    .bind(signals.missing_start_after)
+    .bind(i32::try_from(signals.missing_stop_after_minutes).map_err(|_| {
+        RepoError::InvalidValue("missing_stop_after_minutes")
+    })?)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// The organisation fields an admin can edit (setup wizard and A0).
@@ -91,6 +113,41 @@ pub async fn update_profile(pool: &PgPool, profile: &OrgProfile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn signals_default_to_ten_and_twelve_hours_and_can_be_changed(pool: PgPool) {
+        let s = get_settings(&pool).await.unwrap().signals;
+        assert_eq!(s, SignalSettings::default());
+        update_signals(
+            &pool,
+            &SignalSettings {
+                missing_start_after: None,
+                missing_stop_after_minutes: 90,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            get_settings(&pool).await.unwrap().signals,
+            SignalSettings {
+                missing_start_after: None,
+                missing_stop_after_minutes: 90,
+            }
+        );
+        // The database refuses a stop time outside 1 to 1440 minutes.
+        assert!(matches!(
+            update_signals(
+                &pool,
+                &SignalSettings {
+                    missing_start_after: NaiveTime::from_hms_opt(9, 30, 0),
+                    missing_stop_after_minutes: 0,
+                }
+            )
+            .await
+            .unwrap_err(),
+            RepoError::Db(_)
+        ));
+    }
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn get_settings_only_reads(pool: PgPool) {

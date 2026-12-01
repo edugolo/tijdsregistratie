@@ -2,9 +2,9 @@
 
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use crypto::DataKeys;
-use domain::{GeoPoint, SiteZone};
+use domain::{GeoPoint, SignalSettings, SiteZone};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -56,6 +56,9 @@ pub struct Site {
     pub created_at: DateTime<Utc>,
     /// Payroll cost centre (organisation configuration, not personal data).
     pub cost_centre: Option<String>,
+    /// Overrides of the organisation's signal settings; `None` means "as the organisation".
+    pub missing_start_after: Option<NaiveTime>,
+    pub missing_stop_after_minutes: Option<i32>,
 }
 
 /// Editable fields of a site.
@@ -86,6 +89,8 @@ struct SiteRow {
     active: bool,
     created_at: DateTime<Utc>,
     cost_centre: Option<String>,
+    missing_start_after: Option<NaiveTime>,
+    missing_stop_after_minutes: Option<i32>,
 }
 
 impl SiteRow {
@@ -108,13 +113,15 @@ impl SiteRow {
             active: self.active,
             created_at: self.created_at,
             cost_centre: self.cost_centre,
+            missing_start_after: self.missing_start_after,
+            missing_stop_after_minutes: self.missing_stop_after_minutes,
         })
     }
 }
 
 macro_rules! site_columns {
     () => {
-        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre"
+        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre, missing_start_after, missing_stop_after_minutes"
     };
 }
 
@@ -231,6 +238,45 @@ pub async fn list_sites(pool: &PgPool, keys: &DataKeys, active_only: bool) -> Re
     .into_iter()
     .map(|r| r.decrypt(keys))
     .collect()
+}
+
+/// The signal settings that apply at `site`: its override where it has one, otherwise the
+/// organisation's. `None` (a person without a site) gives the organisation's.
+pub fn signals_at(site: Option<&Site>, organisation: &SignalSettings) -> SignalSettings {
+    let Some(site) = site else {
+        return *organisation;
+    };
+    SignalSettings {
+        missing_start_after: site
+            .missing_start_after
+            .or(organisation.missing_start_after),
+        missing_stop_after_minutes: site
+            .missing_stop_after_minutes
+            .and_then(|m| u32::try_from(m).ok())
+            .unwrap_or(organisation.missing_stop_after_minutes),
+    }
+}
+
+/// Sets or clears (`None`) the signal overrides of a site. Fails with [`RepoError::NotFound`] if
+/// the site does not exist. Takes a pool or a transaction.
+pub async fn set_signals<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    missing_start_after: Option<NaiveTime>,
+    missing_stop_after_minutes: Option<i32>,
+) -> Result<()> {
+    let done = sqlx::query(
+        "UPDATE site SET missing_start_after = $2, missing_stop_after_minutes = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(missing_start_after)
+    .bind(missing_stop_after_minutes)
+    .execute(db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(RepoError::NotFound);
+    }
+    Ok(())
 }
 
 /// The zone of the site, or `None` if it has no coordinates yet.

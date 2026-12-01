@@ -8,6 +8,8 @@ use super::role::{self, Role};
 use super::role::{ScopeKind, StaffScope, scope_allows_sites, scope_from_roles};
 use super::site::{self, SiteInput, ZonePolicy};
 use super::{audit, person, settings};
+use chrono::NaiveTime;
+use domain::SignalSettings;
 
 fn keys() -> (DataKeys, BlindIndexKey) {
     (
@@ -229,6 +231,61 @@ async fn site_crud_and_zone(pool: PgPool) {
     no_geo.lng = None;
     let n = site::create_site(&pool, &k, &no_geo).await.unwrap();
     assert!(site::to_zone(&n).is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn site_signal_overrides_win_over_the_organisation(pool: PgPool) {
+    let (k, _) = keys();
+    let organisation = SignalSettings::default();
+    let plain = site::create_site(&pool, &k, &site_input("School A"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (plain.missing_start_after, plain.missing_stop_after_minutes),
+        (None, None)
+    );
+    assert_eq!(site::signals_at(None, &organisation), organisation);
+    assert_eq!(site::signals_at(Some(&plain), &organisation), organisation);
+    site::set_signals(
+        &pool,
+        plain.id,
+        NaiveTime::from_hms_opt(9, 15, 0),
+        Some(600),
+    )
+    .await
+    .unwrap();
+    let own = site::get_site(&pool, &k, plain.id).await.unwrap().unwrap();
+    assert_eq!(
+        (own.missing_start_after, own.missing_stop_after_minutes),
+        (NaiveTime::from_hms_opt(9, 15, 0), Some(600))
+    );
+    assert_eq!(
+        site::signals_at(Some(&own), &organisation),
+        SignalSettings {
+            missing_start_after: NaiveTime::from_hms_opt(9, 15, 0),
+            missing_stop_after_minutes: 600,
+        }
+    );
+    // Clearing both overrides returns to the organisation's values.
+    site::set_signals(&pool, plain.id, None, None)
+        .await
+        .unwrap();
+    let cleared = site::get_site(&pool, &k, plain.id).await.unwrap().unwrap();
+    assert_eq!(
+        site::signals_at(Some(&cleared), &organisation),
+        organisation
+    );
+    assert!(matches!(
+        site::set_signals(&pool, Uuid::new_v4(), None, Some(60))
+            .await
+            .unwrap_err(),
+        super::RepoError::NotFound
+    ));
+    assert!(
+        site::set_signals(&pool, plain.id, None, Some(0))
+            .await
+            .is_err()
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
