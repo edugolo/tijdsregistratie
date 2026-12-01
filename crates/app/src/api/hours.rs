@@ -168,6 +168,7 @@ pub async fn day_detail(person_id: Uuid, date: NaiveDate) -> Result<DayDetailDto
 }
 
 /// Refused (409 `period validated`) when the day lies in a validated period; reopen it first.
+/// A replacement in the minute its target already has is refused too (400 `same-time`).
 /// `reason` is 3 to 500 characters. Returns the day as it is afterwards.
 #[post("/api/hours/correct")]
 pub async fn correct(

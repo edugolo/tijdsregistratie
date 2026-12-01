@@ -50,6 +50,9 @@ pub enum HoursError {
     /// The day lies in a validated period.
     #[error("period validated")]
     PeriodValidated,
+    /// A replacement to the minute its target already has: it would change nothing.
+    #[error("same time")]
+    SameTime,
     #[error("conflict: {0}")]
     Conflict(&'static str),
     #[error("internal error")]
@@ -84,6 +87,7 @@ impl From<HoursError> for ServerFnError {
             HoursError::NotFound => (404, "not found"),
             HoursError::Invalid(_) => (400, "invalid input"),
             HoursError::PeriodValidated => (409, "period validated"),
+            HoursError::SameTime => (400, "same-time"),
             HoursError::Conflict(_) => (409, "conflict"),
             HoursError::Internal => (500, "internal error"),
         };
@@ -191,6 +195,13 @@ fn correction_time(tz: Tz, date: NaiveDate, ms: i64, now: DateTime<Utc>) -> Resu
         return Err(HoursError::Invalid("time"));
     }
     Ok(at)
+}
+
+/// Whether a correction time lies in the minute of `at`. Staff see and enter times as `HH:MM`,
+/// so a raw event with seconds (08:12:34) and a replacement on that minute (08:12) are the same
+/// time to them; a replacement that does not move the minute changes nothing.
+fn same_minute(new_time: i64, at: DateTime<Utc>) -> bool {
+    new_time.div_euclid(60_000) == ms(at).div_euclid(60_000)
 }
 
 pub(super) fn check_period(from: NaiveDate, to: NaiveDate, max_days: i64) -> Result<()> {
@@ -753,10 +764,10 @@ pub async fn correct(
     let (target, kind, corrected_ts, voids_event, field) = match change {
         CorrectionChangeDto::Replace { event_id, new_time } => {
             let e = effective(event_id)?;
-            // The time the event already has (as far as the client can see it) changes nothing:
-            // refuse it like any other impossible time.
-            if new_time == ms(e.event.at) {
-                return Err(HoursError::Invalid("time"));
+            // A replacement in the minute the event already has (as far as the client can see
+            // it) changes nothing: refuse it, with a reason of its own.
+            if same_minute(new_time, e.event.at) {
+                return Err(HoursError::SameTime);
             }
             (
                 target_of(event_id),
@@ -1142,6 +1153,19 @@ mod tests {
             "future"
         );
         assert!(correction_time(BRU, d(2), i64::MAX, now()).is_err());
+    }
+
+    #[test]
+    fn a_replacement_in_the_minute_of_an_event_is_the_same_time() {
+        // The raw event carries seconds; the form sends the minute it shows.
+        let recorded = at(2, 7, 0) + chrono::Duration::milliseconds(34_567);
+        let sent = |t: DateTime<Utc>| t.timestamp_millis();
+        assert!(same_minute(sent(at(2, 7, 0)), recorded));
+        assert!(same_minute(sent(recorded), recorded));
+        // Up to the last millisecond of the minute, not one millisecond further.
+        assert!(same_minute(sent(at(2, 7, 0)) + 59_999, recorded));
+        assert!(!same_minute(sent(at(2, 7, 1)), recorded));
+        assert!(!same_minute(sent(at(2, 6, 59)) + 59_999, recorded));
     }
 
     #[test]
@@ -1791,7 +1815,8 @@ mod tests {
                 .map(drop),
             Ok(())
         );
-        // Not on the day, in the future, unknown event, future day.
+        // Not on the day, in the future (another minute than the event has), unknown event,
+        // future day.
         assert_eq!(
             go(replace(at(3, 7, 5)), REASON, d(2), now())
                 .await
@@ -1799,7 +1824,7 @@ mod tests {
             HoursError::Invalid("time")
         );
         assert_eq!(
-            go(replace(at(2, 7, 5)), REASON, d(2), at(2, 6, 0))
+            go(replace(at(2, 8, 0)), REASON, d(2), at(2, 6, 0))
                 .await
                 .unwrap_err(),
             HoursError::Invalid("time")
@@ -1834,51 +1859,67 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn correct_refuses_a_replacement_that_changes_nothing(pool: PgPool) {
+    async fn correct_refuses_a_replacement_in_the_minute_the_event_already_has(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        let (start, _) = eva_monday(&pool, &k, &s).await;
+        // A raw event carries seconds: 08:00:34.567 reads as 08:00, and the replace form opens
+        // with 08:00 filled in.
+        let recorded = at(2, 7, 0) + chrono::Duration::milliseconds(34_567);
+        let start = clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            recorded,
+            ZoneStatus::InZone,
+        )
+        .await;
         let before = audit_count(&pool).await;
         let replace = |event_id, t: DateTime<Utc>| CorrectionChangeDto::Replace {
             event_id,
             new_time: t.timestamp_millis(),
         };
-        // The time the event was recorded with.
-        let r = correct(
-            &e,
-            &s.mgr_a,
-            s.emp_a,
-            d(2),
-            replace(start, at(2, 7, 0)),
-            REASON,
-            now(),
-        )
-        .await;
-        assert_eq!(r.unwrap_err(), HoursError::Invalid("time"));
-        // The time an earlier replacement set.
+        // What the client gets to know of a refusal.
+        async fn refusal(
+            e: &StaffEnv<'_>,
+            scope: &StaffScope,
+            person_id: Uuid,
+            change: CorrectionChangeDto,
+        ) -> ServerFnError {
+            correct(e, scope, person_id, d(2), change, REASON, now())
+                .await
+                .map_err(ServerFnError::from)
+                .unwrap_err()
+        }
+        fn same_time(error: &ServerFnError) -> bool {
+            matches!(error, ServerFnError::ServerError { code: 400, message, .. } if message == "same-time")
+        }
+        // The minute the event was recorded with, up to its last millisecond.
+        assert!(same_time(
+            &refusal(&e, &s.mgr_a, s.emp_a, replace(start, at(2, 7, 0))).await
+        ));
+        let last = at(2, 7, 0) + chrono::Duration::milliseconds(59_999);
+        assert!(same_time(
+            &refusal(&e, &s.mgr_a, s.emp_a, replace(start, last)).await
+        ));
+        // The next minute is another time.
         correct(
             &e,
             &s.mgr_a,
             s.emp_a,
             d(2),
-            replace(start, at(2, 7, 5)),
+            replace(start, at(2, 7, 1)),
             REASON,
             now(),
         )
         .await
         .unwrap();
-        let r = correct(
-            &e,
-            &s.hr,
-            s.emp_a,
-            d(2),
-            replace(start, at(2, 7, 5)),
-            REASON,
-            now(),
-        )
-        .await;
-        assert_eq!(r.unwrap_err(), HoursError::Invalid("time"));
+        // The time an earlier replacement set.
+        assert!(same_time(
+            &refusal(&e, &s.hr, s.emp_a, replace(start, at(2, 7, 1))).await
+        ));
         // The time an addition was added with.
         let det = correct(
             &e,
@@ -1895,17 +1936,9 @@ mod tests {
         .await
         .unwrap();
         let added = det.corrections.last().unwrap().id;
-        let r = correct(
-            &e,
-            &s.admin,
-            s.emp_a,
-            d(2),
-            replace(added, at(2, 16, 0)),
-            REASON,
-            now(),
-        )
-        .await;
-        assert_eq!(r.unwrap_err(), HoursError::Invalid("time"));
+        assert!(same_time(
+            &refusal(&e, &s.admin, s.emp_a, replace(added, at(2, 16, 0))).await
+        ));
         // Only the two real changes were written, each with its audit row.
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM correction")
             .fetch_one(&pool)

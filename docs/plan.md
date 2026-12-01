@@ -229,8 +229,9 @@ Encrypted columns marked 🔒.
   event, voids it, or (no target) adds a missing event; an addition can itself be replaced or voided
   through `target_correction_id`. The latest correction per target wins; `time_event` is never touched.
   A correction keeps its target on the same local day. Audit rows never contain the reason.
-  A replacement to the time its target already has changes nothing and is refused as an invalid
-  time. `created_at` is the time of the insert, taken under the person lock, so concurrent
+  A replacement in the minute its target already has changes nothing and is refused with an
+  error of its own (400 `same-time`): staff see and enter times as `HH:MM`, so a raw event with
+  seconds (08:12:34) and its replacement on 08:12 are the same time to them. `created_at` is the time of the insert, taken under the person lock, so concurrent
   corrections are ordered as they were applied. The day detail also says what each replacement
   replaced (`previous_at`: the time its target had just before, as recorded, set by an earlier
   correction or added with) and shows the recorded time of a moved event next to its effective
