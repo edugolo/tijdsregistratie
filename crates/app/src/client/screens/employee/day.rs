@@ -1,6 +1,8 @@
 use dioxus::prelude::*;
 use domain::{FREE_TEXT_MAX_CHARS, FreeTextError, check_free_text};
 
+use super::MyHoursLink;
+
 use crate::client::components::{
     ActionKind, DaySummaryCard, Icon, MainActionButton, NoticeCard, PrimaryButton, Screen,
     SecondaryButton, StatusChip, Tone,
@@ -56,6 +58,7 @@ pub fn Home(
                     {fl!(LANGUAGE_LOADER, "home-message", from = message.from.as_str(), text = message.text.as_str())}
                 }
             }
+            MyHoursLink {}
         }
     }
 }
@@ -217,6 +220,7 @@ pub fn Stopped(
             DaySummaryCard { started, stopped, break_minutes, worked_minutes }
             div { class: "spacer" }
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "stopped-bye")} }
+            MyHoursLink {}
         }
     }
 }

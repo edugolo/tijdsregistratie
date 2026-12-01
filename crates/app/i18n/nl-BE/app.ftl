@@ -604,3 +604,21 @@ free-text-invalid = Deze tekst bevat tekens die we niet kunnen bewaren. Typ hem 
 
 # --- free text display ---
 free-text-note-label = Uitleg:
+
+# --- my hours (employee) ---
+my-hours-title = Mijn uren
+my-hours-link = Mijn uren
+my-hours-weeks-label = Weken
+my-hours-this-week = Deze week
+my-hours-last-week = Vorige week
+my-hours-next-week = Volgende week
+my-hours-week-range = { $from } – { $to }
+my-hours-day-times = { $start } – { $stop }
+my-hours-day-with-times = { $date } · { $times } · { $worked }
+my-hours-day-without-times = { $date } · { $worked }
+my-hours-totals = Gewerkt { $worked } · contract { $contract } · { $difference }
+my-hours-mark-corrected = aangepast
+my-hours-mark-missing-stop = niet gestopt
+my-hours-mark-out-of-zone = buiten de school
+my-hours-empty = Geen uren in deze week.
+my-hours-back = Terug
