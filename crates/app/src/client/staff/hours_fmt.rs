@@ -1,6 +1,6 @@
-//! Pure helpers of the "Uren" screens: period presets, durations, clock input and the status of a
-//! validated period. No browser calls, so everything here is unit tested. Day labels and the
-//! Monday of a week are shared with the employee screens and live in `crate::client::fmt`.
+//! Pure helpers of the "Uren" screens: period presets, clock input and the status of a validated
+//! period. No browser calls, so everything here is unit tested. Day labels, the Monday of a week,
+//! durations and differences are shared with the employee screens and live in `crate::client::fmt`.
 
 use chrono::{Datelike, Duration, NaiveDate};
 
@@ -83,36 +83,6 @@ pub fn validation_range(
 ) -> Option<(NaiveDate, NaiveDate)> {
     let to = to.min(today.pred_opt()?);
     (from <= to).then_some((from, to))
-}
-
-/// `7 u 18`.
-pub fn format_duration(minutes: u32) -> String {
-    format!("{} u {:02}", minutes / 60, minutes % 60)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sign {
-    Plus,
-    Minus,
-    Zero,
-}
-
-pub fn sign_of(minutes: i32) -> Sign {
-    match minutes {
-        0 => Sign::Zero,
-        m if m > 0 => Sign::Plus,
-        _ => Sign::Minus,
-    }
-}
-
-/// `+0 u 42`, `-1 u 05`; a difference of zero has no sign.
-pub fn format_deviation(minutes: i32) -> String {
-    let text = format_duration(minutes.unsigned_abs());
-    match sign_of(minutes) {
-        Sign::Plus => format!("+{text}"),
-        Sign::Minus => format!("-{text}"),
-        Sign::Zero => text,
-    }
 }
 
 /// Contract input: `7:18`, `07:30`, `24:00` or whole hours (`7`). At most 24 hours.
@@ -329,25 +299,6 @@ mod tests {
             validation_range(d(2026, 11, 25), d(2026, 11, 29), today),
             None
         );
-    }
-
-    #[test]
-    fn durations_read_as_hours_and_minutes() {
-        assert_eq!(format_duration(438), "7 u 18");
-        assert_eq!(format_duration(0), "0 u 00");
-        assert_eq!(format_duration(65), "1 u 05");
-        assert_eq!(format_duration(1440), "24 u 00");
-    }
-
-    #[test]
-    fn a_deviation_always_has_its_sign() {
-        assert_eq!(format_deviation(42), "+0 u 42");
-        assert_eq!(format_deviation(-65), "-1 u 05");
-        assert_eq!(format_deviation(0), "0 u 00");
-        assert_eq!(format_deviation(i32::MIN), "-35791394 u 08");
-        assert_eq!(sign_of(1), Sign::Plus);
-        assert_eq!(sign_of(-1), Sign::Minus);
-        assert_eq!(sign_of(0), Sign::Zero);
     }
 
     #[test]
