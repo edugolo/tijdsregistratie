@@ -1,9 +1,11 @@
 //! Pure helpers of the "Uren" screens: period presets, durations, clock input and the status of a
-//! validated period. No browser calls, so everything here is unit tested.
+//! validated period. No browser calls, so everything here is unit tested. Day labels and the
+//! Monday of a week are shared with the employee screens and live in `crate::client::fmt`.
 
 use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::api::hours::PersonHoursDto;
+use crate::client::fmt::monday_of;
 
 /// Longest range the overview shows, in days (the server refuses more).
 pub const MAX_RANGE_DAYS: i64 = 62;
@@ -26,10 +28,6 @@ impl Preset {
         Self::LastMonth,
         Self::Custom,
     ];
-}
-
-fn monday_of(date: NaiveDate) -> NaiveDate {
-    date - Duration::days(i64::from(date.weekday().num_days_from_monday()))
 }
 
 fn month_range(year: i32, month: u32) -> Option<(NaiveDate, NaiveDate)> {
@@ -151,17 +149,6 @@ pub fn parse_clock(text: &str) -> Option<(u32, u32)> {
 #[cfg(any(feature = "web", test))]
 pub fn clock_label(hour: u32, minute: u32) -> String {
     format!("{hour:02}:{minute:02}")
-}
-
-/// `di 19 nov`.
-pub fn day_label(date: NaiveDate) -> String {
-    const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
-    ];
-    let weekday = DAYS[date.weekday().num_days_from_monday() as usize];
-    let month = MONTHS[date.month0() as usize];
-    format!("{weekday} {} {month}", date.day())
 }
 
 /// Why a correction reason would be refused, by the same rule as the server.
@@ -393,14 +380,6 @@ mod tests {
         assert_eq!(parse_clock("07:60"), None);
         assert_eq!(parse_clock(""), None);
         assert_eq!(clock_label(7, 5), "07:05");
-    }
-
-    #[test]
-    fn days_are_labelled_like_the_design_says() {
-        assert_eq!(day_label(d(2026, 11, 19)), "do 19 nov");
-        assert_eq!(day_label(d(2026, 11, 24)), "di 24 nov");
-        assert_eq!(day_label(d(2026, 3, 1)), "zo 1 mrt");
-        assert_eq!(day_label(d(2026, 5, 4)), "ma 4 mei");
     }
 
     #[test]
