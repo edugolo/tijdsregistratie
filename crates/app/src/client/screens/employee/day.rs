@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use dioxus::prelude::*;
 use domain::{FREE_TEXT_MAX_CHARS, FreeTextError, check_free_text};
 use uuid::Uuid;
@@ -22,22 +24,25 @@ pub struct Message {
 /// The unread messages under a day screen: at most [`MESSAGES_SHOWN`] cards, oldest first, and
 /// above them how many are new when more are waiting. They stand below the START or STOP button
 /// and never hold up a registration.
+///
+/// The container is always there and a polite live region, so cards that arrive while the page
+/// is open (back from the background) are announced.
 #[component]
 pub fn MessageList(
     messages: Vec<Message>,
     /// How many messages are new in total, only when more than the cards shown are waiting.
     #[props(default)]
     more: Option<usize>,
-    /// The message whose "Gelezen" is on its way to the server.
+    /// The messages whose "Gelezen" is on its way to the server.
     #[props(default)]
-    reading: Option<Uuid>,
-    /// The message whose "Gelezen" failed: its card stays and says so.
+    reading: HashSet<Uuid>,
+    /// The messages whose "Gelezen" failed: their cards stay and say so.
     #[props(default)]
-    failed: Option<Uuid>,
+    failed: HashSet<Uuid>,
     on_read: EventHandler<Uuid>,
 ) -> Element {
     rsx! {
-        div { class: "messages",
+        div { class: "messages", "aria-live": "polite",
             if let Some(total) = more {
                 p { class: "text-sub", role: "status",
                     {fl!(LANGUAGE_LOADER, "msg-new-count", count = total)}
@@ -50,8 +55,8 @@ pub fn MessageList(
                         MessageCard {
                             key: "{id}",
                             message,
-                            busy: reading == Some(id),
-                            failed: failed == Some(id),
+                            busy: reading.contains(&id),
+                            failed: failed.contains(&id),
                             on_read,
                         }
                     }
@@ -61,11 +66,18 @@ pub fn MessageList(
     }
 }
 
+/// Id of a message card's "Gelezen" button, to move the focus to it (`#` + this).
+pub fn read_button_id(id: Uuid) -> String {
+    format!("read-{id}")
+}
+
 /// One message in the look of a notice card: who wrote it and when, the text itself, and
-/// "Gelezen", which removes the card once the server confirmed.
+/// "Gelezen", which removes the card once the server confirmed. While that is on its way the
+/// button is not `disabled` (it would lose the focus) but says so and ignores a tap.
 #[component]
 fn MessageCard(message: Message, busy: bool, failed: bool, on_read: EventHandler<Uuid>) -> Element {
     let Message { id, from, at, text } = message;
+    let button = read_button_id(id);
     rsx! {
         div { class: "notice-card message", role: "note",
             Icon { name: "message-square", size: 18 }
@@ -73,12 +85,17 @@ fn MessageCard(message: Message, busy: bool, failed: bool, on_read: EventHandler
                 div { class: "message-head",
                     span { class: "text-sub", {at} }
                     button {
+                        id: "{button}",
                         class: "btn-read",
                         r#type: "button",
-                        disabled: busy,
+                        "aria-disabled": "{busy}",
                         "aria-busy": "{busy}",
                         aria_label: fl!(LANGUAGE_LOADER, "msg-read-of", name = from.as_str()),
-                        onclick: move |_| on_read.call(id),
+                        onclick: move |_| {
+                            if !busy {
+                                on_read.call(id);
+                            }
+                        },
                         {fl!(LANGUAGE_LOADER, "msg-read")}
                     }
                 }

@@ -65,21 +65,22 @@ impl std::fmt::Display for ScreenId {
     }
 }
 
-/// The message cards of the preview: `(who, when, text)` per unread message.
+/// The message cards of the preview: `(who, when, text)` per unread message. Their ids are
+/// fixed (1, 2, ...), so the keys of the cards stay the same between renders.
 fn messages(unread: &[(&str, &str, &str)], more: Option<usize>) -> Element {
     rsx! {
         MessageList {
             messages: unread
                 .iter()
-                .map(|(from, at, text)| Message {
-                    id: Uuid::new_v4(),
+                .enumerate()
+                .map(|(n, (from, at, text))| Message {
+                    id: Uuid::from_u128(n as u128 + 1),
                     from: from.to_string(),
                     at: at.to_string(),
                     text: text.to_string(),
                 })
                 .collect(),
             more,
-            failed: None,
             on_read: EventHandler::new(|_: Uuid| {}),
         }
     }

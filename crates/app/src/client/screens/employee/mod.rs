@@ -5,6 +5,7 @@ mod onboarding;
 
 pub use day::{
     Home, LoadFailed, Loading, Message, MessageList, NoteState, OutOfZone, Stopped, Working,
+    read_button_id,
 };
 pub use onboarding::{
     CreateKey, EnterCode, InvalidCode, IosInstall, LocationExplain, Login, Welcome,

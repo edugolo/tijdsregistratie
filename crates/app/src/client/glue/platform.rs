@@ -102,6 +102,21 @@ pub fn is_standalone() -> bool {
     media || ios
 }
 
+/// Moves the keyboard and screen reader focus to the first element that matches `selector`.
+/// Does nothing when there is none, or when it cannot be focused.
+pub fn focus(selector: &str) {
+    let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(selector).ok().flatten())
+    else {
+        return;
+    };
+    let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let _ = element.focus();
+}
+
 /// Best-effort haptic feedback; silently does nothing where unsupported (e.g. iOS).
 pub fn vibrate(ms: u32) {
     if let Some(window) = web_sys::window() {

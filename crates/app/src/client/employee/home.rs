@@ -1,5 +1,7 @@
 //! `/`: E4 start, E5 working, E6 warning, E7 day summary.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
 use domain::EventKind;
@@ -7,8 +9,9 @@ use uuid::Uuid;
 
 use super::env;
 use super::logic::{
-    Aftermath, Cards, Destination, ZoneNotice, after_accepted, after_zone_ok, destination_for,
-    elapsed_minutes, local_text, message_cards, refusal_needs_message, server_message,
+    Aftermath, Cards, Destination, ZoneNotice, after_accepted, after_zone_ok, card_after_read,
+    destination_for, elapsed_minutes, local_text, message_cards, refusal_needs_message,
+    server_message,
 };
 use super::{go, use_org_name};
 use crate::api::auth::{Me, me};
@@ -19,6 +22,7 @@ use crate::client::components::StaffLinkVisible;
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::screens::employee::{
     Home, LoadFailed, Loading, Message, MessageList, NoteState, OutOfZone, Stopped, Working,
+    read_button_id,
 };
 use crate::client::staff::timing::{date_label, set_org_timezone, time_label};
 use i18n_embed_fl::fl;
@@ -26,6 +30,10 @@ use i18n_embed_fl::fl;
 const TICK_MS: u32 = 30_000;
 const FIX_TIMEOUT_MS: u32 = 10_000;
 const VIBRATE_MS: u32 = 30;
+/// Where focus goes after the last message card went away: the START or STOP button, or on the
+/// day summary the heading, since there is no button there.
+const MAIN_ACTION: &str = ".main-action";
+const SCREEN_TITLE: &str = ".screen-body h1";
 
 /// `/`: needs a session; sends everyone else to where they belong.
 #[component]
@@ -214,8 +222,18 @@ fn Clocking(me: Me) -> Element {
         list: use_signal(Vec::new),
         loads: use_signal(|| 0u32),
     };
-    let mut reading = use_signal(|| None::<Uuid>);
-    let mut read_failed = use_signal(|| None::<Uuid>);
+    // Per message, so finishing one card's "Gelezen" never enables or clears another's.
+    let mut reading = use_signal(HashSet::<Uuid>::new);
+    let mut read_failed = use_signal(HashSet::<Uuid>::new);
+    // Where focus goes after a message card went away, and how often it moved: the effect runs
+    // once that DOM change is applied.
+    let mut focus_moves = use_signal(|| 0u32);
+    let mut focus_target = use_signal(String::new);
+    use_effect(move || {
+        if focus_moves() > 0 {
+            env::focus(&focus_target.read());
+        }
+    });
     // The message cards show their times in the organisation time zone, like the staff pages.
     let timezone = me.timezone.clone();
     use_effect(move || set_org_timezone(&timezone));
@@ -266,13 +284,24 @@ fn Clocking(me: Me) -> Element {
     };
 
     let mut read = move |id: Uuid| {
-        reading.set(Some(id));
-        read_failed.set(None);
+        // Decided while the card is still there: the card that takes its place gets the focus,
+        // else the main action (the heading on the day summary).
+        let waiting: Vec<Uuid> = inbox.list.read().iter().map(|m| m.id).collect();
+        let target = match card_after_read(&waiting, id) {
+            Some(next) => format!("#{}", read_button_id(next)),
+            None if matches!(phase(), Phase::Summary { .. }) => SCREEN_TITLE.to_string(),
+            None => MAIN_ACTION.to_string(),
+        };
+        reading.write().insert(id);
+        read_failed.write().remove(&id);
         spawn(async move {
-            if !inbox.read(id).await {
-                read_failed.set(Some(id));
+            if inbox.read(id).await {
+                focus_target.set(target);
+                focus_moves += 1;
+            } else {
+                read_failed.write().insert(id);
             }
-            reading.set(None);
+            reading.write().remove(&id);
         });
     };
 

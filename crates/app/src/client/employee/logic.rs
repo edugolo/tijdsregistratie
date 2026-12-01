@@ -3,6 +3,7 @@
 use chrono::{DateTime, Timelike, Utc};
 use dioxus::prelude::ServerFnError;
 use domain::{EventKind, ZoneStatus};
+use uuid::Uuid;
 
 use super::env::PasskeyError;
 use crate::api::auth::Me;
@@ -165,6 +166,18 @@ pub fn message_cards<T: Clone>(unread: &[T]) -> Cards<T> {
         shown: shown.to_vec(),
         more: (!waiting.is_empty()).then_some(unread.len()),
     }
+}
+
+/// The unread message whose card takes the place of `read` once that card is gone: the one at
+/// the same position among the cards shown (a fourth message steps forward). `None` when it was
+/// the last card.
+pub fn card_after_read(unread: &[Uuid], read: Uuid) -> Option<Uuid> {
+    let position = message_cards(unread)
+        .shown
+        .iter()
+        .position(|id| *id == read)?;
+    let remaining: Vec<Uuid> = unread.iter().copied().filter(|id| *id != read).collect();
+    message_cards(&remaining).shown.get(position).copied()
 }
 
 /// What the home screen shows after the server accepted a tap.
@@ -425,5 +438,16 @@ mod tests {
         // Down to three: the line goes.
         let cards = message_cards(&["c", "d", "e"]);
         assert_eq!(cards.more, None);
+    }
+
+    #[test]
+    fn the_next_card_takes_the_place_of_a_read_one() {
+        let ids: Vec<Uuid> = (1..=5).map(Uuid::from_u128).collect();
+        assert_eq!(card_after_read(&ids, ids[0]), Some(ids[1]));
+        assert_eq!(card_after_read(&ids, ids[1]), Some(ids[2]));
+        // The fourth, so far hidden behind the three cards, steps forward.
+        assert_eq!(card_after_read(&ids, ids[2]), Some(ids[3]));
+        assert_eq!(card_after_read(&ids[..3], ids[2]), None, "the last card");
+        assert_eq!(card_after_read(&ids[..1], ids[0]), None);
     }
 }

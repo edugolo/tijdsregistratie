@@ -2,6 +2,7 @@
 //! inert stand-ins, which are never reached because effects and event handlers only run in the
 //! browser.
 
+#[cfg(feature = "web")]
 use dioxus::prelude::*;
 
 use crate::api::clock::FixDto;
@@ -44,6 +45,11 @@ mod imp {
 
     pub fn is_ios_safari() -> bool {
         platform::is_ios_safari()
+    }
+
+    /// Moves the focus to the first element that matches the CSS `selector`.
+    pub fn focus(selector: &str) {
+        platform::focus(selector);
     }
 
     pub fn can_prompt_install() -> bool {
@@ -131,6 +137,8 @@ mod imp {
     pub fn is_ios_safari() -> bool {
         false
     }
+
+    pub fn focus(_selector: &str) {}
 
     pub fn can_prompt_install() -> bool {
         false

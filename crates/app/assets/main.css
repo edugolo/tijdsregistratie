@@ -72,7 +72,7 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 .message-error { margin: 4px 0 0; display: flex; align-items: center; gap: 6px; color: var(--md-error); }
 .btn-read { flex: none; min-height: 48px; padding: 0 12px; border: 0; border-radius: var(--radius); background: transparent; color: var(--md-primary); font: inherit; font-weight: 600; cursor: pointer; }
 .btn-read:hover { background: var(--md-surface-container-high); }
-.btn-read:disabled { opacity: .6; cursor: progress; }
+.btn-read[aria-disabled="true"] { opacity: .6; cursor: progress; }
 
 /* Day summary card. */
 .summary-card { width: 100%; background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant); border-radius: var(--radius); padding: 4px 14px; margin: 0; }
