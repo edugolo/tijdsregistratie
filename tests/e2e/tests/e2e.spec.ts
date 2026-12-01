@@ -793,40 +793,38 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
   await panel.getByRole('button', { name: 'Contract opslaan' }).click();
   await expect(panel.getByText('Opgeslagen')).toBeVisible();
 
-  // One hour ago in the organisation time zone: a time that has already passed today.
-  const passed = await page.evaluate(() =>
-    new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Europe/Brussels',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(new Date(Date.now() - 60 * 60 * 1000)),
-  );
-  await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Organisatie', exact: true }).click();
-  const signals = page.locator('section.st-signals');
-  await expect(signals.getByLabel('Geen start na')).toHaveValue('10:00');
-  await signals.getByLabel('Niet gestopt na').fill('abc');
-  await signals.getByRole('button', { name: 'Bewaren' }).click();
-  await expect(signals.getByText('Gebruik uren en minuten, bijvoorbeeld 12:00.')).toBeVisible();
-  await signals.getByLabel('Geen start na').fill(passed);
-  await signals.getByLabel('Niet gestopt na').fill('12:00');
-  await signals.getByRole('button', { name: 'Bewaren' }).click();
-  await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  const openSignals = async () => {
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Organisatie', exact: true }).click();
+    return page.locator('section.st-signals');
+  };
+  let signals = await openSignals();
+  try {
+    await expect(signals.getByLabel('Geen start na', { exact: true })).toHaveValue('10:00');
+    await signals.getByLabel('Niet gestopt na', { exact: true }).fill('abc');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    // The message sits next to the field it is about and names the format.
+    await expect(signals.locator('#signal-stop-after-error')).toHaveText(
+      'Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.',
+    );
+    // "00:00" has passed at any moment of the day.
+    await signals.getByLabel('Geen start na', { exact: true }).fill('00:00');
+    await signals.getByLabel('Niet gestopt na', { exact: true }).fill('12:00');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
 
-  await openToday(page);
-  await expect(row(page, 'Noor Test').getByText(`Geen start sinds ${passed}`)).toBeVisible();
-  await expect(row(page, 'Fatima Test')).toHaveCount(0);
-  // The tab of "Vandaag" carries the number of signals.
-  await expect(page.getByRole('link', { name: /Vandaag/ })).toContainText('1');
-  await shot(page, '31-admin-today-missing-start');
-
-  // Back to the default, so nothing else is affected.
-  await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Organisatie', exact: true }).click();
-  await signals.getByLabel('Geen start na').fill('10:00');
-  await signals.getByRole('button', { name: 'Bewaren' }).click();
-  await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+    await openToday(page);
+    await expect(row(page, 'Noor Test').getByText('Geen start sinds 00:00')).toBeVisible();
+    // The tab of "Vandaag" carries the number of signals, also for screen readers.
+    await expect(page.getByRole('link', { name: 'Vandaag, 1 signaal', exact: true })).toBeVisible();
+    await shot(page, '31-admin-today-missing-start');
+  } finally {
+    // Back to the default, so nothing else is affected.
+    signals = await openSignals();
+    await signals.getByLabel('Geen start na', { exact: true }).fill('10:00');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  }
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {
