@@ -209,9 +209,11 @@ UI strings in one i18n module: nl-BE first, fr-BE and en next.
 Encrypted columns marked 🔒.
 
 - `organisation_settings` — single row: display name, short name, brand colour, logo (bytea, nullable),
-  time zone, retention days, zone defaults, setup_completed_at
+  time zone, retention days, zone defaults, setup_completed_at, signal settings (`missing_start_after`
+  time of day, NULL = off; `missing_stop_after_minutes`)
 - `setup_code` — code_hash, created_at, used_at (only while in setup mode)
-- `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text)
+- `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text),
+  optional signal overrides `missing_start_after` and `missing_stop_after_minutes` (NULL = as the organisation)
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
@@ -452,3 +454,31 @@ same link.
   `X-Forwarded-For`, set `TRUST_PROXY_HEADERS=true`, or every client shares one per-client bucket of
   50. Every failure is one generic `token-invalid`, and the database holds only a keyed hash of the
   short-lived code.
+
+## v0.0.1: signals for missing registrations (lastenboek 6.1)
+
+Staff already saw "Nog niet gestart" and "Niet gestopt"; from when a missing start or stop is a
+problem is now configurable, and the app draws attention to it.
+
+- **Settings**: `organisation_settings.missing_start_after` (local time of day in the organisation
+  time zone, default 10:00, NULL = signal off) and `missing_stop_after_minutes` (default 720,
+  1 to 1440). A school may override either value (`site.missing_start_after`,
+  `site.missing_stop_after_minutes`; NULL = as the organisation). The setting that applies to a
+  person's day comes from the school of the day's first recorded event, otherwise from the
+  person's first employee school, otherwise from the organisation. Configuration, not personal
+  data, so plaintext. Admins change them under Instellingen › Organisatie ("Signalen") and ›
+  Scholen; changes are audited as `settings.updated` and `site.updated` with field names only.
+- **Decision** (`domain::missing_signal`, pure): a day with an open start is "niet gestopt" once
+  the day is over, or today once `missing_stop_after_minutes` have passed since the open start; a
+  day with contract minutes for that weekday and no start is "geen start" once the local time has
+  reached `missing_start_after` (also on a day that is over). A missing stop wins: whoever never
+  stopped cannot have started again. Corrections count: the effective events decide.
+- **Vandaag**: both signals appear under "Aandacht nodig" with a chip ("Geen start sinds 10:00",
+  "Niet gestopt sinds 08:00") and are counted (`not_started`, `not_stopped`, `signals`); the
+  "Vandaag" tab of the staff app bar shows the number of signals in the scope. Same scope as the
+  rest of the page (managers their schools, HR and admins all). The forgotten stop of an earlier
+  day stays as it was.
+- **Uren**: the day flag "Geen start" next to "Niet gestopt" (today's "Niet gestopt" now also
+  appears once the configured time has passed, not only the next day); both count as open points
+  before a period is validated.
+- No push or e-mail (roadmap); the API gets nothing new.
