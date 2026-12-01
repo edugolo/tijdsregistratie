@@ -380,6 +380,30 @@ mod tests {
     }
 
     #[test]
+    fn history_agrees_with_apply_corrections_on_equal_created_at() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        // Equal `created_at`: the last position wins, so 11 replaced what 10 set.
+        let c = [
+            corr(10, Some(1), EventKind::Start, t(7, 0), false, 1),
+            corr(11, Some(1), EventKind::Start, t(9, 0), false, 1),
+        ];
+        assert_eq!(apply_corrections(&ev, &c)[0].event.at, t(9, 0));
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), Some(t(8, 12)));
+        assert_eq!(previous(&h, 11), Some(t(7, 0)));
+
+        // The other way round 10 wins and replaced what 11 set: same walk, other winner.
+        let c = [
+            corr(11, Some(1), EventKind::Start, t(9, 0), false, 1),
+            corr(10, Some(1), EventKind::Start, t(7, 0), false, 1),
+        ];
+        assert_eq!(apply_corrections(&ev, &c)[0].event.at, t(7, 0));
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 11), Some(t(8, 12)));
+        assert_eq!(previous(&h, 10), Some(t(9, 0)));
+    }
+
+    #[test]
     fn history_replacement_of_an_addition_shows_the_time_of_the_addition() {
         let c = [
             corr(10, None, EventKind::Stop, t(16, 0), false, 0),
