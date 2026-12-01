@@ -1,6 +1,6 @@
 # DESIGN.md
 
-Design guide for the time registration app. Mockups: `docs/design/flows-and-screens.{html,pdf,png}`.
+Design guide for the time registration app. Mockups: `docs/design/flows-and-screens.{html,pdf,png}` (original, historical) and `docs/design/screens.figcraft` (the screens as built, FigCraft file; `screens.png` is an overview).
 The organisation name and logo in the mockups are placeholders; branding is configurable per deployment.
 
 ## 1. Who we design for
