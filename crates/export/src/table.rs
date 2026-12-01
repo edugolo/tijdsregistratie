@@ -64,6 +64,7 @@ pub(crate) struct Table {
 struct Rec {
     person_key: String,
     person_name: String,
+    contract_type: String,
     site_code: Option<String>,
     date: NaiveDate,
     start: Option<NaiveTime>,
@@ -95,6 +96,7 @@ fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
             _ => out.push(Rec {
                 person_key: r.person_key.clone(),
                 person_name: r.person_name.clone(),
+                contract_type: r.contract_type.clone(),
                 site_code: r.site_code.clone(),
                 date: r.date,
                 start: r.start,
@@ -201,6 +203,7 @@ fn cell_for(
     Ok(match field {
         Field::PersonKey => Cell::Text(rec.person_key.clone()),
         Field::PersonName => Cell::Text(rec.person_name.clone()),
+        Field::ContractType => Cell::Text(rec.contract_type.clone()),
         Field::SiteCode => rec.site_code.clone().map_or(Cell::Empty, Cell::Text),
         Field::Date => date(rec.date),
         Field::Start => time(rec.start)?,

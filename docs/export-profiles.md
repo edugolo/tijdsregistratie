@@ -70,6 +70,7 @@ format = "%d/%m/%Y"
 | --- | --- | --- |
 | `person_key` | payroll / contract number | none |
 | `person_name` | name | none |
+| `contract_type` | code of the person's contract type (Instellingen > Contracttypes), empty if none | none |
 | `site_code` | site (cost centre), empty if none | none |
 | `date` | day | strftime, default `%Y-%m-%d` |
 | `start`, `stop` | clock times, empty if missing | strftime, default `%H:%M` |
@@ -131,6 +132,11 @@ People are never silently dropped.
 - `generic-csv`: all fields, one row per person per day, `;`, decimal comma, UTF-8.
 - `generic-xlsx`: the same as one typed Excel sheet.
 - `acerta-kalender`: see below.
+
+The shipped profiles have no `contract_type` column: their layout stays as it is, so files made
+earlier keep verifying. To hand the contract type code to your payroll software, copy a profile and
+add a column with `field = "contract_type"`. The cell holds the code (also of a type that was
+deactivated after it was assigned) or stays empty.
 
 ## Acerta
 

@@ -19,6 +19,7 @@ fn time(h: u32, m: u32) -> Option<NaiveTime> {
 fn row(
     key: &str,
     name: &str,
+    contract_type: &str,
     site: &str,
     d: NaiveDate,
     start: Option<NaiveTime>,
@@ -30,6 +31,7 @@ fn row(
     ExportRow {
         person_key: key.into(),
         person_name: name.into(),
+        contract_type: contract_type.into(),
         site_code: Some(site.into()),
         date: d,
         start,
@@ -49,6 +51,7 @@ fn sample() -> Vec<ExportRow> {
         row(
             "1002",
             "José Voorbeeld",
+            "",
             "NORTH",
             date(3, 30),
             time(13, 0),
@@ -60,6 +63,7 @@ fn sample() -> Vec<ExportRow> {
         row(
             "1001",
             "Anna Example",
+            "contractueel",
             "NORTH",
             date(3, 30),
             time(8, 0),
@@ -71,6 +75,7 @@ fn sample() -> Vec<ExportRow> {
         row(
             "1002",
             "José Voorbeeld",
+            "",
             "SOUTH",
             date(3, 28),
             time(7, 30),
@@ -82,6 +87,7 @@ fn sample() -> Vec<ExportRow> {
         row(
             "1001",
             "Anna Example",
+            "contractueel",
             "NORTH",
             date(3, 29),
             time(9, 0),
@@ -93,6 +99,7 @@ fn sample() -> Vec<ExportRow> {
         row(
             "1001",
             "Anna Example",
+            "contractueel",
             "NORTH",
             date(3, 28),
             time(8, 0),
@@ -104,6 +111,7 @@ fn sample() -> Vec<ExportRow> {
         row(
             "1002",
             "José Voorbeeld",
+            "",
             "NORTH",
             date(3, 30),
             time(8, 0),
@@ -262,6 +270,33 @@ fn generic_csv_golden() {
 1002;José Voorbeeld;SOUTH;2026-03-28;07:30;15:30;30;7,50;7,60;WORK;registered\r\n\
 1002;José Voorbeeld;NORTH;2026-03-30;08:00;15:10;0;4,17;7,60;WORK;registered\r\n";
     assert_eq!(text(&shipped("generic-csv"), &sample()), expected);
+}
+
+#[test]
+fn contract_type_column_holds_the_code_or_nothing() {
+    let p = custom(
+        "[[columns]]\nheader = \"key\"\nfield = \"person_key\"\n\
+         [[columns]]\nheader = \"type\"\nfield = \"contract_type\"\n",
+    );
+    // Anna has a type, José none: the cell stays empty.
+    let expected = "key;type\r\n1001;contractueel\r\n1001;contractueel\r\n1001;contractueel\r\n\
+1002;\r\n1002;\r\n";
+    assert_eq!(text(&p, &sample()), expected);
+    // It is a value of the person, so it is also there per period; it takes no format.
+    let per_period = custom(
+        "granularity = \"per_period\"\n[[columns]]\nheader = \"key\"\nfield = \"person_key\"\n\
+         [[columns]]\nheader = \"type\"\nfield = \"contract_type\"\n",
+    );
+    assert_eq!(
+        text(&per_period, &sample()),
+        "key;type\r\n1001;contractueel\r\n1002;\r\n"
+    );
+    let errors =
+        invalid("[[columns]]\nheader = \"t\"\nfield = \"contract_type\"\nformat = \"%Y\"\n");
+    assert!(
+        errors.iter().any(|e| e.contains("does not take a format")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -431,6 +466,7 @@ fn attack_rows() -> Vec<ExportRow> {
         row(
             "=cmd|' /C calc'!A0",
             ATTACK_NAME,
+            "",
             "@SUM(1+1)",
             date(3, 2),
             time(8, 0),
@@ -442,6 +478,7 @@ fn attack_rows() -> Vec<ExportRow> {
         row(
             "+1",
             "-2+3",
+            "",
             "\tTAB",
             date(3, 3),
             time(8, 0),
@@ -453,6 +490,7 @@ fn attack_rows() -> Vec<ExportRow> {
         row(
             "1003",
             "\rCR",
+            "",
             "-5",
             date(3, 4),
             time(8, 0),
@@ -502,7 +540,7 @@ fn only_plain_numbers_keep_their_leading_sign() {
         "line_ending = \"lf\"\nheader = false\n[[columns]]\nheader = \"n\"\nfield = \"person_name\"\n",
     );
     let value = |s: &str| {
-        let mut r = vec![row("1", s, "S", date(3, 2), None, None, 0, 60, 0)];
+        let mut r = vec![row("1", s, "", "S", date(3, 2), None, None, 0, 60, 0)];
         r[0].person_name = s.to_owned();
         text(&p, &r)
     };
