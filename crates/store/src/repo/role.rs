@@ -1,8 +1,10 @@
 //! Role assignments: employee and manager are per site, admin and hr (personeelsdienst) are
 //! organisation-wide.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -125,6 +127,22 @@ pub async fn employee_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>>
 
 pub async fn managed_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>> {
     sites_with_role(pool, person_id, Role::Manager).await
+}
+
+/// For each of the given people the moment of their earliest role at a school (people without
+/// one are absent): nobody can have a missing registration from before that.
+pub async fn first_site_assignment(
+    pool: &PgPool,
+    person_ids: &[Uuid],
+) -> Result<HashMap<Uuid, DateTime<Utc>>> {
+    let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT person_id, min(created_at) FROM role_assignment \
+         WHERE site_id IS NOT NULL AND person_id = ANY($1) GROUP BY person_id",
+    )
+    .bind(person_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 pub async fn is_admin(pool: &PgPool, person_id: Uuid) -> Result<bool> {

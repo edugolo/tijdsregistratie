@@ -198,6 +198,20 @@ pub async fn is_active<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<bool> {
     Ok(active.unwrap_or(false))
 }
 
+/// The ids of the active employees of any of `site_ids`, without decrypting anything.
+pub async fn ids_for_sites(pool: &PgPool, site_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if site_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT p.id FROM person p WHERE p.active AND p.id IN \
+         (SELECT person_id FROM role_assignment WHERE role = 'employee' AND site_id = ANY($1))",
+    )
+    .bind(site_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Employees of any of `site_ids`, sorted by name.
 pub async fn list_people_for_sites(
     pool: &PgPool,

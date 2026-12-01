@@ -23,6 +23,66 @@ pub fn parse_hhmm(text: &str) -> Option<NaiveTime> {
         .flatten()
 }
 
+/// A school's overrides of the organisation's [`SignalSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SignalOverrides {
+    /// The school switches the start signal off; it then sets no time of its own.
+    pub missing_start_off: bool,
+    /// The school's own start time; `None` follows the organisation.
+    pub missing_start_after: Option<NaiveTime>,
+    /// The school's own stop time; `None` follows the organisation.
+    pub missing_stop_after_minutes: Option<u32>,
+}
+
+/// The settings that apply at one school: its off switch, else its own time, else the
+/// organisation's. Without a school, the organisation's.
+pub fn settings_at(
+    overrides: Option<SignalOverrides>,
+    organisation: &SignalSettings,
+) -> SignalSettings {
+    let Some(o) = overrides else {
+        return *organisation;
+    };
+    SignalSettings {
+        missing_start_after: if o.missing_start_off {
+            None
+        } else {
+            o.missing_start_after.or(organisation.missing_start_after)
+        },
+        missing_stop_after_minutes: o
+            .missing_stop_after_minutes
+            .unwrap_or(organisation.missing_stop_after_minutes),
+    }
+}
+
+/// The most lenient settings of several schools, for someone who works at more than one and has
+/// nothing recorded yet: the start signal is off as soon as one school has it off, otherwise the
+/// latest start time; the stop time is the largest. Without schools, the organisation's.
+pub fn most_lenient(
+    overrides: &[SignalOverrides],
+    organisation: &SignalSettings,
+) -> SignalSettings {
+    if overrides.is_empty() {
+        return *organisation;
+    }
+    let each: Vec<SignalSettings> = overrides
+        .iter()
+        .map(|o| settings_at(Some(*o), organisation))
+        .collect();
+    SignalSettings {
+        missing_start_after: if each.iter().any(|s| s.missing_start_after.is_none()) {
+            None
+        } else {
+            each.iter().filter_map(|s| s.missing_start_after).max()
+        },
+        missing_stop_after_minutes: each
+            .iter()
+            .map(|s| s.missing_stop_after_minutes)
+            .max()
+            .unwrap_or(organisation.missing_stop_after_minutes),
+    }
+}
+
 impl Default for SignalSettings {
     fn default() -> Self {
         Self {
@@ -129,6 +189,77 @@ mod tests {
         ] {
             assert_eq!(parse_hhmm(bad), None, "{bad}");
         }
+    }
+
+    fn o(start: Option<u32>, stop: Option<u32>, off: bool) -> SignalOverrides {
+        SignalOverrides {
+            missing_start_off: off,
+            missing_start_after: start.map(|h| NaiveTime::from_hms_opt(h, 0, 0).unwrap()),
+            missing_stop_after_minutes: stop,
+        }
+    }
+
+    fn settings(start: Option<u32>, stop: u32) -> SignalSettings {
+        SignalSettings {
+            missing_start_after: start.map(|h| NaiveTime::from_hms_opt(h, 0, 0).unwrap()),
+            missing_stop_after_minutes: stop,
+        }
+    }
+
+    #[test]
+    fn a_school_off_wins_over_its_time_and_the_organisation() {
+        let org = settings(Some(10), 720);
+        assert_eq!(settings_at(None, &org), org);
+        assert_eq!(settings_at(Some(SignalOverrides::default()), &org), org);
+        // The school's own time, else the organisation's; the stop time independent of the start.
+        assert_eq!(
+            settings_at(Some(o(Some(9), Some(600), false)), &org),
+            settings(Some(9), 600)
+        );
+        assert_eq!(
+            settings_at(Some(o(None, Some(600), false)), &org),
+            settings(Some(10), 600)
+        );
+        assert_eq!(
+            settings_at(Some(o(Some(9), None, false)), &org),
+            settings(Some(9), 720)
+        );
+        // Off beats a time; an organisation with the signal off stays off.
+        assert_eq!(
+            settings_at(Some(o(None, None, true)), &org),
+            settings(None, 720)
+        );
+        assert_eq!(
+            settings_at(Some(o(None, None, false)), &settings(None, 720)),
+            settings(None, 720)
+        );
+    }
+
+    #[test]
+    fn several_schools_take_the_most_lenient() {
+        let org = settings(Some(10), 720);
+        assert_eq!(most_lenient(&[], &org), org);
+        // School A follows the organisation (10:00), school B starts at 13:30: the later time.
+        assert_eq!(
+            most_lenient(&[o(None, None, false), o(Some(13), Some(600), false)], &org),
+            settings(Some(13), 720)
+        );
+        assert_eq!(
+            most_lenient(
+                &[o(Some(8), Some(900), false), o(Some(13), None, false)],
+                &org
+            ),
+            settings(Some(13), 900)
+        );
+        // One school with the signal off switches it off for the person.
+        assert_eq!(
+            most_lenient(&[o(None, None, true), o(Some(8), None, false)], &org),
+            settings(None, 720)
+        );
+        assert_eq!(
+            most_lenient(&[o(None, None, false)], &settings(None, 720)),
+            settings(None, 720)
+        );
     }
 
     #[test]

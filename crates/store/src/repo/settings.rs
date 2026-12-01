@@ -3,7 +3,7 @@
 use chrono::NaiveTime;
 use chrono_tz::Tz;
 use domain::{SignalSettings, ZoneConfig};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 
 use super::{RepoError, Result};
 
@@ -69,8 +69,8 @@ pub async fn get_settings(pool: &PgPool) -> Result<OrgSettings> {
 }
 
 /// Saves the signal settings. `None` for the start time switches that signal off. Callers write
-/// the audit row.
-pub async fn update_signals(pool: &PgPool, signals: &SignalSettings) -> Result<()> {
+/// the audit row, in the same transaction. Takes a pool or a transaction.
+pub async fn update_signals<'e>(db: impl PgExecutor<'e>, signals: &SignalSettings) -> Result<()> {
     sqlx::query(
         "UPDATE organisation_settings SET missing_start_after = $1, missing_stop_after_minutes = $2, \
          updated_at = now() WHERE id = 1",
@@ -79,7 +79,7 @@ pub async fn update_signals(pool: &PgPool, signals: &SignalSettings) -> Result<(
     .bind(i32::try_from(signals.missing_stop_after_minutes).map_err(|_| {
         RepoError::InvalidValue("missing_stop_after_minutes")
     })?)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }

@@ -14,7 +14,10 @@ pub use correction::{
 };
 pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, summarize_day};
 pub use geo::{GeoPoint, haversine_m};
-pub use signals::{MissingSignal, SignalSettings, missing_signal, parse_hhmm};
+pub use signals::{
+    MissingSignal, SignalOverrides, SignalSettings, missing_signal, most_lenient, parse_hhmm,
+    settings_at,
+};
 pub use text::{
     FREE_TEXT_MAX_CHARS, FREE_TEXT_MIN_CHARS, FreeTextError, check_free_text, free_text,
 };
