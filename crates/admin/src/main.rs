@@ -55,7 +55,8 @@ enum Command {
     },
     /// Purge stored coordinates, clock notes and message texts older than their retention period
     PurgeLocations {
-        /// Cutoff on the event or message time (RFC 3339); default: now minus the configured retention days
+        /// Cutoff on the event time (RFC 3339) for coordinates and clock notes; default: now minus the
+        /// configured location retention days. Message texts always use their own retention period
         #[arg(long)]
         before: Option<DateTime<Utc>>,
     },

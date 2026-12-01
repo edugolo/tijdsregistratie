@@ -77,7 +77,9 @@ admin purge-locations
 ```
 
 It runs the same code as the automatic purge (lock, all three tables, one transaction, recorded
-run). `--before <RFC3339>` overrides the cutoffs on the event time and the message time. The command
+run). `--before <RFC3339>` overrides the cutoff for coordinates and clock notes (on the event
+time). Message texts always follow `message_retention_days`: to purge them by hand, lower that
+setting and run the command without `--before`. The command
 prints the number of purged locations, notes and messages with their cutoffs; it fails without
 changes while another instance holds the lock.
 

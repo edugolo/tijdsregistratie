@@ -382,7 +382,8 @@ instance skips the run), reads `location_retention_days`, nulls `time_event.loca
 (`last_location_purge_at`, `last_location_purge_count`, `last_note_purge_count`) in one transaction.
 Logs hold only the counts and the cutoff. A failed run is logged and retried at the next interval.
 Admins see the last run on the organisation settings screen. `admin purge-locations` stays for manual
-use and runs the same function (with an optional `--before` cutoff).
+use and runs the same function (with an optional `--before` cutoff for coordinates and clock notes;
+message texts always follow `message_retention_days`).
 
 ## v0.0.1: clock note
 
@@ -483,8 +484,9 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   the "sent" list.
 - **Retention**: the daily retention purge also nulls `body_enc` of messages older than
   `message_retention_days` (default 365), in its own statement and with its own cutoff, in the same
-  transaction and recorded run (`last_message_purge_count`). Purged messages stay listed without
-  their text and leave the inbox.
+  transaction and recorded run (`last_message_purge_count`). An explicit cutoff (`admin
+  purge-locations --before`) applies to coordinates and clock notes only; messages always use
+  `message_retention_days`. Purged messages stay listed without their text and leave the inbox.
 - **Rules (server)**: a body is 1 to 1000 characters once trimmed, with the character rules of
   correction reasons and clock notes (`domain::check_message`; the client uses
   `domain::MESSAGE_MAX_CHARS`). A manager sends to one person or one site only when that person has

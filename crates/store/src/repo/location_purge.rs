@@ -34,11 +34,11 @@ pub struct LastPurge {
     pub messages: i64,
 }
 
-/// Purges coordinates and clock notes of events older than `before`, and message bodies of
-/// messages older than `before`; by default each uses its own retention period (read from the
-/// settings). Notes follow the server time of their event, so an event's coordinates and its note
-/// disappear together. Records the run. Returns `None` when another instance holds the lock;
-/// nothing is done then.
+/// Purges coordinates and clock notes of events older than `before`, or by default older than the
+/// location retention period, and message bodies older than the message retention period, whatever
+/// `before` is (read from the settings). Notes follow the server time of their event, so an
+/// event's coordinates and its note disappear together. Records the run. Returns `None` when
+/// another instance holds the lock; nothing is done then.
 pub async fn run_location_purge(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -52,21 +52,15 @@ pub async fn run_location_purge(
     if !locked {
         return Ok(None);
     }
-    let (cutoff, message_cutoff) = match before {
-        Some(t) => (t, t),
-        None => {
-            let (days, message_days): (i32, i32) = sqlx::query_as(
-                "SELECT location_retention_days, message_retention_days \
-                 FROM organisation_settings WHERE id = 1",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            (
-                now - Duration::days(i64::from(days)),
-                now - Duration::days(i64::from(message_days)),
-            )
-        }
-    };
+    let (location_days, message_days): (i32, i32) = sqlx::query_as(
+        "SELECT location_retention_days, message_retention_days \
+         FROM organisation_settings WHERE id = 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let retention_cutoff = |days: i32| now - Duration::days(i64::from(days));
+    let cutoff = before.unwrap_or_else(|| retention_cutoff(location_days));
+    let message_cutoff = retention_cutoff(message_days);
     let run = PurgeRun {
         cutoff,
         locations: time_event::purge_locations(&mut *tx, cutoff).await?,
@@ -103,7 +97,9 @@ async fn record_run<'e>(
 /// `last_message_purge_count`.
 type LastPurgeRow = (Option<DateTime<Utc>>, Option<i64>, Option<i64>, Option<i64>);
 
-/// The last recorded purge, or `None` when it never ran.
+/// The last recorded purge, or `None` when it never ran. A run recorded before the message
+/// count existed (a database upgraded since) reads as 0 messages, like the other counts that are
+/// missing.
 pub async fn last_purge(pool: &PgPool) -> Result<Option<LastPurge>> {
     let row: Option<LastPurgeRow> = sqlx::query_as(
         "SELECT last_location_purge_at, last_location_purge_count, last_note_purge_count, \
@@ -112,11 +108,11 @@ pub async fn last_purge(pool: &PgPool) -> Result<Option<LastPurge>> {
     .fetch_optional(pool)
     .await?;
     Ok(match row {
-        Some((Some(at), Some(locations), Some(notes), Some(messages))) => Some(LastPurge {
+        Some((Some(at), locations, notes, messages)) => Some(LastPurge {
             at,
-            locations,
-            notes,
-            messages,
+            locations: locations.unwrap_or(0),
+            notes: notes.unwrap_or(0),
+            messages: messages.unwrap_or(0),
         }),
         _ => None,
     })
@@ -350,7 +346,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn an_explicit_cutoff_applies_to_locations_and_notes(pool: PgPool) {
+    async fn an_explicit_cutoff_applies_to_locations_and_notes_only(pool: PgPool) {
         let k = keys();
         let p = person_id(&pool, &k).await;
         let now = Utc::now();
@@ -360,14 +356,40 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // Ten days old: before the cutoff, but well inside the message retention period.
+        let body = message_at(&pool, &k, p, now - Duration::days(10)).await;
         let before = now - Duration::days(2);
         let run = run_location_purge(&pool, now, Some(before))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(run.cutoff, before);
-        assert_eq!((run.locations, run.notes), (1, 1));
+        assert_eq!(run.message_cutoff, now - Duration::days(365));
+        assert_eq!((run.locations, run.notes, run.messages), (1, 1, 0));
         assert!(!has_location(&pool, e).await);
         assert!(!has_note(&pool, e).await);
+        assert!(has_body(&pool, body).await);
+        let last = last_purge(&pool).await.unwrap().unwrap();
+        assert_eq!((last.locations, last.notes, last.messages), (1, 1, 0));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_upgraded_database_reads_zero_messages_for_a_run_from_before_messages(pool: PgPool) {
+        // The purge ran before the message column existed: the row has the time and the counts
+        // of locations and notes, but no message count.
+        run_location_purge(&pool, Utc::now(), None).await.unwrap();
+        sqlx::query("UPDATE organisation_settings SET last_message_purge_count = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let last = last_purge(&pool).await.unwrap().unwrap();
+        assert_eq!((last.locations, last.notes, last.messages), (0, 0, 0));
+
+        // Without a recorded run there is still no last purge.
+        sqlx::query("UPDATE organisation_settings SET last_location_purge_at = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(last_purge(&pool).await.unwrap(), None);
     }
 }
