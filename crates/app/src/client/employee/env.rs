@@ -70,17 +70,8 @@ mod imp {
         platform::on_install_change(on_change);
     }
 
-    pub fn focus(selector: &str) {
-        platform::focus(selector);
-    }
-
     pub fn vibrate(ms: u32) {
         platform::vibrate(ms);
-    }
-
-    /// Moves the focus to the element with `id`.
-    pub fn focus(id: &str) {
-        platform::focus(id)
     }
 
     pub async fn sleep_ms(ms: u32) {
@@ -170,11 +161,7 @@ mod imp {
 
     pub fn on_install_change(_on_change: impl Fn() + 'static) {}
 
-    pub fn focus(_selector: &str) {}
-
     pub fn vibrate(_ms: u32) {}
-
-    pub fn focus(_id: &str) {}
 
     pub async fn sleep_ms(_ms: u32) {
         std::future::pending::<()>().await;

@@ -9,6 +9,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
 use super::free_text::FreeText;
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::{matches_query, school_names};
 use super::people::Confirmable;
@@ -16,7 +17,6 @@ use super::timing::{date_label, time_label};
 use crate::api::messages::{
     AudienceDto, SentMessageDto, send_message, sent_messages, withdraw_message,
 };
-use super::layout::use_staff_context;
 use crate::api::staff::{PersonRowDto, people as fetch_people};
 use crate::client::i18n::LANGUAGE_LOADER;
 use domain::{FreeTextError, MESSAGE_MAX_CHARS, check_message};

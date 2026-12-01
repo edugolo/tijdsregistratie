@@ -11,7 +11,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    Anomaly, BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
+    BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
     SignalOverrides, SignalSettings, ZoneStatus, apply_corrections, contract_minutes_on,
     correction_history, deviation_minutes, free_text, missing_signal, single_line_allowed,
     summarize_day,
@@ -667,9 +667,7 @@ async fn day_facts(
                         person_sites: &own_sites,
                         overrides: &overrides,
                         organisation: &org_signals,
-                        enrolled_on: created
-                            .get(&p.id)
-                            .map(|t| t.with_timezone(&tz).date_naive()),
+                        enrolled_on: created.get(id).map(|t| t.with_timezone(&tz).date_naive()),
                         contract_minutes,
                         local_time,
                     },
@@ -1823,6 +1821,7 @@ mod tests {
             &[row(EventKind::Start, at(2, 7, 0), ZoneStatus::Uncertain)],
             &[],
             &RULE,
+            no_contract,
             now(),
             true,
         );

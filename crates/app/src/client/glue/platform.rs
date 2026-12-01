@@ -236,21 +236,6 @@ pub fn init_install_prompt() {
     }
 }
 
-/// Moves the keyboard and screen reader focus to the first element that matches `selector`.
-/// Does nothing when there is none, or when it cannot be focused.
-pub fn focus(selector: &str) {
-    let Some(element) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.query_selector(selector).ok().flatten())
-    else {
-        return;
-    };
-    let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() else {
-        return;
-    };
-    let _ = element.focus();
-}
-
 /// True when a captured install prompt is available (Android Chrome and similar).
 pub fn can_prompt_install() -> bool {
     INSTALL_EVENT.with(|e| e.borrow().is_some())
