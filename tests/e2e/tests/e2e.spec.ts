@@ -449,6 +449,20 @@ async function nowClock(page: Page): Promise<string> {
   );
 }
 
+/** Hours and minutes of a unix timestamp in the organisation time zone, as the Uren pages show them. */
+async function clockLabel(page: Page, ms: number): Promise<string> {
+  return page.evaluate(
+    (at) =>
+      new Intl.DateTimeFormat('en-GB', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+        timeZone: 'Europe/Brussels',
+      }).format(new Date(at)),
+    ms,
+  );
+}
+
 test('7e. admin follows up the hours: correct a day, validate the period, a correction is refused, reopen', async () => {
   const { page } = admin;
   await page.goto('/beheer/uren');
@@ -508,6 +522,19 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   ]);
   const day = await dayResponse.json();
   await expect(panel.getByRole('button', { name: 'Tijd aanpassen' }).first()).toBeVisible();
+
+  // A replacement says what it replaced: the original time in the history, and struck through
+  // next to the effective time. The start of the day is the first "Tijd aanpassen".
+  const started = Number(day.effective[0].at);
+  const was = await clockLabel(page, started);
+  const becomes = await clockLabel(page, started + 5 * 60_000);
+  await panel.getByRole('button', { name: 'Tijd aanpassen' }).first().click();
+  await panel.getByLabel('Tijdstip').fill(becomes);
+  await panel.getByLabel('Reden').fill('Te laat geklokt');
+  await panel.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(panel.getByText(`Gestart: ${was} aangepast naar ${becomes}`)).toBeVisible();
+  await expect(panel.locator('s.st-event-was')).toHaveText(`(was ${was})`);
+  await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
   await expect(bar.getByText('1 dag niet op school')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();

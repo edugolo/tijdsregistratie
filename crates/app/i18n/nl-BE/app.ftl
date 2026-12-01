@@ -356,6 +356,7 @@ hours-col-flags = Meldingen
 hours-flag-no-location = Geen locatie
 hours-flag-missing-stop = Niet gestopt
 hours-flag-corrected = Gecorrigeerd
+hours-was = (was { $time })
 hours-flag-validated = Gevalideerd
 hours-issue-missing-stop = { $count ->
     [one] 1 dag niet gestopt
@@ -381,7 +382,8 @@ hours-kind-start = Gestart
 hours-kind-stop = Gestopt
 hours-zone-in = Op school
 hours-zone-uncertain = Locatie onzeker
-hours-corr-replace = { $kind }: tijd aangepast naar { $time }
+hours-corr-replace = { $kind }: { $from } aangepast naar { $time }
+hours-corr-replace-unknown = { $kind }: tijd aangepast naar { $time }
 hours-corr-add = { $kind }: toegevoegd om { $time }
 hours-corr-void = { $kind } om { $time }: ongeldig gemaakt
 hours-corr-by = { $name }, { $date } om { $time }

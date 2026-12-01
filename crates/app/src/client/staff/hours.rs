@@ -712,12 +712,21 @@ enum Action {
 fn correction_text(c: &CorrectionDto) -> String {
     let kind = kind_label(c.event_kind);
     match c.change {
-        CorrectionKindDto::Replace => fl!(
-            LANGUAGE_LOADER,
-            "hours-corr-replace",
-            kind = kind,
-            time = time_label(c.at)
-        ),
+        CorrectionKindDto::Replace => match c.previous_at {
+            Some(from) => fl!(
+                LANGUAGE_LOADER,
+                "hours-corr-replace",
+                kind = kind,
+                from = time_label(from),
+                time = time_label(c.at)
+            ),
+            None => fl!(
+                LANGUAGE_LOADER,
+                "hours-corr-replace-unknown",
+                kind = kind,
+                time = time_label(c.at)
+            ),
+        },
         CorrectionKindDto::Add => fl!(
             LANGUAGE_LOADER,
             "hours-corr-add",
@@ -942,7 +951,14 @@ fn EffectiveRow(
     rsx! {
         li { class: "st-event st-event-column",
             span { class: "st-event-main",
-                strong { {time_label(event.at)} }
+                strong {
+                    {time_label(event.at)}
+                    if let Some(recorded) = event.original_at {
+                        s { class: "st-event-was",
+                            {fl!(LANGUAGE_LOADER, "hours-was", time = time_label(recorded))}
+                        }
+                    }
+                }
                 {kind_label(event.kind)}
                 if event.corrected {
                     span { class: "st-chip st-chip-neutral",
