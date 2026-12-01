@@ -42,6 +42,14 @@ pub fn characters_allowed(value: &str) -> bool {
     chars_allowed(&value.trim().chars().collect::<Vec<_>>())
 }
 
+/// The character rule of a single-line text such as a name or a label: [`characters_allowed`],
+/// and no control character at all, so no line break (`'\n'`, `'\r\n'`) or tab either. Like
+/// [`characters_allowed`] it looks at the trimmed `value` and not at the length.
+pub fn single_line_allowed(value: &str) -> bool {
+    let value = value.trim();
+    characters_allowed(value) && !value.chars().any(char::is_control)
+}
+
 /// Checks a correction reason or clock note and returns it trimmed.
 ///
 /// Surrounding whitespace (spaces, tabs, CR/LF, line and paragraph separators) is trimmed
@@ -283,6 +291,31 @@ mod tests {
         }
         // Not the length rule: a text far over the free-text maximum has allowed characters.
         assert!(characters_allowed(&"x".repeat(4 * FREE_TEXT_MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn a_single_line_text_refuses_every_control_character() {
+        for plain in ["", "x", "a b", "café", " Contractueel ", "👩\u{200D}🏫"] {
+            assert!(single_line_allowed(plain), "{plain:?}");
+        }
+        // Line breaks are fine in free text, not on a single line; nor is any other control
+        // character.
+        for refused in [
+            "a\nb",
+            "a\r\nb",
+            "a\n\nb",
+            "a\tb",
+            "a\u{0007}b",
+            "a\u{0085}b",
+        ] {
+            assert!(!single_line_allowed(refused), "{refused:?}");
+        }
+        // Everything the character rule refuses is refused too.
+        for refused in ["abc\u{202E}def", "a\u{200B}b", "\u{0301}abc"] {
+            assert!(!single_line_allowed(refused), "{refused:?}");
+        }
+        // Only surrounding whitespace is trimmed, so a line break at the very end is gone.
+        assert!(single_line_allowed(" Contractueel\n"));
     }
 
     #[test]

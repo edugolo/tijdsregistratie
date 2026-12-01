@@ -15,7 +15,7 @@ pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, sum
 pub use geo::{GeoPoint, haversine_m};
 pub use text::{
     FREE_TEXT_MAX_CHARS, FREE_TEXT_MIN_CHARS, FreeTextError, characters_allowed, check_free_text,
-    free_text,
+    free_text, single_line_allowed,
 };
 pub use zone::{Fix, SiteZone, ZoneConfig, ZoneResult, ZoneStatus, classify};
 

@@ -290,7 +290,7 @@ pub async fn contract_types() -> Result<Vec<ContractTypeDto>, ServerFnError> {
 }
 
 /// Admins only. Code: 1 to 20 letters, digits, `_` or `-`, unique without regard to case (409
-/// when taken); label: 1 to 60 characters.
+/// when taken); label: 1 to 60 characters on one line.
 #[post("/api/hours/contract-type")]
 pub async fn create_contract_type(
     code: String,

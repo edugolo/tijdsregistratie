@@ -3,7 +3,7 @@
 //! in the Contract block of the person panel.
 
 use dioxus::prelude::*;
-use domain::characters_allowed;
+use domain::single_line_allowed;
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
@@ -30,7 +30,8 @@ enum TypeFormError {
 
 /// The code and the label to submit, trimmed; `Err` says which one is not acceptable. The code
 /// is what an export hands out, so only plain characters are allowed and the first is a letter
-/// or digit. The label follows the character rule of free text (no invisible characters).
+/// or digit. The label follows the character rule of free text (no invisible characters) and is
+/// one line.
 fn check_type_form(code: &str, label: &str) -> Result<(String, String), TypeFormError> {
     let code = code.trim();
     let mut chars = code.chars();
@@ -42,7 +43,7 @@ fn check_type_form(code: &str, label: &str) -> Result<(String, String), TypeForm
     }
     let label = label.trim();
     let length = label.chars().count();
-    if length == 0 || length > LABEL_MAX_CHARS || !characters_allowed(label) {
+    if length == 0 || length > LABEL_MAX_CHARS || !single_line_allowed(label) {
         return Err(TypeFormError::Label);
     }
     Ok((code.to_string(), label.to_string()))
@@ -321,6 +322,8 @@ mod tests {
             "",
             "  ",
             "a\tb",
+            "a\nb",
+            "a\r\nb",
             "abc\u{200B}",
             "abc\u{202E}def",
             "abc\u{00AD}def",

@@ -11,7 +11,7 @@ use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
     Anomaly, BreakRule, DaySummary, EffectiveEvent, Event, ZoneStatus, apply_corrections,
-    characters_allowed, contract_minutes_on, deviation_minutes, free_text, summarize_day,
+    contract_minutes_on, deviation_minutes, free_text, single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
@@ -214,12 +214,13 @@ fn validate_contract_type_code(code: &str) -> Result<String> {
     }
 }
 
-/// A contract type label: trimmed, 1 to 60 characters, with the character rule of free text (no
-/// control, bidi, zero-width or format character, no unassigned or private-use code point).
+/// A contract type label: trimmed, 1 to 60 characters on one line, with the character rule of
+/// free text (no control, bidi, zero-width or format character, no unassigned or private-use code
+/// point) and without a line break or tab.
 fn validate_contract_type_label(label: &str) -> Result<String> {
     let label = label.trim();
     let n = label.chars().count();
-    if n == 0 || n > contract_type::LABEL_MAX_CHARS || !characters_allowed(label) {
+    if n == 0 || n > contract_type::LABEL_MAX_CHARS || !single_line_allowed(label) {
         return Err(HoursError::Invalid("label"));
     }
     Ok(label.to_string())
@@ -1351,10 +1352,14 @@ mod tests {
             validate_contract_type_label("").unwrap_err(),
             HoursError::Invalid("label")
         );
-        assert_eq!(
-            validate_contract_type_label("a\tb").unwrap_err(),
-            HoursError::Invalid("label")
-        );
+        // One line: a line break is refused like a tab.
+        for bad in ["a\tb", "a\nb", "a\r\nb", "a\nb\nc"] {
+            assert_eq!(
+                validate_contract_type_label(bad).unwrap_err(),
+                HoursError::Invalid("label"),
+                "{bad:?}"
+            );
+        }
         assert_eq!(validate_contract_type_label("café").unwrap(), "café");
         assert_eq!(
             validate_contract_type_label("Flexi-job 👩\u{200D}🏫").unwrap(),
@@ -2284,7 +2289,7 @@ mod tests {
             let r = create_contract_type(&e, &s.admin, bad, "Naam").await;
             assert_eq!(r.unwrap_err(), HoursError::Invalid("code"), "{bad:?}");
         }
-        for bad in ["", "  ", "a\tb", &"x".repeat(61)] {
+        for bad in ["", "  ", "a\tb", "a\nb", "a\r\nb", &"x".repeat(61)] {
             let r = create_contract_type(&e, &s.admin, "ok", bad).await;
             assert_eq!(r.unwrap_err(), HoursError::Invalid("label"), "{bad:?}");
         }
