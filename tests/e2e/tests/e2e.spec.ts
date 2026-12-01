@@ -618,14 +618,21 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
     'Contractueel',
   );
-  // Changing it back saves too: the select follows the saved type, not its own last pick.
-  await panel.getByLabel('Soort contract').selectOption({ label: 'Geen' });
-  await expect(panel.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
-  await openPeople(page);
-  await row(page, 'Fatima Test').getByRole('button').click();
-  await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText('Geen');
-  await panel.getByLabel('Soort contract').selectOption({ label: 'Contractueel' });
-  await expect(panel.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  // Changing it back saves too, in the same open panel: the select follows the saved type, not
+  // its own last pick. The status of the first save stays until the second choice is picked, so
+  // the second save is awaited on its response before the status is checked again.
+  const typeSelect = panel.getByLabel('Soort contract');
+  const saved = panel.getByRole('status').filter({ hasText: 'Opgeslagen' });
+  await typeSelect.selectOption({ label: 'Geen' });
+  await expect(saved).toBeVisible();
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/hours/contract-type/person')),
+    typeSelect.selectOption({ label: 'Contractueel' }),
+  ]);
+  await expect(saved).toBeVisible();
+  // The select is off while a choice is saved and back on once the second save is done.
+  await expect(typeSelect).toBeEnabled();
+  // The reopened panel shows the type changed back.
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
   await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
