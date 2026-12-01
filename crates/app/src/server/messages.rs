@@ -936,8 +936,8 @@ mod tests {
         .unwrap();
 
         // A manager: the site messages to their sites of any author, and the person messages
-        // they wrote themselves. HR's person message to their employee (2) and another manager's
-        // person message (6) are not on their list at all; newest first.
+        // they wrote themselves. HR's person messages (2, 7) are not on their list; their own (6)
+        // is. Newest first.
         assert_eq!(sent_ids(&sent_of(&env, &s.mgr_a, None).await), [m6, m1]);
         assert_eq!(
             sent_ids(&sent_of(&env, &s.mgr_a, Some(s.site_a)).await),
