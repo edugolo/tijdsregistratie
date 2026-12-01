@@ -217,7 +217,8 @@ Encrypted columns marked 🔒.
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text)
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
-  `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
+  `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
+  created_by, created_at
 - `role_assignment` — person_id, role, site_id (nullable), created_by, created_at (for a site role: when
   and by whom the person joined the site; a change between employee and manager at the same site keeps
   both, and when someone holds both roles there the row that stays takes the earlier start and by whom
@@ -263,7 +264,16 @@ Encrypted columns marked 🔒.
   validation that overlaps an active one of the same site. A manager cannot correct their own
   hours (HR and admins can). Night shifts crossing midnight are split per local day (known
   limitation): each day is computed, corrected and validated on its own.
-- Reserved for next steps: `contract_type`, `export_batch`.
+- `contract_type` — id, code (1 to 20 chars `A-Za-z0-9_-`, the first a letter or digit; unique
+  without regard to case), label (1 to 60 chars on one line, free-text character rule), active,
+  created_at. What kind of contract a person has (lastenboek 6.7): organisation configuration in
+  plaintext, not personal data. `person.contract_type_id` points at it. Admins manage the list
+  under Instellingen › Contracttypes; HR and admins set a person's type, contract minutes and
+  payroll number only on people they may manage (not admins, HR members or themselves), each
+  change under the admin-change lock. Deactivating a type keeps every assignment; only active
+  types can be assigned. The code is exported (`contract_type` export field) and returned by the
+  API (`GET /people`).
+- Reserved for next steps: `export_batch`.
 
 ## 10. Repository layout
 

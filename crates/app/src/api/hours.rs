@@ -223,7 +223,8 @@ pub async fn reopen_period(
     Ok(logic::reopen_period(&env, &scope, site_id, from, to).await?)
 }
 
-/// HR and admins. Contract minutes Monday first, each at most 1440.
+/// HR and admins, on people they may manage (not admins, HR members or themselves). Contract
+/// minutes Monday first, each at most 1440.
 #[post("/api/hours/contract")]
 pub async fn set_contract(
     person_id: Uuid,
@@ -236,7 +237,8 @@ pub async fn set_contract(
     Ok(logic::set_contract(&env, &scope, person_id, minutes_per_weekday).await?)
 }
 
-/// HR and admins. 1 to 20 characters, unique (409 when taken); `None` clears it.
+/// HR and admins, on people they may manage (not admins, HR members or themselves). 1 to 20
+/// characters, unique (409 when taken); `None` clears it.
 #[post("/api/hours/payroll-number")]
 pub async fn set_payroll_number(
     person_id: Uuid,
@@ -268,6 +270,86 @@ pub struct ContractDto {
     /// Monday first; all zero without a contract.
     pub minutes_per_weekday: [u32; 7],
     pub payroll_number: Option<String>,
+    /// The person's contract type, also when that type is deactivated in the meantime.
+    pub contract_type_id: Option<Uuid>,
+}
+
+/// A contract type (lastenboek 6.7): organisation configuration, not personal data.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ContractTypeDto {
+    pub id: Uuid,
+    /// Short plain code, unique without regard to case; the export and the API hand it out.
+    pub code: String,
+    pub label: String,
+    /// A deactivated type stays assigned to people but cannot be chosen any more.
+    pub active: bool,
+}
+
+/// Every contract type by label, deactivated ones included. Any staff member (managers show the
+/// labels too).
+#[post("/api/hours/contract-types")]
+pub async fn contract_types() -> Result<Vec<ContractTypeDto>, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::list_contract_types(&env).await?)
+}
+
+/// Admins only. Code: 1 to 20 letters, digits, `_` or `-`, unique without regard to case (409
+/// when taken); label: 1 to 60 characters on one line.
+#[post("/api/hours/contract-type")]
+pub async fn create_contract_type(
+    code: String,
+    label: String,
+) -> Result<ContractTypeDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::create_contract_type(&env, &scope, &code, &label).await?)
+}
+
+/// Admins only. Replaces the code and the label; 404 for an unknown type, 409 when the code is
+/// taken.
+#[post("/api/hours/contract-type/update")]
+pub async fn update_contract_type(
+    id: Uuid,
+    code: String,
+    label: String,
+) -> Result<ContractTypeDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::update_contract_type(&env, &scope, id, &code, &label).await?)
+}
+
+/// Admins only. People keep a deactivated type; it only cannot be chosen any more.
+#[post("/api/hours/contract-type/active")]
+pub async fn set_contract_type_active(
+    id: Uuid,
+    active: bool,
+) -> Result<ContractTypeDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::set_contract_type_active(&env, &scope, id, active).await?)
+}
+
+/// HR and admins. `None` clears it. Only an active type can be chosen (409); HR does not change
+/// the type of an admin or HR member.
+#[post("/api/hours/contract-type/person")]
+pub async fn set_person_contract_type(
+    person_id: Uuid,
+    contract_type_id: Option<Uuid>,
+) -> Result<(), ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::set_person_contract_type(&env, &scope, person_id, contract_type_id).await?)
 }
 
 /// An active validation of a site that overlaps the asked period.

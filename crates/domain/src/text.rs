@@ -41,6 +41,21 @@ pub fn free_text(value: &str) -> Option<&str> {
     check_free_text(value).ok()
 }
 
+/// The character rule of [`check_free_text`] on its own, for short texts with their own length
+/// rule (names and labels): true when no character of the trimmed `value` is refused. The
+/// length is not looked at, so an empty text has allowed characters too.
+pub fn characters_allowed(value: &str) -> bool {
+    chars_allowed(&value.trim().chars().collect::<Vec<_>>())
+}
+
+/// The character rule of a single-line text such as a name or a label: [`characters_allowed`],
+/// and no control character at all, so no line break (`'\n'`, `'\r\n'`) or tab either. Like
+/// [`characters_allowed`] it looks at the trimmed `value` and not at the length.
+pub fn single_line_allowed(value: &str) -> bool {
+    let value = value.trim();
+    characters_allowed(value) && !value.chars().any(char::is_control)
+}
+
 /// Checks a correction reason or clock note (3 to [`FREE_TEXT_MAX_CHARS`] characters) and returns
 /// it trimmed.
 ///
@@ -265,6 +280,59 @@ mod tests {
         // Characters, not bytes.
         assert!(free_text(&"é".repeat(FREE_TEXT_MAX_CHARS)).is_some());
         assert_eq!(FREE_TEXT_MIN_CHARS, 3);
+    }
+
+    #[test]
+    fn the_character_rule_alone_does_not_look_at_length() {
+        for plain in ["", "x", "a b", "café", "👩\u{200D}🏫", "cafe\u{0301}"] {
+            assert!(characters_allowed(plain), "{plain:?}");
+        }
+        for refused in [
+            "abc\u{202E}def",
+            "abc\u{200B}",
+            "a\u{FEFF}bc",
+            "abc\u{061C}def",
+            "abc\u{00AD}def",
+            "abc\u{3164}",
+            "\u{FE0F}abc",
+            "\u{0301}abc",
+            "ab \u{0301}c",
+            "abc\u{2065}",
+            "abc\u{E000}",
+            "a\tb",
+            "a\u{0007}b",
+            "🏴\u{E0067}\u{E007F}",
+            "a\n\u{200D}b",
+        ] {
+            assert!(!characters_allowed(refused), "{refused:?}");
+        }
+        // Not the length rule: a text far over the free-text maximum has allowed characters.
+        assert!(characters_allowed(&"x".repeat(4 * FREE_TEXT_MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn a_single_line_text_refuses_every_control_character() {
+        for plain in ["", "x", "a b", "café", " Contractueel ", "👩\u{200D}🏫"] {
+            assert!(single_line_allowed(plain), "{plain:?}");
+        }
+        // Line breaks are fine in free text, not on a single line; nor is any other control
+        // character.
+        for refused in [
+            "a\nb",
+            "a\r\nb",
+            "a\n\nb",
+            "a\tb",
+            "a\u{0007}b",
+            "a\u{0085}b",
+        ] {
+            assert!(!single_line_allowed(refused), "{refused:?}");
+        }
+        // Everything the character rule refuses is refused too.
+        for refused in ["abc\u{202E}def", "a\u{200B}b", "\u{0301}abc"] {
+            assert!(!single_line_allowed(refused), "{refused:?}");
+        }
+        // Only surrounding whitespace is trimmed, so a line break at the very end is gone.
+        assert!(single_line_allowed(" Contractueel\n"));
     }
 
     #[test]

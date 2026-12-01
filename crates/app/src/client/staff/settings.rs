@@ -1,8 +1,9 @@
-//! "Instellingen": organisation, schools, export profiles, integrations and appearance for admins; HR sees appearance. Every
-//! staff member has "Mijn toestellen".
+//! "Instellingen": organisation, schools, contract types, export profiles, integrations and
+//! appearance for admins; HR sees appearance. Every staff member has "Mijn toestellen".
 
 use dioxus::prelude::*;
 
+use super::contract_types::ContractTypesSection;
 use super::devices::MyDevices;
 use super::flow::{ErrorNotice, report_error};
 use super::integrations::IntegrationsSection;
@@ -24,6 +25,7 @@ use i18n_embed_fl::fl;
 enum Section {
     Organisation,
     Sites,
+    ContractTypes,
     Export,
     Integrations,
     Appearance,
@@ -31,9 +33,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Organisation,
         Self::Sites,
+        Self::ContractTypes,
         Self::Export,
         Self::Integrations,
         Self::Appearance,
@@ -55,6 +58,7 @@ impl Section {
         match self {
             Self::Organisation => fl!(LANGUAGE_LOADER, "settings-org"),
             Self::Sites => fl!(LANGUAGE_LOADER, "settings-sites"),
+            Self::ContractTypes => fl!(LANGUAGE_LOADER, "contract-type-title"),
             Self::Export => fl!(LANGUAGE_LOADER, "settings-export"),
             Self::Integrations => fl!(LANGUAGE_LOADER, "settings-integrations"),
             Self::Appearance => fl!(LANGUAGE_LOADER, "settings-appearance"),
@@ -98,6 +102,7 @@ pub fn StaffSettingsPage() -> Element {
                             LocationPurgeLine {}
                         },
                         Section::Sites => rsx! { SitesSection {} },
+                        Section::ContractTypes => rsx! { ContractTypesSection {} },
                         Section::Export => rsx! { ProfilesSection {} },
                         Section::Integrations => rsx! { IntegrationsSection {} },
                         Section::Appearance => rsx! {

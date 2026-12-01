@@ -607,7 +607,7 @@ fn PersonPanel(
             }
 
             if can_view_all {
-                ContractSection { key: "{id}", person_id: id }
+                ContractSection { key: "{id}", person_id: id, can_manage: manageable }
             }
 
             if manageable && !is_self {

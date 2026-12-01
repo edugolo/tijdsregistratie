@@ -8,6 +8,7 @@ use crypto::{BlindIndexKey, DataKeys, generate_key_line};
 use serde_json::Value;
 use sqlx::PgPool;
 use store::repo::api_key::{self, ApiScope, NewKey};
+use store::repo::contract_type;
 use store::repo::role::{self, Role, ScopeKind, StaffScope};
 use store::repo::site::{self, SiteInput, ZonePolicy};
 use store::repo::{passkey, person};
@@ -264,6 +265,39 @@ async fn people_lists_everyone_for_an_unrestricted_key(pool: PgPool) {
     let bad = bearer(&app, "/api/v1/people?active=maybe", &k.raw).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json(bad).await["error"], "invalid_request");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn people_carry_the_code_of_their_contract_type(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(&pool, &[ApiScope::PeopleRead], None).await;
+    let ct = contract_type::create(&pool, "contractueel", "Contractueel")
+        .await
+        .unwrap();
+    person::set_contract_type_id(&pool, f.anna, Some(ct.id))
+        .await
+        .unwrap();
+    // The person keeps a deactivated type, so the code stays visible.
+    contract_type::set_active(&pool, ct.id, false)
+        .await
+        .unwrap();
+    let body = json(bearer(&app, "/api/v1/people", &k.raw).await).await;
+    let of = |name: &str| {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["contract_type"]
+            .clone()
+    };
+    assert_eq!(of("Anna Voorbeeld"), Value::String("contractueel".into()));
+    assert_eq!(of("Bram Voorbeeld"), Value::Null);
+    // The OpenAPI document describes the field.
+    let spec = json(get(&app, "/api/v1/openapi.json", &[]).await).await;
+    let field = &spec["components"]["schemas"]["PersonDto"]["properties"]["contract_type"];
+    assert!(field.is_object(), "{field}");
+    assert!(field["type"].to_string().contains("string"), "{field}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
