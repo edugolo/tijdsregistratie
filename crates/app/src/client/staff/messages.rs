@@ -113,6 +113,29 @@ pub fn check_body(body: &str) -> Result<String, Problem> {
         })
 }
 
+/// What is wrong with a message as typed: the audience, the body, or both at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Problems {
+    pub to: Option<Problem>,
+    pub body: Option<Problem>,
+}
+
+/// The checked message, or everything that is wrong with it.
+pub fn check(
+    to: To,
+    person: Option<Uuid>,
+    site: Option<Uuid>,
+    body: &str,
+) -> Result<(AudienceDto, String), Problems> {
+    match (audience(to, person, site), check_body(body)) {
+        (Ok(who), Ok(text)) => Ok((who, text)),
+        (who, text) => Err(Problems {
+            to: who.err(),
+            body: text.err(),
+        }),
+    }
+}
+
 /// The people the picker offers: active, and not the sender (nobody writes to themselves).
 pub fn pickable(people: &[PersonRowDto], me: Uuid) -> Vec<PersonRowDto> {
     people
@@ -127,6 +150,9 @@ pub const PICKER_SHOWN: usize = 8;
 
 /// Id of the character counter under the body, which describes the field.
 const COUNT_ID: &str = "message-body-count";
+/// The compose title names the form; the visible "Aan" names the radiogroup.
+const TITLE_ID: &str = "message-title";
+const AUDIENCE_ID: &str = "message-audience-label";
 
 /// The people the picker shows for `query`: who match, in the order of the list, at most
 /// [`PICKER_SHOWN`].
@@ -184,7 +210,10 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
     // One school in scope needs no choice.
     let mut site = use_signal(|| ctx.sites.first().map(|s| s.id));
     let mut body = use_signal(String::new);
-    let mut problem = use_signal(|| None::<Problem>);
+    // Each half has its own problem and clears it when its own field changes, so everything
+    // that is wrong shows at once.
+    let mut to_problem = use_signal(|| None::<Problem>);
+    let mut body_problem = use_signal(|| None::<Problem>);
     let mut busy = use_signal(|| false);
     let mut sent = use_signal(|| false);
     let message = use_signal(|| None::<String>);
@@ -194,37 +223,31 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
         .or_else(|| preselected().and_then(|id| offered.iter().find(|p| p.id == id).cloned()));
     let matches = picker_matches(&offered, &query.read());
     let used = char_count(&body.read());
-    let shown_problem = |problems: &[Problem]| {
-        problems
-            .contains(&problem().unwrap_or(Problem::Person))
-            .then(|| problem().map(Problem::text))
-            .flatten()
-    };
-    let to_problem = shown_problem(&[Problem::Person, Problem::Site]);
-    let body_problem = shown_problem(&[Problem::Empty, Problem::Long, Problem::Chars]);
-    let to_invalid = to_problem.is_some();
-    let body_invalid = body_problem.is_some();
+    let to_error = to_problem().map(Problem::text);
+    let body_error = body_problem().map(Problem::text);
+    let to_invalid = to_error.is_some();
+    let body_invalid = body_error.is_some();
 
     rsx! {
         ErrorNotice { message }
         form {
             class: "st-card st-form",
             novalidate: true,
-            aria_label: fl!(LANGUAGE_LOADER, "msg-compose-title"),
+            aria_labelledby: TITLE_ID,
             onsubmit: move |e| {
                 e.prevent_default();
+                // A second submit while the message is on its way is ignored.
+                if busy() {
+                    return;
+                }
                 sent.set(false);
-                // Both halves are checked, so everything that is missing shows at once.
-                let who = audience(to(), chosen.as_ref().map(|p| p.id), site());
-                let text = check_body(&body.read());
-                let (who, text) = match (who, text) {
-                    (Ok(who), Ok(text)) => (who, text),
-                    (who, text) => {
-                        problem.set(who.err().or(text.err()));
-                        return;
-                    }
+                let checked = check(to(), chosen.as_ref().map(|p| p.id), site(), &body.read());
+                let found = checked.as_ref().err().copied().unwrap_or_default();
+                to_problem.set(found.to);
+                body_problem.set(found.body);
+                let Ok((who, text)) = checked else {
+                    return;
                 };
-                problem.set(None);
                 busy.set(true);
                 spawn(async move {
                     match send_message(who, text).await {
@@ -240,15 +263,18 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                     busy.set(false);
                 });
             },
-            h2 { {fl!(LANGUAGE_LOADER, "msg-compose-title")} }
-            if sent() {
-                div { class: "st-notice st-notice-ok", role: "status",
-                    Icon { kind: IconKind::Check, size: 20 }
-                    p { {fl!(LANGUAGE_LOADER, "msg-sent")} }
+            h2 { id: TITLE_ID, {fl!(LANGUAGE_LOADER, "msg-compose-title")} }
+            // Always in the page, so a screen reader announces "Verstuurd." when it appears.
+            div { class: "st-status", role: "status", aria_atomic: "true",
+                if sent() {
+                    div { class: "st-notice st-notice-ok",
+                        Icon { kind: IconKind::Check, size: 20 }
+                        p { {fl!(LANGUAGE_LOADER, "msg-sent")} }
+                    }
                 }
             }
-            div { class: "st-field", role: "radiogroup", aria_label: fl!(LANGUAGE_LOADER, "msg-audience"),
-                span { {fl!(LANGUAGE_LOADER, "msg-audience")} }
+            div { class: "st-field", role: "radiogroup", aria_labelledby: AUDIENCE_ID,
+                span { id: AUDIENCE_ID, {fl!(LANGUAGE_LOADER, "msg-audience")} }
                 div { class: "st-segmented",
                     for option in To::choices(everyone) {
                         label {
@@ -260,7 +286,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                                 checked: option == to(),
                                 onchange: move |_| {
                                     to.set(option);
-                                    problem.set(None);
+                                    to_problem.set(None);
                                     sent.set(false);
                                 },
                             }
@@ -283,7 +309,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                         on_query: move |text| query.set(text),
                         on_choose: move |picked| {
                             person.set(Some(picked));
-                            problem.set(None);
+                            to_problem.set(None);
                         },
                         on_clear: move |_| {
                             person.set(None);
@@ -291,7 +317,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                             query.set(String::new());
                         },
                     }
-                    if let Some(text) = to_problem {
+                    if let Some(text) = to_error {
                         span { class: "st-error", role: "alert",
                             Icon { kind: IconKind::Alert, size: 14 }
                             {text}
@@ -302,7 +328,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                     Field {
                         control_id: "message-site",
                         label: fl!(LANGUAGE_LOADER, "people-add-site"),
-                        error: to_problem.clone(),
+                        error: to_error.clone(),
                         select {
                             id: "message-site",
                             class: "st-input",
@@ -310,10 +336,12 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                             aria_describedby: to_invalid.then(|| error_id("message-site")),
                             onchange: move |e| {
                                 site.set(Uuid::parse_str(&e.value()).ok());
-                                problem.set(None);
+                                to_problem.set(None);
                             },
                             if ctx.sites.len() != 1 {
-                                option { value: "", selected: site().is_none(), "" }
+                                option { value: "", selected: site().is_none(),
+                                    {fl!(LANGUAGE_LOADER, "msg-pick-site")}
+                                }
                             }
                             for option in ctx.sites.iter() {
                                 option {
@@ -333,7 +361,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
             Field {
                 control_id: "message-body",
                 label: fl!(LANGUAGE_LOADER, "msg-body-label"),
-                error: body_problem.clone(),
+                error: body_error.clone(),
                 textarea {
                     id: "message-body",
                     class: "st-input st-textarea",
@@ -348,6 +376,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                     value: "{body}",
                     oninput: move |e| {
                         body.set(e.value());
+                        body_problem.set(None);
                         sent.set(false);
                     },
                 }
@@ -362,7 +391,9 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                 button {
                     class: "st-btn",
                     r#type: "submit",
-                    disabled: busy(),
+                    // Not `disabled`, which would drop the focus: it says so, and the form
+                    // ignores a submit meanwhile.
+                    "aria-disabled": "{busy()}",
                     {fl!(LANGUAGE_LOADER, "msg-send")}
                 }
             }
@@ -492,6 +523,7 @@ fn SentRow(
     on_changed: EventHandler<()>,
 ) -> Element {
     let mut asking = use_signal(|| false);
+    let mut withdrawing = use_signal(|| false);
     let error = use_signal(|| None::<String>);
     let id = message.id;
     rsx! {
@@ -538,12 +570,18 @@ fn SentRow(
                     on_ask: move |_| asking.set(true),
                     on_cancel: move |_| asking.set(false),
                     on_confirm: move |_| {
+                        // A second confirm while the withdrawal is on its way does nothing.
+                        if withdrawing() {
+                            return;
+                        }
                         asking.set(false);
+                        withdrawing.set(true);
                         spawn(async move {
                             match withdraw_message(id).await {
                                 Ok(()) => on_changed.call(()),
                                 Err(e) => report_error(&e, error),
                             }
+                            withdrawing.set(false);
                         });
                     },
                 }
@@ -656,6 +694,43 @@ mod tests {
         assert_eq!(
             Problem::Chars.text(),
             fl!(LANGUAGE_LOADER, "free-text-invalid")
+        );
+    }
+
+    #[test]
+    fn everything_that_is_wrong_shows_at_once() {
+        assert_eq!(
+            check(To::Person, None, Some(id(7)), "  "),
+            Err(Problems {
+                to: Some(Problem::Person),
+                body: Some(Problem::Empty),
+            })
+        );
+        assert_eq!(
+            check(To::Site, Some(id(5)), None, &"x".repeat(1001)),
+            Err(Problems {
+                to: Some(Problem::Site),
+                body: Some(Problem::Long),
+            })
+        );
+        // Only what is wrong is reported.
+        assert_eq!(
+            check(To::Everyone, None, None, "\n"),
+            Err(Problems {
+                to: None,
+                body: Some(Problem::Empty),
+            })
+        );
+        assert_eq!(
+            check(To::Site, Some(id(5)), Some(id(7)), "  "),
+            Err(Problems {
+                to: None,
+                body: Some(Problem::Empty),
+            })
+        );
+        assert_eq!(
+            check(To::Site, Some(id(5)), Some(id(7)), "  Morgen.  "),
+            Ok((AudienceDto::Site { site_id: id(7) }, "Morgen.".to_string(),))
         );
     }
 
