@@ -16,6 +16,7 @@ use domain::{
 use sqlx::{PgConnection, PgPool};
 use store::repo::clock_note;
 use store::repo::contract::{self, Schedule};
+use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
 use store::repo::role::{self, Role, StaffScope};
 use store::repo::site::{self, Site};
@@ -24,10 +25,11 @@ use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
 
 use super::clock::today_bounds;
-use super::staff::StaffEnv;
+use super::staff::{self, StaffEnv};
 use crate::api::hours::{
-    ContractDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayFlagsDto,
-    DayHoursDto, EffectiveEventDto, HoursDto, PersonHoursDto, RawEventDto, ValidationDto,
+    ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
+    DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, HoursDto, PersonHoursDto,
+    RawEventDto, ValidationDto,
 };
 
 /// Longest range of the overview, in days.
@@ -73,6 +75,20 @@ impl From<RepoError> for HoursError {
 impl From<sqlx::Error> for HoursError {
     fn from(e: sqlx::Error) -> Self {
         RepoError::from(e).into()
+    }
+}
+
+impl From<staff::StaffError> for HoursError {
+    fn from(e: staff::StaffError) -> Self {
+        match e {
+            staff::StaffError::Forbidden => Self::Forbidden,
+            staff::StaffError::NotFound => Self::NotFound,
+            // Staff errors carry no personal data, so they may be logged.
+            e => {
+                tracing::error!(error = %e, "staff operation failed");
+                Self::Internal
+            }
+        }
     }
 }
 
@@ -181,6 +197,34 @@ pub(super) fn validate_code(value: &str, max: usize, what: &'static str) -> Resu
         return Err(HoursError::Invalid(what));
     }
     Ok(value.to_string())
+}
+
+/// A contract type code: trimmed, 1 to 20 ASCII letters, digits, `_` or `-`. The code ends up in
+/// exports and in the API, so nothing else is allowed (the database enforces the same).
+fn validate_contract_type_code(code: &str) -> Result<String> {
+    let code = code.trim();
+    let plain = code
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if plain {
+        validate_code(code, contract_type::CODE_MAX_CHARS, "code")
+    } else {
+        Err(HoursError::Invalid("code"))
+    }
+}
+
+/// A contract type label: trimmed, 1 to 60 characters, no control characters.
+fn validate_contract_type_label(label: &str) -> Result<String> {
+    validate_code(label, contract_type::LABEL_MAX_CHARS, "label")
+}
+
+/// A contract type from the repository; a taken code is a conflict.
+fn stored(row: std::result::Result<ContractType, RepoError>) -> Result<ContractType> {
+    match row {
+        Ok(row) => Ok(row),
+        Err(RepoError::Taken(_)) => Err(HoursError::Conflict("code")),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A time for a correction: a valid instant, not in the future, on the local day `date`.
@@ -977,10 +1021,174 @@ pub async fn person_contract(
     let payroll_number = person::payroll_numbers(env.pool, env.keys, &[person_id])
         .await?
         .remove(&person_id);
+    let contract_type_id = person::contract_type_ids(env.pool, &[person_id])
+        .await?
+        .remove(&person_id);
     Ok(ContractDto {
         minutes_per_weekday,
         payroll_number,
+        contract_type_id,
     })
+}
+
+// --- contract types (lastenboek 6.7) ---
+
+impl From<ContractType> for ContractTypeDto {
+    fn from(t: ContractType) -> Self {
+        Self {
+            id: t.id,
+            code: t.code,
+            label: t.label,
+            active: t.active,
+        }
+    }
+}
+
+/// Every contract type by label, deactivated ones included. Any staff member: managers show the
+/// labels too.
+pub async fn list_contract_types(env: &StaffEnv<'_>) -> Result<Vec<ContractTypeDto>> {
+    Ok(contract_type::list(env.pool, false)
+        .await?
+        .into_iter()
+        .map(ContractTypeDto::from)
+        .collect())
+}
+
+/// Admins only. The code is unique without regard to case (`Conflict` when taken).
+pub async fn create_contract_type(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    code: &str,
+    label: &str,
+) -> Result<ContractTypeDto> {
+    require_admin(scope)?;
+    let code = validate_contract_type_code(code)?;
+    let label = validate_contract_type_label(label)?;
+    let mut tx = env.pool.begin().await?;
+    // A taken code aborts the statement; the transaction is dropped (rolled back) then.
+    let made = stored(contract_type::create(&mut *tx, &code, &label).await)?;
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        "contract_type.created",
+        "contract_type",
+        Some(made.id),
+        &["code", "label"],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(made.into())
+}
+
+/// Admins only. Replaces the code and the label; only the fields that really change reach the
+/// audit log, and an identical request writes nothing.
+pub async fn update_contract_type(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    id: Uuid,
+    code: &str,
+    label: &str,
+) -> Result<ContractTypeDto> {
+    require_admin(scope)?;
+    let code = validate_contract_type_code(code)?;
+    let label = validate_contract_type_label(label)?;
+    let mut tx = env.pool.begin().await?;
+    let current = contract_type::get(&mut *tx, id)
+        .await?
+        .ok_or(HoursError::NotFound)?;
+    let mut changed = Vec::new();
+    if current.code != code {
+        changed.push("code");
+    }
+    if current.label != label {
+        changed.push("label");
+    }
+    if changed.is_empty() {
+        return Ok(current.into());
+    }
+    let updated = stored(contract_type::update(&mut *tx, id, &code, &label).await)?;
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        "contract_type.updated",
+        "contract_type",
+        Some(id),
+        &changed,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(updated.into())
+}
+
+/// Admins only. People keep a deactivated type; it only cannot be chosen any more.
+pub async fn set_contract_type_active(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    id: Uuid,
+    active: bool,
+) -> Result<ContractTypeDto> {
+    require_admin(scope)?;
+    let mut tx = env.pool.begin().await?;
+    if !contract_type::set_active(&mut *tx, id, active).await? {
+        return Err(HoursError::NotFound);
+    }
+    let action = if active {
+        "contract_type.activated"
+    } else {
+        "contract_type.deactivated"
+    };
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        action,
+        "contract_type",
+        Some(id),
+        &["active"],
+    )
+    .await?;
+    let saved = contract_type::get(&mut *tx, id)
+        .await?
+        .ok_or(HoursError::NotFound)?;
+    tx.commit().await?;
+    Ok(saved.into())
+}
+
+/// HR and admins only, with the person scope of the staff screens: HR does not change the type
+/// of an admin or HR member. Only an active type can be assigned; `None` clears it, also when
+/// the current type is deactivated.
+pub async fn set_person_contract_type(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+    contract_type_id: Option<Uuid>,
+) -> Result<()> {
+    require_org_wide(scope)?;
+    let mut tx = env.pool.begin().await?;
+    // The person scope of the staff screens (HR does not touch admins or HR members).
+    staff::roles_for_change(env, scope, &mut tx, person_id).await?;
+    if let Some(id) = contract_type_id {
+        let active = contract_type::get(&mut *tx, id)
+            .await?
+            .ok_or(HoursError::NotFound)?
+            .active;
+        if !active {
+            return Err(HoursError::Conflict("contract_type"));
+        }
+    }
+    if !person::set_contract_type_id(&mut *tx, person_id, contract_type_id).await? {
+        return Err(HoursError::NotFound);
+    }
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        "person.contract_type_set",
+        "person",
+        Some(person_id),
+        &["contract_type_id"],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn period_status(
@@ -1089,6 +1297,40 @@ mod tests {
         assert!(validate_code(&"1".repeat(21), 20, "x").is_err());
         assert!(validate_code(&"1".repeat(20), 20, "x").is_ok());
         assert!(validate_code("a\nb", 20, "x").is_err());
+    }
+
+    #[test]
+    fn contract_type_codes_and_labels_are_trimmed_short_and_plain() {
+        assert_eq!(
+            validate_contract_type_code(" Contractueel-26 ").unwrap(),
+            "Contractueel-26"
+        );
+        assert_eq!(
+            validate_contract_type_code(&"a".repeat(20)).unwrap().len(),
+            20
+        );
+        for bad in ["", "  ", "met spatie", "bevé", "a.b", "a\nb"] {
+            assert_eq!(
+                validate_contract_type_code(bad).unwrap_err(),
+                HoursError::Invalid("code"),
+                "{bad:?}"
+            );
+        }
+        assert!(validate_contract_type_code(&"1".repeat(21)).is_err());
+        assert_eq!(
+            validate_contract_type_label(" Contractueel ").unwrap(),
+            "Contractueel"
+        );
+        assert_eq!(
+            validate_contract_type_label("").unwrap_err(),
+            HoursError::Invalid("label")
+        );
+        assert_eq!(
+            validate_contract_type_label("a\tb").unwrap_err(),
+            HoursError::Invalid("label")
+        );
+        assert!(validate_contract_type_label(&"x".repeat(61)).is_err());
+        assert!(validate_contract_type_label(&"x".repeat(60)).is_ok());
     }
 
     #[test]
@@ -1953,6 +2195,209 @@ mod tests {
         assert!(!audit_dump(&pool).await.contains("P-100"));
         let r = set_payroll_number(&e, &s.hr, Uuid::new_v4(), Some("X1")).await;
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
+    }
+
+    /// `changed_fields` of the newest audit row with this action.
+    async fn last_fields(pool: &PgPool, action: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT changed_fields FROM audit_log WHERE action = $1 ORDER BY at DESC LIMIT 1",
+        )
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn contract_types_are_admin_configuration(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Only admins create, change, activate and deactivate types.
+        for who in [&s.mgr_a, &s.hr] {
+            let r = create_contract_type(&e, who, "Contractueel", "Contractueel").await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+            let r = update_contract_type(&e, who, Uuid::new_v4(), "x", "y").await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+            let r = set_contract_type_active(&e, who, Uuid::new_v4(), false).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        }
+        assert!(list_contract_types(&e).await.unwrap().is_empty());
+        // The code is short and plain; the label is short and plain.
+        for bad in [
+            "",
+            "  ",
+            "met spatie",
+            "bevé",
+            "a.b",
+            "a\nb",
+            &"1".repeat(21),
+        ] {
+            let r = create_contract_type(&e, &s.admin, bad, "Naam").await;
+            assert_eq!(r.unwrap_err(), HoursError::Invalid("code"), "{bad:?}");
+        }
+        for bad in ["", "  ", "a\tb", &"x".repeat(61)] {
+            let r = create_contract_type(&e, &s.admin, "ok", bad).await;
+            assert_eq!(r.unwrap_err(), HoursError::Invalid("label"), "{bad:?}");
+        }
+        let made = create_contract_type(&e, &s.admin, " Contractueel-26 ", " Contractueel ")
+            .await
+            .unwrap();
+        assert!((made.code.as_str(), made.label.as_str()) == ("Contractueel-26", "Contractueel"));
+        assert!(made.active);
+        // Taken, also in another case; nothing written.
+        let audits = audit_count(&pool).await;
+        let r = create_contract_type(&e, &s.admin, "contractueel-26", "Tweede").await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("code"));
+        assert_eq!(audit_count(&pool).await, audits);
+        let flexi = create_contract_type(&e, &s.admin, "Flexi_job", "Flexi-job")
+            .await
+            .unwrap();
+        // Any staff member sees the list, sorted by label.
+        assert_eq!(
+            list_contract_types(&e).await.unwrap(),
+            vec![made.clone(), flexi.clone()]
+        );
+        // A change records only the fields that changed.
+        let renamed =
+            update_contract_type(&e, &s.admin, flexi.id, "Flexi_job", "Flexi-job student")
+                .await
+                .unwrap();
+        assert_eq!(renamed.label, "Flexi-job student");
+        assert_eq!(last_fields(&pool, "contract_type.updated").await, ["label"]);
+        let recoded = update_contract_type(&e, &s.admin, flexi.id, "Flexi", "Flexi-job student")
+            .await
+            .unwrap();
+        assert_eq!(last_fields(&pool, "contract_type.updated").await, ["code"]);
+        let r = update_contract_type(&e, &s.admin, flexi.id, "CONTRACTUEEL-26", "x").await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("code"));
+        let r = update_contract_type(&e, &s.admin, Uuid::new_v4(), "x", "y").await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        let r = update_contract_type(&e, &s.admin, flexi.id, "x", "").await;
+        assert_eq!(r.unwrap_err(), HoursError::Invalid("label"));
+        // Deactivated types stay in the list and come back.
+        let off = set_contract_type_active(&e, &s.admin, made.id, false)
+            .await
+            .unwrap();
+        assert!(!off.active);
+        assert_eq!(
+            list_contract_types(&e).await.unwrap(),
+            vec![off.clone(), recoded.clone()]
+        );
+        let on = set_contract_type_active(&e, &s.admin, made.id, true)
+            .await
+            .unwrap();
+        assert!(on.active);
+        let r = set_contract_type_active(&e, &s.admin, Uuid::new_v4(), true).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        // Ids and field names only: no code or label in the audit log.
+        let dump = audit_dump(&pool).await;
+        for (action, times) in [
+            ("contract_type.created", 2),
+            ("contract_type.updated", 2),
+            ("contract_type.deactivated", 1),
+            ("contract_type.activated", 1),
+        ] {
+            assert_eq!(dump.matches(action).count(), times, "{action}");
+        }
+        assert!(
+            !dump.contains("Flexi") && !dump.contains("Contractueel"),
+            "{dump}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_persons_contract_type_is_hr_work_with_active_types_only(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let other_hr = mk_person(&pool, &k, "Henny Hr", Role::Hr, None).await;
+        let t = create_contract_type(&e, &s.admin, "Contractueel", "Contractueel")
+            .await
+            .unwrap();
+        // Managers never set it.
+        let r = set_person_contract_type(&e, &s.mgr_a, s.emp_a, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        // An unknown person or type.
+        let r = set_person_contract_type(&e, &s.hr, Uuid::new_v4(), Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        let r = set_person_contract_type(&e, &s.hr, s.emp_a, Some(Uuid::new_v4())).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        // HR sets it, clears it and sets it again; the contract block shows it.
+        set_person_contract_type(&e, &s.hr, s.emp_a, Some(t.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            Some(t.id)
+        );
+        set_person_contract_type(&e, &s.hr, s.emp_a, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            None
+        );
+        set_person_contract_type(&e, &s.hr, s.emp_a, Some(t.id))
+            .await
+            .unwrap();
+        // HR does not change the type of an admin or of HR; admins do.
+        let r = set_person_contract_type(&e, &s.hr, s.admin.person_id, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        let r = set_person_contract_type(&e, &s.hr, other_hr, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        set_person_contract_type(&e, &s.admin, other_hr, Some(t.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.admin, other_hr)
+                .await
+                .unwrap()
+                .contract_type_id,
+            Some(t.id)
+        );
+        // A deactivated type is not for new assignments; existing ones stay and can be cleared.
+        set_contract_type_active(&e, &s.admin, t.id, false)
+            .await
+            .unwrap();
+        let r = set_person_contract_type(&e, &s.admin, s.emp_b, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("contract_type"));
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            Some(t.id)
+        );
+        set_person_contract_type(&e, &s.hr, s.emp_a, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            None
+        );
+        set_contract_type_active(&e, &s.admin, t.id, true)
+            .await
+            .unwrap();
+        set_person_contract_type(&e, &s.hr, s.emp_a, Some(t.id))
+            .await
+            .unwrap();
+        // Every successful change left a row with the field name only; refused ones none.
+        let dump = audit_dump(&pool).await;
+        assert_eq!(dump.matches("person.contract_type_set").count(), 6);
+        assert_eq!(
+            last_fields(&pool, "person.contract_type_set").await,
+            ["contract_type_id"]
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

@@ -292,7 +292,7 @@ async fn check_person_or_self(
 /// The person check again, inside the mutation's transaction and after its lock, on freshly read
 /// roles: the early [`check_person`] may be stale by then. Returns those roles; the writes must
 /// be based on them.
-async fn roles_for_change(
+pub(super) async fn roles_for_change(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     conn: &mut PgConnection,
