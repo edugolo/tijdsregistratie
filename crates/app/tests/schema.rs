@@ -171,3 +171,74 @@ async fn time_event_is_append_only(pool: PgPool) {
             .unwrap();
     assert!(loc.is_none());
 }
+
+async fn contract_type(pool: &PgPool, code: &str, label: &str) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO contract_type (id, code, label) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(code)
+        .bind(label)
+        .execute(pool)
+        .await?;
+    Ok(id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn contract_type_code_is_short_plain_and_unique(pool: PgPool) {
+    // Letters, digits, underscore and hyphen only, 1 to 20 characters.
+    for bad in ["", "met spatie", "bevé", "a.b", "123456789012345678901"] {
+        assert!(
+            contract_type(&pool, bad, "Fout").await.is_err(),
+            "code {bad:?} must be refused"
+        );
+    }
+    let a = contract_type(&pool, "Contractueel_26-A", "Contractueel")
+        .await
+        .unwrap();
+    // Unique, compared without case.
+    assert!(
+        contract_type(&pool, "contractueel_26-a", "Tweede")
+            .await
+            .is_err()
+    );
+    assert!(contract_type(&pool, "Flexi_job", "Flexi-job").await.is_ok());
+    // The label is 1 to 60 characters.
+    assert!(contract_type(&pool, "student", "").await.is_err());
+    assert!(
+        contract_type(&pool, "student", &"x".repeat(60))
+            .await
+            .is_ok()
+    );
+    assert!(
+        contract_type(&pool, "student2", &"x".repeat(61))
+            .await
+            .is_err()
+    );
+    // A person points at a type (or nothing); an unknown type is refused. The id is plain.
+    let p = person(&pool).await;
+    sqlx::query("UPDATE person SET contract_type_id = $2 WHERE id = $1")
+        .bind(p)
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("UPDATE person SET contract_type_id = $2 WHERE id = $1")
+            .bind(p)
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE person SET contract_type_id = NULL WHERE id = $1")
+        .bind(p)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let active: bool = sqlx::query_scalar("SELECT active FROM contract_type WHERE id = $1")
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(active);
+}

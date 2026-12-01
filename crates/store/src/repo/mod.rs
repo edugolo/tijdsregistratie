@@ -4,6 +4,7 @@ pub mod api_key;
 pub mod audit;
 pub mod clock_note;
 pub mod contract;
+pub mod contract_type;
 pub mod correction;
 pub mod enrollment;
 pub mod export_batch;
@@ -29,6 +30,10 @@ pub enum RepoError {
     Crypto(#[from] crypto::CryptoError),
     #[error("not found")]
     NotFound,
+    /// Another row already has this value (a unique index was violated). The transaction of the
+    /// failed statement is aborted: the caller rolls back and answers with a conflict.
+    #[error("duplicate {0}")]
+    Taken(&'static str),
     #[error("invalid stored value for {0}")]
     InvalidValue(&'static str),
 }

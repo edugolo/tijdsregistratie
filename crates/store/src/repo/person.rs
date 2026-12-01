@@ -297,3 +297,36 @@ pub async fn find_by_payroll_number<'e>(
             .await?,
     )
 }
+
+/// Sets (`Some`) or clears (`None`) the person's contract type, an id so no encryption is needed.
+/// The caller checks that the type exists and is active. Returns false if the person does not
+/// exist; an unknown type is refused by the database.
+pub async fn set_contract_type_id<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    contract_type_id: Option<Uuid>,
+) -> Result<bool> {
+    let done = sqlx::query("UPDATE person SET contract_type_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(contract_type_id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The contract type of the given people, also of a deactivated type (people without one are
+/// absent).
+pub async fn contract_type_ids<'e>(
+    db: impl PgExecutor<'e>,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Uuid>> {
+    Ok(sqlx::query_as(
+        "SELECT id, contract_type_id FROM person \
+         WHERE id = ANY($1) AND contract_type_id IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect())
+}
