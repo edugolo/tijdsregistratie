@@ -279,7 +279,7 @@ async fn only_employee_and_manager_are_swapped_at_a_site(pool: PgPool) {
         assert!(
             matches!(
                 role::swap_role_at_site(&mut conn, p.id, s.id, from, to, None).await,
-                Err(super::RepoError::InvalidValue(_))
+                Err(super::RepoError::InvalidArgument(_))
             ),
             "{from:?} into {to:?} is refused"
         );

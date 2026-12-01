@@ -30,8 +30,12 @@ pub enum RepoError {
     Crypto(#[from] crypto::CryptoError),
     #[error("not found")]
     NotFound,
+    /// A stored value is not one this code knows (a kind, a policy, ...).
     #[error("invalid stored value for {0}")]
     InvalidValue(&'static str),
+    /// A caller asked for something the function never does: a programming error above it.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, RepoError>;

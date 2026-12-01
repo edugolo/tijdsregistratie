@@ -81,7 +81,7 @@ pub async fn assign<'e>(
 /// and with it by whom the person was added then, so the membership start never moves later.
 ///
 /// Both roles must be employee or manager, and different: anything else is
-/// [`RepoError::InvalidValue`] and changes nothing.
+/// [`RepoError::InvalidArgument`] and changes nothing.
 pub async fn swap_role_at_site(
     conn: &mut PgConnection,
     person_id: Uuid,
@@ -92,7 +92,7 @@ pub async fn swap_role_at_site(
 ) -> Result<()> {
     let is_site_role = |role: Role| matches!(role, Role::Employee | Role::Manager);
     if !is_site_role(from) || !is_site_role(to) || from == to {
-        return Err(RepoError::InvalidValue("site role swap"));
+        return Err(RepoError::InvalidArgument("site role swap"));
     }
     let moved = sqlx::query(
         "UPDATE role_assignment SET role = $4 \
