@@ -6,7 +6,7 @@ location check at the moment of clocking. Managers enroll employees in person an
 own sites; admins configure the organisation. One deployment per organisation, shipped as a
 container image plus a compose file (app and PostgreSQL). The interface is Flemish (nl-BE) first.
 
-![Flows and screens](docs/design/flows-and-screens.png)
+![Overview of the built screens: employee phone screens (welcome, location, home, working, out of zone, stopped, login) and the staff pages Vandaag, Mensen and Uren](docs/design/screens.png)
 
 The mockups use a placeholder organisation name and logo; branding is configurable per deployment.
 
