@@ -10,8 +10,9 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    Anomaly, BreakRule, DaySummary, EffectiveEvent, Event, ZoneStatus, apply_corrections,
-    contract_minutes_on, deviation_minutes, free_text, summarize_day,
+    Anomaly, BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, ZoneStatus,
+    apply_corrections, contract_minutes_on, correction_history, deviation_minutes, free_text,
+    summarize_day,
 };
 use sqlx::{PgConnection, PgPool};
 use store::repo::clock_note;
@@ -580,6 +581,7 @@ struct DayData {
     raw: Vec<EventRow>,
     corrections: Vec<CorrectionRow>,
     effective: Vec<EffectiveEvent>,
+    history: CorrectionHistory,
 }
 
 async fn load_day(
@@ -591,12 +593,15 @@ async fn load_day(
     let (start, end) = day_bounds(tz, date)?;
     let raw = time_event::events_between(&mut *conn, &[person_id], start, end).await?;
     let corrections = correction::between(&mut *conn, &[person_id], start, end).await?;
+    let pairs = raw_pairs(&raw);
     let domain_corrections: Vec<_> = corrections.iter().map(CorrectionRow::to_domain).collect();
-    let effective = apply_corrections(&raw_pairs(&raw), &domain_corrections);
+    let effective = apply_corrections(&pairs, &domain_corrections);
+    let history = correction_history(&pairs, &domain_corrections);
     Ok(DayData {
         raw,
         corrections,
         effective,
+        history,
     })
 }
 
@@ -636,6 +641,7 @@ async fn detail(
             },
             event_kind: c.kind,
             at: ms(c.corrected_ts),
+            previous_at: data.history.previous_at.get(&c.id).copied().map(ms),
             reason: correction::reason(&mut *conn, env.keys, c.id).await?,
             created_by: c.created_by,
             created_by_name: names.get(&c.created_by).cloned().unwrap_or_default(),
@@ -671,6 +677,14 @@ async fn detail(
                 kind: e.event.kind,
                 at: ms(e.event.at),
                 corrected: e.corrected,
+                // Only a time that differs from the recorded one has something to strike through.
+                original_at: data
+                    .history
+                    .original_at
+                    .get(&e.key)
+                    .copied()
+                    .filter(|recorded| *recorded != e.event.at)
+                    .map(ms),
             })
             .collect(),
     })
@@ -1504,6 +1518,134 @@ mod tests {
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
         let r = day_detail(&e, &s.mgr_a, Uuid::new_v4(), d(2)).await;
         assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn day_detail_shows_what_each_replacement_replaced(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (start, stop) = eva_monday(&pool, &k, &s).await;
+        let ms_of = |t: DateTime<Utc>| t.timestamp_millis();
+        let replace = |event_id, t: DateTime<Utc>| CorrectionChangeDto::Replace {
+            event_id,
+            new_time: t.timestamp_millis(),
+        };
+        // The start is moved twice: the second line shows the time of the first.
+        for (who, t) in [(&s.mgr_a, at(2, 7, 12)), (&s.hr, at(2, 7, 5))] {
+            correct(&e, who, s.emp_a, d(2), replace(start, t), REASON, now())
+                .await
+                .unwrap();
+        }
+        // A second stop is added, then moved once.
+        let det = correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Add {
+                kind: EventKind::Stop,
+                time: at(2, 16, 0).timestamp_millis(),
+            },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let added = det.corrections.last().unwrap().id;
+        correct(
+            &e,
+            &s.hr,
+            s.emp_a,
+            d(2),
+            replace(added, at(2, 16, 30)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        // The recorded stop is voided.
+        correct(
+            &e,
+            &s.admin,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Void { event_id: stop },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let lines: Vec<(&CorrectionKindDto, Option<i64>, i64)> = det
+            .corrections
+            .iter()
+            .map(|c| (&c.change, c.previous_at, c.at))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    &CorrectionKindDto::Replace,
+                    Some(ms_of(at(2, 7, 0))),
+                    ms_of(at(2, 7, 12))
+                ),
+                (
+                    &CorrectionKindDto::Replace,
+                    Some(ms_of(at(2, 7, 12))),
+                    ms_of(at(2, 7, 5))
+                ),
+                (&CorrectionKindDto::Add, None, ms_of(at(2, 16, 0))),
+                (
+                    &CorrectionKindDto::Replace,
+                    Some(ms_of(at(2, 16, 0))),
+                    ms_of(at(2, 16, 30))
+                ),
+                (&CorrectionKindDto::Void, None, ms_of(at(2, 15, 30))),
+            ]
+        );
+        // The moved start shows what it was recorded as, an addition has no original, and
+        // the voided stop is gone.
+        let effective: Vec<(Uuid, i64, bool, Option<i64>)> = det
+            .effective
+            .iter()
+            .map(|x| (x.key, x.at, x.corrected, x.original_at))
+            .collect();
+        assert_eq!(
+            effective,
+            vec![
+                (start, ms_of(at(2, 7, 5)), true, Some(ms_of(at(2, 7, 0)))),
+                (added, ms_of(at(2, 16, 30)), true, None),
+            ]
+        );
+        // Back to the recorded time: nothing is left to strike through, the history still tells it.
+        correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            replace(start, at(2, 7, 0)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let last = det.corrections.last().unwrap();
+        assert_eq!(
+            (&last.change, last.previous_at, last.at),
+            (
+                &CorrectionKindDto::Replace,
+                Some(ms_of(at(2, 7, 5))),
+                ms_of(at(2, 7, 0))
+            )
+        );
+        let first = &det.effective[0];
+        assert_eq!(
+            (first.key, first.at, first.corrected, first.original_at),
+            (start, ms_of(at(2, 7, 0)), true, None)
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]
