@@ -1,5 +1,6 @@
 //! People. The display name is stored encrypted; `name_index` is a blind index for exact lookups.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -196,6 +197,23 @@ pub async fn is_active<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<bool> {
         .fetch_optional(db)
         .await?;
     Ok(active.unwrap_or(false))
+}
+
+/// When each of the given people was created (absent people are not in the map), without
+/// decrypting anything. The person, not a role row: moving someone to another school replaces
+/// the role rows, not the person.
+pub async fn created_at(
+    pool: &PgPool,
+    person_ids: &[Uuid],
+) -> Result<HashMap<Uuid, DateTime<Utc>>> {
+    Ok(
+        sqlx::query_as("SELECT id, created_at FROM person WHERE id = ANY($1)")
+            .bind(person_ids)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// The ids of the active employees of any of `site_ids`, without decrypting anything.

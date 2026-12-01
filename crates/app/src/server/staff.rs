@@ -2,7 +2,7 @@
 //! explicit [`StaffScope`] (resolved by `auth`), so the logic is testable without a session, and
 //! checks site and person scope itself. Errors are generic towards the client.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -495,7 +495,7 @@ fn member_dto(p: &person::Person, device_linked: bool, today: TodayStatusDto) ->
 /// recorded effective event, else the most lenient of the person's employee schools, else the
 /// organisation (`signals::settings_for`). The forgotten stop of an earlier day is decided on that
 /// day's effective events and wins over a missing start of today; nobody gets a missing start from
-/// before their earliest role at a school.
+/// before the person was created.
 async fn day_statuses(
     env: &StaffEnv<'_>,
     ids: &[Uuid],
@@ -517,7 +517,7 @@ async fn day_statuses(
     let overrides = site::signal_overrides(env.pool).await?;
     let employee_sites = hours::employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
-    let enrolled = role::first_site_assignment(env.pool, ids).await?;
+    let created = person::created_at(env.pool, ids).await?;
     let local = now.with_timezone(&tz);
     let (today, local_time) = (local.date_naive(), local.time());
     let no_sites: Vec<Uuid> = Vec::new();
@@ -545,6 +545,9 @@ async fn day_statuses(
                 .map(CorrectionRow::to_domain)
                 .collect();
             let effective = apply_corrections(&hours::raw_pairs(&mine), &domain_corrections);
+            // The last raw event before today decides which earlier day may still be open: a start
+            // means it may. Limit: when that last event is a stop that was voided, an open start
+            // before it is not seen.
             let earlier = effective
                 .is_empty()
                 .then(|| {
@@ -564,45 +567,31 @@ async fn day_statuses(
         })
         .collect();
 
-    // Earlier days that may still be open: their effective events decide, so those are loaded.
+    // Earlier days that may still be open: their effective events decide. Each (person, day) is
+    // loaded on its own, bounded to that one day, on one connection.
+    let mut open_days: HashMap<(Uuid, NaiveDate), DateTime<Utc>> = HashMap::new();
     let pending: Vec<(Uuid, NaiveDate)> = prepared
         .iter()
         .filter_map(|t| t.earlier.map(|date| (t.id, date)))
         .collect();
-    let mut open_days: HashMap<(Uuid, NaiveDate), DateTime<Utc>> = HashMap::new();
     if !pending.is_empty() {
-        let people: Vec<Uuid> = pending
-            .iter()
-            .map(|(p, _)| *p)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let bounds: Vec<(DateTime<Utc>, DateTime<Utc>)> = pending
-            .iter()
-            .map(|(_, date)| local_day_bounds(tz, *date))
-            .collect::<Result<_>>()?;
-        let from_e = bounds.iter().map(|b| b.0).min().unwrap_or(from);
-        let to_e = bounds.iter().map(|b| b.1).max().unwrap_or(to);
-        let earlier_events = time_event::events_between(env.pool, &people, from_e, to_e).await?;
-        let earlier_corrections = correction::between(env.pool, &people, from_e, to_e).await?;
-        for ((person, date), bucket) in
-            hours::bucket_by_day(tz, earlier_events, earlier_corrections)
-        {
-            if !pending.contains(&(person, date)) {
-                continue;
-            }
-            let domain_corrections: Vec<_> = bucket
-                .corrections
-                .iter()
-                .map(CorrectionRow::to_domain)
+        let mut conn = env
+            .pool
+            .acquire()
+            .await
+            .map_err(store::repo::RepoError::from)?;
+        for (person, date) in &pending {
+            let (day_from, day_to) = local_day_bounds(tz, *date)?;
+            let raw = time_event::events_between(&mut *conn, &[*person], day_from, day_to).await?;
+            let corrections = correction::between(&mut *conn, &[*person], day_from, day_to).await?;
+            let domain_corrections: Vec<_> =
+                corrections.iter().map(CorrectionRow::to_domain).collect();
+            let plain: Vec<Event> = apply_corrections(&hours::raw_pairs(&raw), &domain_corrections)
+                .into_iter()
+                .map(|e| e.event)
                 .collect();
-            let plain: Vec<Event> =
-                apply_corrections(&hours::raw_pairs(&bucket.events), &domain_corrections)
-                    .into_iter()
-                    .map(|e| e.event)
-                    .collect();
             if let Some(open_since) = summarize_day(&plain, &zero, now, true).open_since {
-                open_days.insert((person, date), open_since);
+                open_days.insert((*person, *date), open_since);
             }
         }
     }
@@ -618,7 +607,7 @@ async fn day_statuses(
                 &overrides,
                 &settings.signals,
             );
-            let joined = enrolled
+            let existed = created
                 .get(&t.id)
                 .is_none_or(|at| today >= at.with_timezone(&tz).date_naive());
             let contract_minutes = schedules
@@ -636,7 +625,7 @@ async fn day_statuses(
             };
             let signal = missing_signal(
                 &plain,
-                if joined { contract_minutes } else { 0 },
+                if existed { contract_minutes } else { 0 },
                 now,
                 local_time,
                 &apply,
@@ -1059,7 +1048,7 @@ pub async fn save_site(
             if existing.lat != input.lat || existing.lng != input.lng {
                 fields.push("location");
             }
-            if existing.radius_m as f32 != input.radius_m as f32 {
+            if existing.radius_m != input.radius_m {
                 fields.push("radius");
             }
             if existing.break_minutes != input.break_minutes
@@ -1394,6 +1383,7 @@ async fn set_person_sites_gap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::{auth, session};
     use crypto::generate_key_line;
     use domain::{SignalOverrides, SignalSettings};
     const ORIGIN: &str = "https://tijd.example.org";
@@ -1654,8 +1644,8 @@ mod tests {
         let mgr_a =
             role::scope_from_roles(mgr_a_id, &role::roles_of(pool, mgr_a_id).await.unwrap())
                 .unwrap();
-        // The tests work on fixed dates in the past: the people joined long before those.
-        backdate_roles(pool).await;
+        // The tests work on fixed dates in the past: the people were created long before those.
+        backdate_people(pool).await;
         Seed {
             site_a,
             site_b,
@@ -1667,8 +1657,8 @@ mod tests {
         }
     }
 
-    async fn backdate_roles(pool: &PgPool) {
-        sqlx::query("UPDATE role_assignment SET created_at = '2026-01-01 00:00:00+00'")
+    async fn backdate_people(pool: &PgPool) {
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
             .execute(pool)
             .await
             .unwrap();
@@ -1979,7 +1969,7 @@ mod tests {
         );
         assert_eq!((o.not_stopped, o.signals), (1, 1));
         assert!(o.working_rows.is_empty());
-        // A stop added by a correction ends the signal (the status stays the recorded one).
+        // A stop added by a correction ends the signal.
         correction::append(
             &pool,
             &k.0,
@@ -2812,12 +2802,12 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn no_missing_start_before_the_person_joined_a_school(pool: PgPool) {
+    async fn no_missing_start_before_the_person_existed(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        // Eva joined on 20 March; she has a contract every day.
-        sqlx::query("UPDATE role_assignment SET created_at = $1 WHERE person_id = $2")
+        // Eva was created on 20 March; she has a contract every day.
+        sqlx::query("UPDATE person SET created_at = $1 WHERE id = $2")
             .bind(Utc.with_ymd_and_hms(2026, 3, 20, 7, 0, 0).unwrap())
             .bind(s.emp_a)
             .execute(&pool)
@@ -2837,7 +2827,7 @@ mod tests {
         for d in days {
             assert_eq!(d.flags.missing_start, d.date >= day(20), "{}", d.date);
         }
-        // Vandaag (10 March, before she joined) shows no start signal either.
+        // Vandaag (10 March, before she existed) shows no start signal either.
         let o = today_overview(&e, &s.admin, None, ts(13, 0)).await.unwrap();
         assert_eq!(status_of(&o, s.emp_a), TodayStatusDto::NotStarted);
         let o = today_overview(
@@ -2848,6 +2838,44 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            status_of(&o, s.emp_a),
+            TodayStatusDto::MissingStart {
+                since: "10:00".into()
+            }
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn moving_a_person_to_another_school_keeps_the_flags_of_the_days_before(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7])
+            .await
+            .unwrap();
+        let day = |d: u32| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 3, 23, 9, 0, 0).unwrap();
+        let flagged = |out: &crate::api::hours::HoursDto| {
+            out.people[0]
+                .days
+                .iter()
+                .filter(|d| d.flags.missing_start)
+                .count()
+        };
+        let before = hours::hours(&e, &s.admin, day(2), day(21), None, None, now)
+            .await
+            .unwrap();
+        assert_eq!(flagged(&before), 20);
+        // Moved from school A to school B: the role rows are replaced, the person is not.
+        set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_b])
+            .await
+            .unwrap();
+        let after = hours::hours(&e, &s.admin, day(2), day(21), None, None, now)
+            .await
+            .unwrap();
+        assert_eq!(flagged(&after), 20);
+        let o = today_overview(&e, &s.admin, None, ts(13, 0)).await.unwrap();
         assert_eq!(
             status_of(&o, s.emp_a),
             TodayStatusDto::MissingStart {
@@ -2880,6 +2908,12 @@ mod tests {
                 o.signals
             );
         }
+        // The manager of school A does not see Bob, who is at school B only.
+        assert_eq!(
+            today_signal_count(&e, &s.mgr_a, ts(13, 0)).await.unwrap(),
+            1,
+            "Eva without a start"
+        );
         assert_eq!(
             today_overview(&e, &s.admin, None, ts(13, 0))
                 .await
@@ -2890,6 +2924,256 @@ mod tests {
         );
     }
 
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_employee_is_refused_for_the_badge_count(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        // `today_signal_count` sits behind `auth::require_staff`, which resolves the scope of the
+        // signed-in person: a plain employee gets none, whatever the kind of session.
+        let now = Utc::now();
+        for kind in [session::SessionKind::Staff, session::SessionKind::Employee] {
+            let user = session::SessionUser {
+                person_id: s.emp_a,
+                kind,
+                authenticated_at: now,
+                passkey_id: Uuid::nil(),
+            };
+            match auth::staff_scope_of(&pool, &user).await.unwrap_err() {
+                ServerFnError::ServerError { code, .. } => assert_eq!(code, 403),
+                other => panic!("{other:?}"),
+            }
+        }
+        // The manager of school A passes the same guard.
+        let manager = session::SessionUser {
+            person_id: s.mgr_a_id,
+            kind: session::SessionKind::Staff,
+            authenticated_at: now,
+            passkey_id: Uuid::nil(),
+        };
+        assert_eq!(
+            auth::staff_scope_of(&pool, &manager).await.unwrap(),
+            s.mgr_a
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn role_changes_keep_the_sites_and_are_audited(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let p = add_member(&e, &s.admin, s.site_b, "Piet Nieuw")
+            .await
+            .unwrap()
+            .id;
+        let roles = || async { role::roles_of(&pool, p).await.unwrap() };
+        let at_b = |r: Role| role::RoleAssignment {
+            role: r,
+            site_id: Some(s.site_b),
+        };
+        set_person_role(&e, &s.admin, p, RoleDto::Manager)
+            .await
+            .unwrap();
+        assert_eq!(roles().await, vec![at_b(Role::Manager)]);
+        set_person_role(&e, &s.admin, p, RoleDto::Employee)
+            .await
+            .unwrap();
+        assert_eq!(roles().await, vec![at_b(Role::Employee)]);
+        set_person_role(&e, &s.admin, p, RoleDto::Admin)
+            .await
+            .unwrap();
+        assert!(role::is_admin(&pool, p).await.unwrap());
+        set_person_role(&e, &s.admin, p, RoleDto::Employee)
+            .await
+            .unwrap();
+        assert!(!role::is_admin(&pool, p).await.unwrap());
+        assert_eq!(roles().await, vec![at_b(Role::Employee)]);
+        // A manager needs a school; unknown people are not found.
+        let nobody = mk_person(&pool, &k, "Zonder School").await;
+        assert!(matches!(
+            set_person_role(&e, &s.admin, nobody, RoleDto::Manager).await,
+            Err(StaffError::Invalid(_))
+        ));
+        assert_eq!(
+            set_person_role(&e, &s.admin, Uuid::new_v4(), RoleDto::Admin).await,
+            Err(StaffError::NotFound)
+        );
+        assert_eq!(
+            audit_actions(&pool).await,
+            vec![
+                "person.created",
+                "role.changed",
+                "role.changed",
+                "role.changed",
+                "role.changed"
+            ]
+        );
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn admin_cannot_change_own_role(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        assert!(matches!(
+            set_person_role(&e, &s.admin, s.admin.person_id, RoleDto::Employee).await,
+            Err(StaffError::Invalid(_))
+        ));
+        assert!(role::is_admin(&pool, s.admin.person_id).await.unwrap());
+        // Another admin can be demoted by this admin.
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Admin)
+            .await
+            .unwrap();
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Employee)
+            .await
+            .unwrap();
+        assert!(!role::is_admin(&pool, s.emp_a).await.unwrap());
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn sites_of_a_person_are_replaced_within_scope(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let sites = || async { role::employee_sites(&pool, s.emp_a).await.unwrap() };
+        // The manager of A may add only sites they manage and may not empty the list.
+        assert_eq!(
+            set_person_sites(&e, &s.mgr_a, s.emp_a, vec![s.site_a, s.site_b]).await,
+            Err(StaffError::Forbidden)
+        );
+        assert!(matches!(
+            set_person_sites(&e, &s.mgr_a, s.emp_a, vec![]).await,
+            Err(StaffError::Invalid(_))
+        ));
+        assert_eq!(
+            set_person_sites(&e, &s.mgr_a, s.emp_b, vec![s.site_a]).await,
+            Err(StaffError::Forbidden)
+        );
+        assert_eq!(sites().await, vec![s.site_a]);
+        assert!(audit_actions(&pool).await.is_empty());
+        // Admin: add, then move, then unknown site.
+        set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_a, s.site_b, s.site_b])
+            .await
+            .unwrap();
+        let mut both = vec![s.site_a, s.site_b];
+        both.sort();
+        assert_eq!(sites().await, both);
+        set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_b])
+            .await
+            .unwrap();
+        assert_eq!(sites().await, vec![s.site_b]);
+        assert_eq!(
+            set_person_sites(&e, &s.admin, s.emp_a, vec![Uuid::new_v4()]).await,
+            Err(StaffError::NotFound)
+        );
+        // Unchanged sets write no audit row.
+        set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_b])
+            .await
+            .unwrap();
+        assert_eq!(
+            audit_actions(&pool).await,
+            vec!["person.sites_changed", "person.sites_changed"]
+        );
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn manager_sites_stay_manager_roles(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_person_sites(&e, &s.admin, s.mgr_a_id, vec![s.site_a, s.site_b])
+            .await
+            .unwrap();
+        let managed = role::managed_sites(&pool, s.mgr_a_id).await.unwrap();
+        assert_eq!(managed.len(), 2);
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn overview_shows_a_forgotten_stop_from_an_earlier_day(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let yesterday = ts(6, 42);
+        for (p, kind, at) in [
+            (s.emp_a, EventKind::Start, yesterday),
+            (s.mgr_a_id, EventKind::Start, yesterday),
+            (s.mgr_a_id, EventKind::Stop, yesterday + Duration::hours(8)),
+        ] {
+            time_event::append(
+                &pool,
+                &k.0,
+                time_event::NewEvent {
+                    person_id: p,
+                    kind,
+                    server_ts: at,
+                    client_ts: None,
+                    site_id: None,
+                    location: None,
+                    zone_status: ZoneStatus::InZone,
+                    source: "personal",
+                },
+            )
+            .await
+            .unwrap();
+        }
+        role::assign(&pool, s.mgr_a_id, Role::Employee, Some(s.site_a), None)
+            .await
+            .unwrap();
+        let today = yesterday + Duration::days(1);
+        let o = today_overview(&e, &s.mgr_a, Some(s.site_a), today)
+            .await
+            .unwrap();
+        let status = |id| {
+            o.attention
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .today
+                .clone()
+        };
+        assert_eq!(
+            status(s.emp_a),
+            TodayStatusDto::MissingStop {
+                since: "di 10/03 07:42".into()
+            }
+        );
+        assert_eq!(status(s.mgr_a_id), TodayStatusDto::NotStarted);
+        // Same day it is simply a started day.
+        let same = today_overview(&e, &s.mgr_a, Some(s.site_a), yesterday + Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            same.working_rows
+                .iter()
+                .find(|m| m.id == s.emp_a)
+                .unwrap()
+                .today,
+            TodayStatusDto::Started("07:42".into())
+        ); // The earlier day's effective events decide: a stop added by a correction clears it.
+        correction::append(
+            &pool,
+            &k.0,
+            &correction::NewCorrection {
+                person_id: s.emp_a,
+                target: correction::Target::None,
+                kind: EventKind::Stop,
+                corrected_ts: yesterday + Duration::hours(8),
+                voids_event: false,
+                reason: "vergat uit te klokken".into(),
+                created_by: s.admin.person_id,
+            },
+        )
+        .await
+        .unwrap();
+        let fixed = today_overview(&e, &s.mgr_a, Some(s.site_a), today)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixed
+                .attention
+                .iter()
+                .find(|m| m.id == s.emp_a)
+                .unwrap()
+                .today,
+            TodayStatusDto::NotStarted
+        );
+        assert_eq!(fixed.signals, 0);
+    }
     // --- cross-site identity actions ---
 
     /// An employee of both school A and school B.

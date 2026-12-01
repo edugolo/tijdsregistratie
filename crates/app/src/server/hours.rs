@@ -294,7 +294,7 @@ struct SignalDay<'a> {
     person_sites: &'a [Uuid],
     overrides: &'a HashMap<Uuid, SignalOverrides>,
     organisation: &'a SignalSettings,
-    /// Local date of the person's earliest role at a school; no start signal before it.
+    /// Local date the person was created; no start signal before it.
     enrolled_on: Option<NaiveDate>,
     contract_minutes: u32,
     local_time: chrono::NaiveTime,
@@ -321,11 +321,11 @@ fn compute_day(
         signal.overrides,
         signal.organisation,
     );
-    // Nobody can have a missing registration from before they joined a school.
-    let joined = signal.enrolled_on.is_none_or(|d| signal.date >= d);
+    // Nobody can have a missing registration from before they existed as a person.
+    let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
     let signal = missing_signal(
         &plain,
-        if joined { signal.contract_minutes } else { 0 },
+        if existed { signal.contract_minutes } else { 0 },
         now,
         signal.local_time,
         &settings,
@@ -360,9 +360,9 @@ fn compute_day(
 
 /// One person's recorded events and corrections of one local day.
 #[derive(Default)]
-pub(super) struct Bucket {
-    pub(super) events: Vec<EventRow>,
-    pub(super) corrections: Vec<CorrectionRow>,
+struct Bucket {
+    events: Vec<EventRow>,
+    corrections: Vec<CorrectionRow>,
 }
 
 pub(super) async fn employee_sites_of(
@@ -386,7 +386,7 @@ pub(super) async fn employee_sites_of(
 
 /// Groups events and corrections per person and local day. A correction lies on the day of its
 /// target (corrections keep their target on the same day), an addition on its own day.
-pub(super) fn bucket_by_day(
+fn bucket_by_day(
     tz: Tz,
     events: Vec<EventRow>,
     corrections: Vec<CorrectionRow>,
@@ -505,7 +505,7 @@ pub(super) async fn hours_of_sites(
         .collect();
     let org_signals = settings::get_settings(env.pool).await?.signals;
     let overrides = site::signal_overrides(env.pool).await?;
-    let enrolled = role::first_site_assignment(env.pool, &ids).await?;
+    let created = person::created_at(env.pool, &ids).await?;
     let person_sites = employee_sites_of(env.pool, &ids).await?;
     let schedules = contract::schedules(env.pool, &ids).await?;
     let events = time_event::events_between(env.pool, &ids, from_utc, to_utc).await?;
@@ -560,7 +560,7 @@ pub(super) async fn hours_of_sites(
                         person_sites: &own_sites,
                         overrides: &overrides,
                         organisation: &org_signals,
-                        enrolled_on: enrolled
+                        enrolled_on: created
                             .get(&p.id)
                             .map(|t| t.with_timezone(&tz).date_naive()),
                         contract_minutes,
@@ -1396,8 +1396,8 @@ mod tests {
         let mgr_b = mk_person(pool, k, "Max Manager", Role::Manager, Some(site_b)).await;
         let emp_a = mk_person(pool, k, "Eva Employee", Role::Employee, Some(site_a)).await;
         let emp_b = mk_person(pool, k, "Bob Employee", Role::Employee, Some(site_b)).await;
-        // The tests work on fixed dates in the past: the people joined long before those.
-        sqlx::query("UPDATE role_assignment SET created_at = '2026-01-01 00:00:00+00'")
+        // The tests work on fixed dates in the past: the people were created long before those.
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
             .execute(pool)
             .await
             .unwrap();

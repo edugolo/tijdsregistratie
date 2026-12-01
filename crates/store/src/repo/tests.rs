@@ -342,10 +342,10 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         vec![other]
     );
     assert!(person::ids_for_sites(&pool, &[]).await.unwrap().is_empty());
-    let first = role::first_site_assignment(&pool, &[other, Uuid::new_v4()])
+    let created = person::created_at(&pool, &[other, Uuid::new_v4()])
         .await
         .unwrap();
-    assert!(first.contains_key(&other) && first.len() == 1);
+    assert!(created.contains_key(&other) && created.len() == 1);
     // The organisation's stop time is saved inside a transaction like its audit row.
     let mut tx = pool.begin().await.unwrap();
     settings::update_signals(
