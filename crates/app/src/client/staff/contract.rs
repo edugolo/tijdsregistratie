@@ -147,8 +147,10 @@ fn ContractForm(
     can_manage: bool,
 ) -> Element {
     let week = contract.minutes_per_weekday;
-    // The select follows this state, not its own last pick: a refused choice puts it back.
+    // The select follows this state, not its own last pick: a refused choice puts it back. It is
+    // off while a choice is saved, so two choices cannot overtake each other.
     let mut choice = use_signal(|| TypeChoice::new(contract.contract_type_id));
+    let mut busy = use_signal(|| false);
     let options = types
         .as_deref()
         .map(|t| options(t, choice.read().saved))
@@ -172,7 +174,7 @@ fn ContractForm(
                         select {
                             id: "contract-type",
                             class: "st-input",
-                            disabled: !can_manage,
+                            disabled: !can_manage || busy(),
                             onchange: move |e| {
                                 // Chosen and saved at once, like the role and the schools above.
                                 let picked = Uuid::parse_str(&e.value()).ok();
@@ -180,6 +182,7 @@ fn ContractForm(
                                 if !choice.write().pick(picked) {
                                     return;
                                 }
+                                busy.set(true);
                                 spawn(async move {
                                     match set_person_contract_type(person_id, picked).await {
                                         Ok(()) => {
@@ -191,6 +194,7 @@ fn ContractForm(
                                             report_error(&e, message);
                                         }
                                     }
+                                    busy.set(false);
                                 });
                             },
                             option {
