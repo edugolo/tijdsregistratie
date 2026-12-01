@@ -466,8 +466,9 @@ week (worked, contract, difference; the current week says "(tot vandaag)").
   only that person: the person comes from the session, no request can name another one. It reuses
   the day computation of the Uren overview (`server::hours`: effective events after corrections,
   the break rule of the site of the day's first event, contract minutes per weekday) over at most
-  62 asked days. The screen asks for whole weeks up to next Sunday, so the end is cut at today in
-  the organisation time zone; only a start after today is refused. The answer names that today and
+  62 asked days. The screen asks for the four weeks around the date of the device up to the day
+  after, so the end is usually cut at today in the organisation time zone; only a start after
+  today is refused. The answer names that today and
   holds no coordinates, no correction reasons or authors (only that a day was corrected) and
   nothing of other people; start and stop are `HH:MM` on the wall clock of the organisation time
   zone. "Buiten de school" is only for a registration strictly outside the zone; an inaccurate

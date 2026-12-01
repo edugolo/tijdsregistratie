@@ -5,7 +5,7 @@ use chrono::{Duration, NaiveDate};
 use i18n_embed_fl::fl;
 
 use crate::api::my_hours::{MyDayDto, MyHoursDto};
-use crate::client::fmt::{day_label, format_deviation, monday_of};
+use crate::client::fmt::{day_label, monday_of};
 use crate::client::i18n::{LANGUAGE_LOADER, format_duration};
 
 /// How many weeks the screen holds: this week and the three before.
@@ -55,15 +55,22 @@ impl Window {
     }
 }
 
-/// The period the screen asks for on a device whose date is `today`: whole weeks, from the Monday
-/// of the oldest to the Sunday of this week. The server cuts them at its own today.
+/// The period the screen asks for on a device whose date is `today`: the four weeks around it,
+/// from the Monday of the oldest week of the day before to the day after. So it also holds the
+/// weeks of the organisation's today when the device is a day off in either direction. The
+/// server cuts it at its own today.
 pub fn request(today: NaiveDate) -> Window {
-    Window::new(today)
+    Window {
+        today,
+        from: monday_of(today - Duration::days(1)) - Duration::days(7 * i64::from(WEEK_COUNT - 1)),
+        to: today + Duration::days(1),
+    }
 }
 
 /// The weeks to show once the data is there: those of the organisation's today, which can be a
-/// day off from the device's date that asked for them. When the organisation's today lies outside
-/// the asked period (a device that is weeks off), the asked weeks are kept: they hold the data.
+/// day off from the device's date that asked for them (the request covers that). When the
+/// organisation's today lies outside the asked period (a device that is more than a day off),
+/// the asked weeks are kept: they hold the data.
 pub fn shown_window(data: &MyHoursDto, requested: &Window) -> Window {
     let shown = Window::new(data.today);
     if requested.from <= data.today && data.today <= requested.to {
@@ -209,13 +216,26 @@ pub fn week_totals(dto: &MyHoursDto, monday: NaiveDate) -> Option<String> {
         "my-hours-totals",
         worked = unbreakable(format_duration(worked)),
         contract = unbreakable(format_duration(contract)),
-        difference = unbreakable(format_deviation(difference))
+        difference = unbreakable(signed_duration(difference))
     );
     if monday == monday_of(dto.today) {
         text.push(' ');
         text.push_str(&fl!(LANGUAGE_LOADER, "my-hours-so-far"));
     }
     Some(text)
+}
+
+/// A difference in the duration style of the employee screens, with the sign in front: `+13 min`,
+/// `-6 u 51`; zero has no sign.
+fn signed_duration(minutes: i32) -> String {
+    let text = format_duration(minutes.unsigned_abs());
+    if minutes > 0 {
+        format!("+{text}")
+    } else if minutes < 0 {
+        format!("-{text}")
+    } else {
+        text
+    }
 }
 
 /// A duration with non-breaking spaces, so that a line never breaks inside "34 u 25".
@@ -282,10 +302,18 @@ mod tests {
     }
 
     #[test]
-    fn the_request_spans_the_whole_weeks_of_the_device() {
-        // The server cuts the period at its own today; the device asks for whole weeks.
+    fn the_request_spans_the_weeks_around_the_device() {
+        // The server cuts the period at its own today; the device asks for the four weeks around
+        // its date, a day off in either direction, up to the day after.
+        // Wednesday 25 November.
         let asked = request(d(2026, 11, 25));
-        assert_eq!((asked.from, asked.to), (d(2026, 11, 2), d(2026, 11, 29)));
+        assert_eq!((asked.from, asked.to), (d(2026, 11, 2), d(2026, 11, 26)));
+        // A Monday counts the week before it too: the organisation may still be on Sunday.
+        let monday = request(d(2026, 11, 30));
+        assert_eq!((monday.from, monday.to), (d(2026, 11, 2), d(2026, 12, 1)));
+        // A Sunday reaches into the next week: the organisation may already be on Monday.
+        let sunday = request(d(2026, 11, 29));
+        assert_eq!((sunday.from, sunday.to), (d(2026, 11, 2), d(2026, 11, 30)));
     }
 
     #[test]
@@ -315,13 +343,58 @@ mod tests {
     }
 
     #[test]
+    fn the_request_covers_a_device_a_day_off() {
+        // A day ahead on Monday 30 November (the organisation is on Sunday 29 November), and a
+        // day behind on Sunday 29 November (the organisation is on Monday 30 November).
+        for (device, organisation) in [
+            (d(2026, 11, 30), d(2026, 11, 29)),
+            (d(2026, 11, 29), d(2026, 11, 30)),
+        ] {
+            let asked = request(device);
+            let mut data = MyHoursDto {
+                from: asked.from,
+                to: organisation,
+                today: organisation,
+                ..MyHoursDto::default()
+            };
+            let shown = shown_window(&data, &asked);
+            assert_eq!(shown.title(0), "Deze week", "device {device}");
+            for back in 0..WEEK_COUNT {
+                let monday = shown.monday(back);
+                assert!(
+                    asked.from <= monday,
+                    "device {device}: week {back} starts before the request"
+                );
+                assert!(
+                    monday <= organisation,
+                    "device {device}: week {back} lies after today"
+                );
+            }
+            // The organisation totals this week; the screen says "up to today".
+            data.weeks.push(MyWeekDto {
+                monday: shown.monday(0),
+                worked_minutes: 438,
+                contract_minutes: 456,
+                deviation_minutes: -18,
+            });
+            assert_eq!(
+                week_totals(&data, shown.monday(0)).as_deref(),
+                Some(
+                    "Gewerkt 7\u{a0}u\u{a0}18 · contract 7\u{a0}u\u{a0}36 · verschil -18\u{a0}min (tot vandaag)"
+                ),
+                "device {device}"
+            );
+        }
+    }
+
+    #[test]
     fn the_weeks_shown_follow_the_organisation_not_the_device() {
         // The device thinks it is Monday 30 November; the organisation is still on Sunday 29
         // November and cuts the period there.
         let requested = request(d(2026, 11, 30));
         assert_eq!(
             (requested.from, requested.to),
-            (d(2026, 11, 9), d(2026, 12, 6))
+            (d(2026, 11, 2), d(2026, 12, 1))
         );
         let dto = MyHoursDto {
             from: requested.from,
@@ -473,16 +546,14 @@ mod tests {
         assert_eq!(
             week_totals(&dto, w.monday(0)).as_deref(),
             Some(
-                "Gewerkt 14\u{a0}u\u{a0}38 · contract 15\u{a0}u\u{a0}12 · verschil -0\u{a0}u\u{a0}34 (tot vandaag)"
+                "Gewerkt 14\u{a0}u\u{a0}38 · contract 15\u{a0}u\u{a0}12 · verschil -34\u{a0}min (tot vandaag)"
             )
         );
         // The week before has one day and no totals from the server: counted from its days.
         assert_eq!(texts(w.monday(1)), ["vr 20 nov · 07:42 – 15:30 · 7 u 18"]);
         assert_eq!(
             week_totals(&dto, w.monday(1)).as_deref(),
-            Some(
-                "Gewerkt 7\u{a0}u\u{a0}18 · contract 7\u{a0}u\u{a0}36 · verschil -0\u{a0}u\u{a0}18"
-            )
+            Some("Gewerkt 7\u{a0}u\u{a0}18 · contract 7\u{a0}u\u{a0}36 · verschil -18\u{a0}min")
         );
         // A week without rows or contract has no totals.
         assert!(texts(w.monday(2)).is_empty());
@@ -505,7 +576,7 @@ mod tests {
         assert_eq!(
             week_totals(&dto, w.monday(0)).as_deref(),
             Some(
-                "Gewerkt 34\u{a0}u\u{a0}25 · contract 34\u{a0}u\u{a0}12 · verschil +0\u{a0}u\u{a0}13 (tot vandaag)"
+                "Gewerkt 34\u{a0}u\u{a0}25 · contract 34\u{a0}u\u{a0}12 · verschil +13\u{a0}min (tot vandaag)"
             )
         );
         let behind = MyHoursDto {

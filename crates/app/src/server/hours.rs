@@ -2624,12 +2624,12 @@ mod tests {
         );
     }
 
-    /// What the screen asks for: the Monday of three weeks back to the Sunday of this week.
+    /// What the screen asks for: the four weeks around the date of the device, up to the day
+    /// after it (the client's `request`).
     fn screen_request(today: NaiveDate) -> (NaiveDate, NaiveDate) {
-        let monday = monday_of(today);
         (
-            monday - chrono::Duration::days(21),
-            monday + chrono::Duration::days(6),
+            monday_of(today - chrono::Duration::days(1)) - chrono::Duration::days(21),
+            today + chrono::Duration::days(1),
         )
     }
 
@@ -2659,7 +2659,7 @@ mod tests {
         let (from, to) = screen_request(wednesday);
         assert_eq!(
             (from, to),
-            (NaiveDate::from_ymd_opt(2026, 2, 16).unwrap(), d(15))
+            (NaiveDate::from_ymd_opt(2026, 2, 16).unwrap(), d(12))
         );
         let mine = my_hours(&e, s.emp_a, from, to, at(11, 12, 0))
             .await
