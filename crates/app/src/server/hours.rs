@@ -13,7 +13,7 @@ use domain::{
     Anomaly, BreakRule, DaySummary, EffectiveEvent, Event, ZoneStatus, apply_corrections,
     characters_allowed, contract_minutes_on, deviation_minutes, free_text, summarize_day,
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
 use store::repo::contract::{self, Schedule};
 use store::repo::contract_type::{self, ContractType};
@@ -925,6 +925,21 @@ pub async fn reopen_period(
 
 // --- contract data ---
 
+/// The transaction of a change to a person's contract data (type, minutes or payroll number):
+/// under the admin-change lock, with the person scope of the staff screens checked on freshly
+/// read roles, so HR does not change the contract of an admin, an HR member or themselves. The
+/// caller checks the role (HR or admin) first.
+async fn contract_change(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = env.pool.begin().await?;
+    role::lock_admin_changes(&mut tx).await?;
+    staff::roles_for_change(env, scope, &mut tx, person_id).await?;
+    Ok(tx)
+}
+
 pub async fn set_contract(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -1162,7 +1177,9 @@ pub async fn set_contract_type_active(
 
 /// HR and admins only, with the person scope of the staff screens: HR does not change the type
 /// of an admin or HR member. Only an active type can be assigned; `None` clears it, also when
-/// the current type is deactivated.
+/// the current type is deactivated. Everything is checked again inside the transaction, under
+/// the admin-change lock (see [`contract_change`]); the type is read with a share lock, so it
+/// cannot be deactivated before the assignment commits.
 pub async fn set_person_contract_type(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -1170,11 +1187,9 @@ pub async fn set_person_contract_type(
     contract_type_id: Option<Uuid>,
 ) -> Result<()> {
     require_org_wide(scope)?;
-    let mut tx = env.pool.begin().await?;
-    // The person scope of the staff screens (HR does not touch admins or HR members).
-    staff::roles_for_change(env, scope, &mut tx, person_id).await?;
+    let mut tx = contract_change(env, scope, person_id).await?;
     if let Some(id) = contract_type_id {
-        let active = contract_type::get(&mut *tx, id)
+        let active = contract_type::get_for_share(&mut tx, id)
             .await?
             .ok_or(HoursError::NotFound)?
             .active;

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sqlx::PgExecutor;
+use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use super::{RepoError, Result};
@@ -87,6 +87,19 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Contrac
     .await?)
 }
 
+/// Like [`get`], but holds a share lock on the row until the transaction ends, so a concurrent
+/// deactivation waits for the caller's commit (like `site::get_site_for_share`).
+pub async fn get_for_share(conn: &mut PgConnection, id: Uuid) -> Result<Option<ContractType>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM contract_type WHERE id = $1 FOR SHARE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Every type by label (without regard to case) and code, or only the active ones.
 pub async fn list<'e>(db: impl PgExecutor<'e>, active_only: bool) -> Result<Vec<ContractType>> {
     Ok(sqlx::query_as(concat!(
@@ -131,12 +144,22 @@ mod tests {
     use std::collections::HashMap;
 
     use crypto::{BlindIndexKey, DataKeys, generate_key_line};
-    use sqlx::PgPool;
+    use sqlx::{PgConnection, PgPool};
     use uuid::Uuid;
 
-    use super::{codes_for, create, get, list, set_active, update};
+    use super::{codes_for, create, get, get_for_share, list, set_active, update};
     use crate::repo::person;
     use crate::repo::{RepoError, Result};
+
+    async fn deactivate(
+        conn: &mut PgConnection,
+        id: Uuid,
+    ) -> std::result::Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        sqlx::query("UPDATE contract_type SET active = false WHERE id = $1")
+            .bind(id)
+            .execute(conn)
+            .await
+    }
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn code_is_unique_without_regard_to_case(pool: PgPool) {
@@ -220,5 +243,39 @@ mod tests {
         assert!(codes_for(&pool, &[p.id]).await.unwrap().is_empty());
         let unknown: Result<bool> = person::set_contract_type_id(&pool, Uuid::new_v4(), None).await;
         assert!(!unknown.unwrap());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_share_lock_keeps_a_type_as_it_is_until_the_transaction_ends(pool: PgPool) {
+        let t = create(&pool, "student", "Student").await.unwrap();
+        // An assignment reads the type under a share lock, in its own transaction.
+        let mut assign = pool.begin().await.unwrap();
+        assert_eq!(
+            get_for_share(&mut assign, t.id).await.unwrap(),
+            Some(t.clone())
+        );
+        assert!(
+            get_for_share(&mut assign, Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A concurrent deactivation has to wait for it.
+        let mut other = pool.acquire().await.unwrap();
+        sqlx::query("SET lock_timeout = '200ms'")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let err = deactivate(&mut other, t.id).await.unwrap_err();
+        let code = err
+            .as_database_error()
+            .and_then(|e| e.code().map(|c| c.into_owned()))
+            .unwrap_or_default();
+        assert_eq!(code, "55P03", "{err}");
+        assert!(get(&pool, t.id).await.unwrap().unwrap().active);
+        // Until the assignment commits: then the deactivation goes through.
+        assign.commit().await.unwrap();
+        deactivate(&mut other, t.id).await.unwrap();
+        assert!(!get(&pool, t.id).await.unwrap().unwrap().active);
     }
 }
