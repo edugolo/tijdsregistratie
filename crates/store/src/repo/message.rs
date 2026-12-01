@@ -420,6 +420,34 @@ mod tests {
         role::assign(pool, p, role, site, None).await.unwrap();
     }
 
+    /// Gives a site role the start it would have had (nothing guards the column).
+    async fn backdate(pool: &PgPool, p: Uuid, site: Uuid, role: Role, at: DateTime<Utc>) {
+        sqlx::query(
+            "UPDATE role_assignment SET created_at = $4 \
+             WHERE person_id = $1 AND site_id = $2 AND role = $3",
+        )
+        .bind(p)
+        .bind(site)
+        .bind(role.as_str())
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// When, and by whom, the person's one role at the site started.
+    async fn started(pool: &PgPool, p: Uuid, site: Uuid) -> (DateTime<Utc>, Option<Uuid>) {
+        sqlx::query_as(
+            "SELECT created_at, created_by FROM role_assignment \
+             WHERE person_id = $1 AND site_id = $2",
+        )
+        .bind(p)
+        .bind(site)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     async fn count(pool: &PgPool, sql: &'static str) -> i64 {
         sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
     }
@@ -785,22 +813,18 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn with_both_roles_at_the_site_the_surviving_row_keeps_the_earliest_start(pool: PgPool) {
         let k = keys();
+        let noor = mk_person(&pool, &k, "Noor Hr").await;
         let hr = mk_person(&pool, &k, "Hanna Hr").await;
         let a = mk_person(&pool, &k, "Eva Employee").await;
+        let b = mk_person(&pool, &k, "Bob Employee").await;
         let site_a = mk_site(&pool, &k, "School A").await;
-        // She joined as an employee before the old message (nothing guards this column, so the
-        // row simply gets the time it would have had), and became manager only after it.
-        assign(&pool, a, Role::Employee, Some(site_a)).await;
-        sqlx::query(
-            "UPDATE role_assignment SET created_at = $3 \
-             WHERE person_id = $1 AND site_id = $2 AND role = 'employee'",
-        )
-        .bind(a)
-        .bind(site_a)
-        .bind(AT() - Duration::days(1))
-        .execute(&pool)
-        .await
-        .unwrap();
+        // Eva joined as an employee, added by Noor, before the old message, and became manager,
+        // added by Hanna, only after it.
+        let joined = AT() - Duration::days(1);
+        role::assign(&pool, a, Role::Employee, Some(site_a), Some(noor))
+            .await
+            .unwrap();
+        backdate(&pool, a, site_a, Role::Employee, joined).await;
         let old = insert_backdated(
             &pool,
             &k,
@@ -810,15 +834,25 @@ mod tests {
             AT(),
         )
         .await;
-        assign(&pool, a, Role::Manager, Some(site_a)).await;
+        role::assign(&pool, a, Role::Manager, Some(site_a), Some(hr))
+            .await
+            .unwrap();
         assert_eq!(ids(&pool, &k, a).await, [old]);
 
         // Employee becomes manager while both rows exist: the manager row that stays takes the
-        // earlier start, so the message from before her manager row stays in her inbox.
+        // earlier start and with it who added Eva then, so the message from before her manager
+        // row stays in her inbox.
         let mut conn = pool.acquire().await.unwrap();
-        role::swap_role_at_site(&mut conn, a, site_a, Role::Employee, Role::Manager, None)
-            .await
-            .unwrap();
+        role::swap_role_at_site(
+            &mut conn,
+            a,
+            site_a,
+            Role::Employee,
+            Role::Manager,
+            Some(hr),
+        )
+        .await
+        .unwrap();
         drop(conn);
         assert_eq!(
             role::roles_of(&pool, a).await.unwrap(),
@@ -827,7 +861,40 @@ mod tests {
                 site_id: Some(site_a)
             }]
         );
+        assert_eq!(started(&pool, a, site_a).await, (joined, Some(noor)));
         assert_eq!(ids(&pool, &k, a).await, [old]);
+
+        // The other way round. Bob became manager, by Hanna, after the old message; back to
+        // employee the row that stays is the older one, so neither its start nor its maker moves.
+        let joined_bob = AT() - Duration::days(2);
+        role::assign(&pool, b, Role::Employee, Some(site_a), Some(noor))
+            .await
+            .unwrap();
+        backdate(&pool, b, site_a, Role::Employee, joined_bob).await;
+        role::assign(&pool, b, Role::Manager, Some(site_a), Some(hr))
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        role::swap_role_at_site(
+            &mut conn,
+            b,
+            site_a,
+            Role::Manager,
+            Role::Employee,
+            Some(noor),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            role::roles_of(&pool, b).await.unwrap(),
+            [role::RoleAssignment {
+                role: Role::Employee,
+                site_id: Some(site_a)
+            }]
+        );
+        assert_eq!(started(&pool, b, site_a).await, (joined_bob, Some(noor)));
+        assert_eq!(ids(&pool, &k, b).await, [old]);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

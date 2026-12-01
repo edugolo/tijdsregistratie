@@ -1,6 +1,7 @@
 //! Role assignments: employee and manager are per site, admin and hr (personeelsdienst) are
 //! organisation-wide. The `created_at` and `created_by` of a site role are when and by whom the
-//! person joined the site; a change between employee and manager at the same site keeps both
+//! person joined the site; a change between employee and manager at the same site keeps both,
+//! also when the person holds the two rows (then those of the earlier row)
 //! ([`swap_role_at_site`]), and the role change itself is in `audit_log`.
 
 use std::str::FromStr;
@@ -77,7 +78,7 @@ pub async fn assign<'e>(
 /// not stored on the row; the caller writes it to `audit_log`. Who ends with which role is
 /// exactly as with [`revoke`] and [`assign`]: someone who has no `from` there or `to` already
 /// gets that too. With both rows, the `to` row that stays takes the earlier of the two starts,
-/// so the membership start never moves later.
+/// and with it by whom the person was added then, so the membership start never moves later.
 ///
 /// Both roles must be employee or manager, and different: anything else is
 /// [`RepoError::InvalidValue`] and changes nothing.
@@ -107,14 +108,16 @@ pub async fn swap_role_at_site(
     .execute(&mut *conn)
     .await?;
     if moved.rows_affected() == 0 {
-        // The person has `to` already: the row that stays takes the earlier start, then `from`
-        // goes. (Without a `from` this changes nothing and `assign` starts the membership now.)
+        // The person has `to` already: when the `from` row is the older one, the row that stays
+        // takes its start and its maker, then `from` goes. (Without a `from` this changes
+        // nothing and `assign` starts the membership now.)
         sqlx::query(
             "UPDATE role_assignment AS staying \
-             SET created_at = LEAST(staying.created_at, leaving.created_at) \
+             SET created_at = leaving.created_at, created_by = leaving.created_by \
              FROM role_assignment AS leaving \
              WHERE staying.person_id = $1 AND staying.site_id = $2 AND staying.role = $4 \
-               AND leaving.person_id = $1 AND leaving.site_id = $2 AND leaving.role = $3",
+               AND leaving.person_id = $1 AND leaving.site_id = $2 AND leaving.role = $3 \
+               AND leaving.created_at < staying.created_at",
         )
         .bind(person_id)
         .bind(site_id)

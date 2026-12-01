@@ -218,8 +218,9 @@ Encrypted columns marked 🔒.
   `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
 - `role_assignment` — person_id, role, site_id (nullable), created_by, created_at (for a site role: when
   and by whom the person joined the site; a change between employee and manager at the same site keeps
-  both, and when someone holds both roles there the row that stays takes the earlier start, so site
-  messages from before a promotion still reach them; the role change itself is only in `audit_log`)
+  both, and when someone holds both roles there the row that stays takes the earlier start and by whom
+  the person was added then, so site messages from before a promotion still reach them; the role change
+  itself is only in `audit_log`)
 - `enrollment_token` — token_hash, person_id, issued_by, expires_at, used_at
 - `passkey` — id, person_id, credential (JSONB), label (coarse device description from the User-Agent, max 60 chars), created_at, last_used_at, revoked_at, revoked_by
 - `session` — managed by the `tower-sessions` store
