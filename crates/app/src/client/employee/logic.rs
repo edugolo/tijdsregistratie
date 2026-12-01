@@ -169,15 +169,21 @@ pub fn message_cards<T: Clone>(unread: &[T]) -> Cards<T> {
 }
 
 /// The unread message whose card takes the place of `read` once that card is gone: the one at
-/// the same position among the cards shown (a fourth message steps forward). `None` when it was
-/// the last card.
+/// the same position among the cards shown (a fourth message steps forward). Was `read` the
+/// last card shown while cards remain, then the one before it: the focus stays on a card instead
+/// of jumping to START or STOP. `None` when no card remains or `read` is not among those shown.
 pub fn card_after_read(unread: &[Uuid], read: Uuid) -> Option<Uuid> {
-    let position = message_cards(unread)
-        .shown
-        .iter()
-        .position(|id| *id == read)?;
+    let shown = message_cards(unread).shown;
+    let position = shown.iter().position(|id| *id == read)?;
     let remaining: Vec<Uuid> = unread.iter().copied().filter(|id| *id != read).collect();
-    message_cards(&remaining).shown.get(position).copied()
+    let after = message_cards(&remaining).shown;
+    match after.get(position) {
+        Some(next) => Some(*next),
+        None => position
+            .checked_sub(1)
+            .and_then(|before| after.get(before))
+            .copied(),
+    }
 }
 
 /// What the home screen shows after the server accepted a tap.
@@ -447,7 +453,13 @@ mod tests {
         assert_eq!(card_after_read(&ids, ids[1]), Some(ids[2]));
         // The fourth, so far hidden behind the three cards, steps forward.
         assert_eq!(card_after_read(&ids, ids[2]), Some(ids[3]));
-        assert_eq!(card_after_read(&ids[..3], ids[2]), None, "the last card");
+        // The last of the cards shown: the card before it, so the focus stays on a card and
+        // does not jump to START or STOP.
+        assert_eq!(card_after_read(&ids[..3], ids[2]), Some(ids[1]));
+        assert_eq!(card_after_read(&ids[..2], ids[1]), Some(ids[0]));
+        // Nothing else is shown.
         assert_eq!(card_after_read(&ids[..1], ids[0]), None);
+        // Or the message was never among the cards shown.
+        assert_eq!(card_after_read(&ids, Uuid::from_u128(99)), None);
     }
 }

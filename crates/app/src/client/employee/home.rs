@@ -33,7 +33,7 @@ const VIBRATE_MS: u32 = 30;
 /// Where focus goes after the last message card went away: the START or STOP button, or on the
 /// day summary the heading, since there is no button there.
 const MAIN_ACTION: &str = ".main-action";
-const SCREEN_TITLE: &str = ".screen-body h1";
+const SCREEN_TITLE: &str = ".screen-title";
 
 /// `/`: needs a session; sends everyone else to where they belong.
 #[component]
@@ -132,17 +132,20 @@ impl Inbox {
         }
     }
 
-    /// Marks one message read. Its card goes away once the server confirmed; `false` when that
-    /// failed, so the card stays and says so.
-    async fn read(mut self, id: Uuid) -> bool {
-        match mark_messages_read(vec![id]).await {
-            Ok(()) => {
-                self.loads += 1;
-                self.list.write().retain(|m| m.id != id);
-                true
-            }
-            Err(_) => false,
+    /// Marks one message read. Its card goes away once the server confirmed. On success returns
+    /// the unread messages in their order as they were at that moment, the read one still among
+    /// them: the caller decides where the focus goes from the list as it is then, not as it was
+    /// at the tap. `None` when it failed, so the card stays and says so.
+    async fn read(mut self, id: Uuid) -> Option<Vec<Uuid>> {
+        if mark_messages_read(vec![id]).await.is_err() {
+            return None;
         }
+        // Bumps the load ticket too: an inbox answer from before this confirmation must not
+        // bring the card back.
+        self.loads += 1;
+        let unread: Vec<Uuid> = self.list.peek().iter().map(|m| m.id).collect();
+        self.list.write().retain(|m| m.id != id);
+        Some(unread)
     }
 }
 
@@ -226,11 +229,12 @@ fn Clocking(me: Me) -> Element {
     let mut reading = use_signal(HashSet::<Uuid>::new);
     let mut read_failed = use_signal(HashSet::<Uuid>::new);
     // Where focus goes after a message card went away, and how often it moved: the effect runs
-    // once that DOM change is applied.
+    // once that DOM change is applied. It moves the focus only when it went with the card, i.e.
+    // nothing has it now; the person may have moved on to something else meanwhile.
     let mut focus_moves = use_signal(|| 0u32);
     let mut focus_target = use_signal(String::new);
     use_effect(move || {
-        if focus_moves() > 0 {
+        if focus_moves() > 0 && env::focus_is_lost() {
             env::focus(&focus_target.read());
         }
     });
@@ -284,18 +288,24 @@ fn Clocking(me: Me) -> Element {
     };
 
     let mut read = move |id: Uuid| {
-        // Decided while the card is still there: the card that takes its place gets the focus,
-        // else the main action (the heading on the day summary).
-        let waiting: Vec<Uuid> = inbox.list.read().iter().map(|m| m.id).collect();
-        let target = match card_after_read(&waiting, id) {
-            Some(next) => format!("#{}", read_button_id(next)),
-            None if matches!(phase(), Phase::Summary { .. }) => SCREEN_TITLE.to_string(),
-            None => MAIN_ACTION.to_string(),
-        };
+        // A second tap on a "Gelezen" that is already on its way does nothing.
+        if reading.peek().contains(&id) {
+            return;
+        }
         reading.write().insert(id);
         read_failed.write().remove(&id);
         spawn(async move {
-            if inbox.read(id).await {
+            // Decided once the server confirmed, from the cards as they are then (another one
+            // may have been read or arrived meanwhile): the card that takes its place gets the
+            // focus, else the card before it, else the main action (the heading on the day
+            // summary).
+            if let Some(unread) = inbox.read(id).await {
+                let on_summary = matches!(*phase.peek(), Phase::Summary { .. });
+                let target = match card_after_read(&unread, id) {
+                    Some(next) => format!("#{}", read_button_id(next)),
+                    None if on_summary => SCREEN_TITLE.to_string(),
+                    None => MAIN_ACTION.to_string(),
+                };
                 focus_target.set(target);
                 focus_moves += 1;
             } else {

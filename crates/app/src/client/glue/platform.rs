@@ -117,6 +117,22 @@ pub fn focus(selector: &str) {
     let _ = element.focus();
 }
 
+/// True when nothing has the focus: `document.activeElement` is the body or null, as after the
+/// element that had it was removed. A screen that moves the focus on after its own DOM change
+/// checks this, so it does not take the focus away from wherever the person put it meanwhile.
+pub fn focus_is_lost() -> bool {
+    let active = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+        .map(|element| element.tag_name());
+    focus_lost_on(active.as_deref())
+}
+
+/// [`focus_is_lost`] for the tag name of `document.activeElement`, `None` when there is none.
+pub fn focus_lost_on(active_tag: Option<&str>) -> bool {
+    active_tag.is_none_or(|tag| tag.eq_ignore_ascii_case("body"))
+}
+
 /// Best-effort haptic feedback; silently does nothing where unsupported (e.g. iOS).
 pub fn vibrate(ms: u32) {
     if let Some(window) = web_sys::window() {
@@ -252,5 +268,14 @@ mod tests {
         assert!(!page_is_visible(Some("hidden")));
         assert!(!page_is_visible(Some("prerender")));
         assert!(!page_is_visible(None));
+    }
+
+    #[test]
+    fn the_focus_is_lost_on_the_body_or_on_nothing() {
+        assert!(focus_lost_on(None));
+        assert!(focus_lost_on(Some("BODY")), "the tag name as HTML gives it");
+        assert!(focus_lost_on(Some("body")));
+        assert!(!focus_lost_on(Some("BUTTON")));
+        assert!(!focus_lost_on(Some("H1")), "a heading that took it");
     }
 }

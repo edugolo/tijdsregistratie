@@ -294,7 +294,8 @@ fn free_text_hint(error: FreeTextError) -> String {
     }
 }
 
-/// E7: day summary after STOP.
+/// E7: day summary after STOP. The heading is where the focus goes when the last message card
+/// goes away (`.screen-title`), so it must be focusable.
 #[component]
 pub fn Stopped(
     org_name: String,
@@ -309,7 +310,7 @@ pub fn Stopped(
     rsx! {
         Screen { org_name, person_name: Some(person_name),
             div { class: "icon-tile ok", Icon { name: "check", size: 36 } }
-            h1 { {title} }
+            h1 { class: "screen-title", tabindex: "-1", {title} }
             DaySummaryCard { started, stopped, break_minutes, worked_minutes }
             div { class: "spacer" }
             {messages}

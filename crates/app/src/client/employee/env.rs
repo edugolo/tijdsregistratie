@@ -52,6 +52,11 @@ mod imp {
         platform::focus(selector);
     }
 
+    /// Whether nothing has the focus, as after the element that had it was removed.
+    pub fn focus_is_lost() -> bool {
+        platform::focus_is_lost()
+    }
+
     pub fn can_prompt_install() -> bool {
         platform::can_prompt_install()
     }
@@ -139,6 +144,10 @@ mod imp {
     }
 
     pub fn focus(_selector: &str) {}
+
+    pub fn focus_is_lost() -> bool {
+        false
+    }
 
     pub fn can_prompt_install() -> bool {
         false

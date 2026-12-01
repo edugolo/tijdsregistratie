@@ -508,11 +508,14 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   or STOP button as notice cards, oldest first, at most three; "Je hebt N nieuwe berichten" only
   when more are waiting. A card shows the author's first name, the date and time in the
   organisation time zone (`Me.timezone`), the text as it was typed (never HTML, line breaks kept)
-  and "Gelezen", which removes the card once the server confirmed (focus then moves to the next
-  card's button, or to the main button); a failed "Gelezen" keeps the card and says so. The cards
-  sit in a polite live region, so cards that arrive are announced. The messages load after the day
-  state and never delay a registration, again after every registration and whenever the app
-  returns to the foreground (`visibilitychange`).
+  and "Gelezen", which removes the card once the server confirmed (the focus then moves to the
+  button of the card that takes its place, to the card before it when it was the last one shown,
+  or else to the main button, on the day summary to the heading; decided from the cards as they
+  are when the server confirms, and only when the focus went with the card, so it is never taken
+  from wherever the person moved on meanwhile); a failed "Gelezen" keeps the card and says so.
+  The cards sit in a polite live region, so cards that arrive are announced. The messages load
+  after the day state and never delay a registration, again after every registration and
+  whenever the app returns to the foreground (`visibilitychange`).
   On Mensen, a second view `?view=berichten` holds the compose card (Eén persoon via the name
   search, Een school, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
   and the server's rule checked client-side; submitting shows every problem at once, and
