@@ -614,21 +614,21 @@ signal-missing-start-hint = Iemand met contracturen die dan nog niet gestart is,
 signal-missing-stop-after = Niet gestopt na
 signal-missing-stop-hint = Na zoveel tijd zonder stop krijgt de dag aandacht. Gebruik uren en minuten, bijvoorbeeld 12:00.
 signal-off = Uit
+signal-off-name = Geen startsignaal uit
 signal-inherit = Zoals de organisatie
 signal-own = Zelf instellen
-signal-start-time-label = Tijdstip
-signal-stop-after-label = Uren en minuten
+signal-start-time-name = Geen start na, tijdstip
+signal-stop-after-name = Niet gestopt na, uren en minuten
+signal-stop-placeholder = 12:00
 signal-site-hint = Zoals de organisatie: deze school volgt de waarden bij Organisatie.
-signal-save = Bewaren
-signal-saved = Bewaard
-signal-err-start-time = Kies een tijdstip.
+signal-err-start-time = Kies een tijdstip, bijvoorbeeld 09:30.
 signal-err-stop-after = Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.
 signal-flag-missing-start = Geen start
 signal-issue-missing-start = { $count ->
     [one] 1 dag zonder start
     *[other] { $count } dagen zonder start
 }
-signal-badge = { $count ->
+signal-badge = , { $count ->
     [one] 1 signaal
     *[other] { $count } signalen
 }

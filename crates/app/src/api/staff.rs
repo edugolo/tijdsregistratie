@@ -135,6 +135,8 @@ pub struct SiteRowDto {
     pub active: bool,
     /// Payroll cost centre, set by admins.
     pub cost_centre: Option<String>,
+    /// The school switches the start signal off.
+    pub missing_start_off: bool,
     /// Overrides of the signal settings; `None` means "as the organisation".
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
@@ -151,8 +153,9 @@ pub struct SiteFormDto {
     pub radius_m: u32,
     pub break_minutes: u32,
     pub break_after_minutes: u32,
-    /// Signal overrides of the school: `missing_start_after` as `HH:MM`, the stop signal in
-    /// minutes (1 to 1440); `None` means "as the organisation".
+    /// Signal overrides of the school: `missing_start_off`, or `missing_start_after` as `HH:MM`
+    /// (never both); the stop signal in minutes (1 to 1440); `None` means "as the organisation".
+    pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
 }
@@ -197,6 +200,19 @@ pub async fn today_overview(site_id: Option<Uuid>) -> Result<TodayOverviewDto, S
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
     Ok(staff::today_overview(&env, &scope, site_id, chrono::Utc::now()).await?)
+}
+
+/// The number of people with a signal (not stopped, or no start) in the caller's scope, for the
+/// badge on "Vandaag". Same scope and decision as `today_overview` with `site_id` `None`.
+#[post("/api/staff/today/signal-count")]
+pub async fn today_signal_count() -> Result<u32, ServerFnError> {
+    use crate::server::{app_state, auth, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    Ok(
+        staff::today_signal_count(&staff::StaffEnv::new(&state), &scope, chrono::Utc::now())
+            .await?,
+    )
 }
 
 /// Everyone in the caller's scope, optionally limited to one site.

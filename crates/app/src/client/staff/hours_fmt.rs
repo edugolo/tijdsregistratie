@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn open_issues_count_days_over_all_people() {
-        let day = |missing_stop, out_of_zone| DayHoursDto {
+        let day = |missing_stop, missing_start, out_of_zone| DayHoursDto {
             date: d(2026, 11, 24),
             start: None,
             stop: None,
@@ -460,7 +460,7 @@ mod tests {
             deviation_minutes: 0,
             flags: DayFlagsDto {
                 missing_stop,
-                missing_start: !missing_stop && out_of_zone,
+                missing_start,
                 out_of_zone,
                 ..DayFlagsDto::default()
             },
@@ -475,8 +475,8 @@ mod tests {
             deviation_minutes: 0,
         };
         let people = [
-            person(vec![day(true, false), day(false, true)]),
-            person(vec![day(true, true), day(false, false)]),
+            person(vec![day(true, false, false), day(false, true, true)]),
+            person(vec![day(true, false, true), day(false, false, false)]),
         ];
         assert_eq!(
             open_issues(&people),

@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::field::{Field, error_id};
 use super::icons::{Icon, IconKind};
 use super::signals::{
-    INHERIT, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput, validate_school,
+    INHERIT, OFF, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput, validate_school,
 };
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
@@ -35,6 +35,8 @@ pub struct SiteRow {
     pub active: bool,
     /// Empty when there is none.
     pub cost_centre: String,
+    /// The school switches the start signal off.
+    pub missing_start_off: bool,
     /// Signal overrides: `missing_start_after` as `HH:MM`; `None` means "as the organisation".
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
@@ -53,7 +55,9 @@ pub struct SiteForm {
     pub break_after_minutes: u32,
     /// `None` clears it.
     pub cost_centre: Option<String>,
-    /// Signal overrides; `None` means "as the organisation".
+    /// Signal overrides; the school switches the start signal off, or sets its own values;
+    /// `None` means "as the organisation".
+    pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
 }
@@ -108,6 +112,7 @@ impl RawSiteForm {
             break_after_minutes: row.break_after_minutes.to_string(),
             cost_centre: row.cost_centre.clone(),
             signals: SchoolSignals::of(
+                row.missing_start_off,
                 row.missing_start_after.as_deref(),
                 row.missing_stop_after_minutes,
             ),
@@ -219,6 +224,7 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
             break_minutes,
             break_after_minutes,
             cost_centre: (!cost_centre.is_empty()).then(|| cost_centre.to_string()),
+            missing_start_off: signals.missing_start_off,
             missing_start_after: signals.missing_start_after,
             missing_stop_after_minutes: signals.missing_stop_after_minutes,
         }),
@@ -398,7 +404,7 @@ pub fn SitesPage(
                     {fl!(LANGUAGE_LOADER, "sites-add")}
                 }
             }
-            if saved() {
+            if saved() && !editor.read().is_dirty() {
                 div { class: "st-notice st-notice-ok", role: "status",
                     Icon { kind: IconKind::Check, size: 20 }
                     p { {fl!(LANGUAGE_LOADER, "sites-saved")} }
@@ -759,25 +765,28 @@ fn SiteEditorPanel(
                         control_id: "site-signal-start",
                         label: fl!(LANGUAGE_LOADER, "signal-missing-start-after"),
                         error: has_error(SiteField::SignalStart).then(|| SiteField::SignalStart.error()),
+                        error_control: Some("site-signal-start-time".to_string()),
                         div { class: "st-signal-row",
                             select {
                                 id: "site-signal-start",
                                 class: "st-input",
+                                value: raw.signals.start.clone(),
                                 onchange: move |e| {
                                     if let Some(form) = editor.write().form_mut() {
                                         form.signals.start = e.value();
                                     }
                                 },
-                                option { value: INHERIT, selected: raw.signals.start == INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
-                                option { value: OWN, selected: raw.signals.start == OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                                option { value: OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                                option { value: OFF, {fl!(LANGUAGE_LOADER, "signal-off")} }
                             }
                             if raw.signals.start == OWN {
                                 StartTimeInput {
                                     id: "site-signal-start-time",
                                     value: raw.signals.start_time.clone(),
                                     invalid: has_error(SiteField::SignalStart),
-                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-start-time-label")),
-                                    on_input: move |text: String| {
+                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-start-time-name")),
+                                    on_change: move |text: String| {
                                         if let Some(form) = editor.write().form_mut() {
                                             form.signals.start_time = text;
                                         }
@@ -790,24 +799,26 @@ fn SiteEditorPanel(
                         control_id: "site-signal-stop",
                         label: fl!(LANGUAGE_LOADER, "signal-missing-stop-after"),
                         error: has_error(SiteField::SignalStop).then(|| SiteField::SignalStop.error()),
+                        error_control: Some("site-signal-stop-after".to_string()),
                         div { class: "st-signal-row",
                             select {
                                 id: "site-signal-stop",
                                 class: "st-input",
+                                value: raw.signals.stop.clone(),
                                 onchange: move |e| {
                                     if let Some(form) = editor.write().form_mut() {
                                         form.signals.stop = e.value();
                                     }
                                 },
-                                option { value: INHERIT, selected: raw.signals.stop == INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
-                                option { value: OWN, selected: raw.signals.stop == OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                                option { value: OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
                             }
                             if raw.signals.stop == OWN {
                                 StopAfterInput {
                                     id: "site-signal-stop-after",
                                     value: raw.signals.stop_after.clone(),
                                     invalid: has_error(SiteField::SignalStop),
-                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-stop-after-label")),
+                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-stop-after-name")),
                                     on_input: move |text: String| {
                                         if let Some(form) = editor.write().form_mut() {
                                             form.signals.stop_after = text;
@@ -817,7 +828,9 @@ fn SiteEditorPanel(
                             }
                         }
                     }
-                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-site-hint")} }
+                    if raw.signals.follows_partly() {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-site-hint")} }
+                    }
                 }
                 Field {
                     control_id: "site-cost-centre",
@@ -897,11 +910,16 @@ mod tests {
         let form = validate_site_form(&raw).unwrap();
         assert_eq!(
             (
+                form.missing_start_off,
                 form.missing_start_after.clone(),
                 form.missing_stop_after_minutes
             ),
-            (Some("08:30".to_string()), Some(660))
+            (false, Some("08:30".to_string()), Some(660))
         );
+        raw.signals.start = OFF.to_string();
+        let form = validate_site_form(&raw).unwrap();
+        assert!(form.missing_start_off && form.missing_start_after.is_none());
+        raw.signals.start = OWN.to_string();
         raw.signals.start_time = "x".into();
         raw.signals.stop_after = "0:00".into();
         assert_eq!(
@@ -993,6 +1011,7 @@ mod tests {
                 break_after_minutes: 300,
                 active: true,
                 cost_centre: String::new(),
+                missing_start_off: false,
                 missing_start_after: None,
                 missing_stop_after_minutes: None,
             })

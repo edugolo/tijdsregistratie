@@ -1,6 +1,6 @@
 //! "Signalen": from when a missing start or stop needs attention. Admins set the organisation's
-//! values under Instellingen › Organisatie; a school may override them under Instellingen ›
-//! Scholen ("Zoals de organisatie" by default).
+//! values under Instellingen › Organisatie; a school may override them, or switch the start signal
+//! off, under Instellingen › Scholen ("Zoals de organisatie" by default).
 
 use dioxus::prelude::*;
 
@@ -17,6 +17,8 @@ use i18n_embed_fl::fl;
 pub const INHERIT: &str = "inherit";
 /// Select value: the school sets its own value.
 pub const OWN: &str = "own";
+/// Select value of the start signal: the school switches it off.
+pub const OFF: &str = "off";
 
 /// What is wrong in the signal fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,13 +38,22 @@ impl SignalField {
     }
 }
 
-/// The signal values to store. `missing_start_after` is `HH:MM`; `None` switches the start signal
-/// off (organisation) or follows the organisation (school). `missing_stop_after_minutes` is `None`
-/// only for a school that follows the organisation.
+/// The signal overrides a school stores. `missing_start_off` switches the start signal off; else
+/// `missing_start_after` (`HH:MM`) is the school's own time; `missing_stop_after_minutes` its own
+/// stop time; `None` means "as the organisation".
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SignalsForm {
+    pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+}
+
+/// The organisation's signal values: the stop time is always set, a `None` start time switches
+/// that signal off.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OrgSignalValues {
+    pub missing_start_after: Option<String>,
+    pub missing_stop_after_minutes: u32,
 }
 
 /// `12:00`-style text that is 1 minute to 24 hours, as minutes.
@@ -77,7 +88,7 @@ impl OrgSignals {
 }
 
 /// Checks the organisation's fields; every problem is returned so all errors show at once.
-pub fn validate_org(raw: &OrgSignals) -> Result<SignalsForm, Vec<SignalField>> {
+pub fn validate_org(raw: &OrgSignals) -> Result<OrgSignalValues, Vec<SignalField>> {
     let mut wrong = Vec::new();
     let missing_start_after = if raw.start_off {
         None
@@ -94,17 +105,17 @@ pub fn validate_org(raw: &OrgSignals) -> Result<SignalsForm, Vec<SignalField>> {
         wrong.push(SignalField::StopAfter);
         None
     });
-    match wrong.is_empty() {
-        true => Ok(SignalsForm {
+    match (wrong.is_empty(), missing_stop_after_minutes) {
+        (true, Some(missing_stop_after_minutes)) => Ok(OrgSignalValues {
             missing_start_after,
             missing_stop_after_minutes,
         }),
-        false => Err(wrong),
+        _ => Err(wrong),
     }
 }
 
-/// A school's fields as typed: per signal "as the organisation" ([`INHERIT`]) or its own value
-/// ([`OWN`]).
+/// A school's fields as typed: the start signal "as the organisation" ([`INHERIT`]), its own
+/// value ([`OWN`]) or off ([`OFF`]); the stop signal "as the organisation" or its own value.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SchoolSignals {
     pub start: String,
@@ -116,21 +127,26 @@ pub struct SchoolSignals {
 impl Default for SchoolSignals {
     /// Both signals as the organisation.
     fn default() -> Self {
-        Self::of(None, None)
+        Self::of(false, None, None)
     }
 }
 
 impl SchoolSignals {
-    /// The stored overrides of a school: a set value is its own, otherwise it follows the
-    /// organisation.
-    pub fn of(missing_start_after: Option<&str>, missing_stop_after_minutes: Option<u32>) -> Self {
+    /// The stored overrides of a school as the form shows them.
+    pub fn of(
+        missing_start_off: bool,
+        missing_start_after: Option<&str>,
+        missing_stop_after_minutes: Option<u32>,
+    ) -> Self {
+        let start = if missing_start_off {
+            OFF
+        } else if missing_start_after.is_some() {
+            OWN
+        } else {
+            INHERIT
+        };
         Self {
-            start: if missing_start_after.is_some() {
-                OWN
-            } else {
-                INHERIT
-            }
-            .to_string(),
+            start: start.to_string(),
             start_time: missing_start_after.unwrap_or("10:00").to_string(),
             stop: if missing_stop_after_minutes.is_some() {
                 OWN
@@ -141,21 +157,30 @@ impl SchoolSignals {
             stop_after: missing_stop_after_minutes.map_or_else(|| "12:00".to_string(), format_hhmm),
         }
     }
+
+    /// Whether at least one signal follows the organisation.
+    pub fn follows_partly(&self) -> bool {
+        self.start == INHERIT || self.stop == INHERIT
+    }
 }
 
 /// Checks a school's fields; a value that follows the organisation is not checked. Every problem
 /// is returned so all errors show at once.
 pub fn validate_school(raw: &SchoolSignals) -> Result<SignalsForm, Vec<SignalField>> {
     let mut wrong = Vec::new();
-    let missing_start_after = match raw.start.as_str() {
-        OWN => match parse_start_time(&raw.start_time) {
-            Some(time) => Some(time),
-            None => {
-                wrong.push(SignalField::StartTime);
-                None
-            }
-        },
-        _ => None,
+    let (missing_start_off, missing_start_after) = match raw.start.as_str() {
+        OFF => (true, None),
+        OWN => (
+            false,
+            match parse_start_time(&raw.start_time) {
+                Some(time) => Some(time),
+                None => {
+                    wrong.push(SignalField::StartTime);
+                    None
+                }
+            },
+        ),
+        _ => (false, None),
     };
     let missing_stop_after_minutes = match raw.stop.as_str() {
         OWN => parse_stop_after(&raw.stop_after).or_else(|| {
@@ -166,6 +191,7 @@ pub fn validate_school(raw: &SchoolSignals) -> Result<SignalsForm, Vec<SignalFie
     };
     match wrong.is_empty() {
         true => Ok(SignalsForm {
+            missing_start_off,
             missing_start_after,
             missing_stop_after_minutes,
         }),
@@ -173,7 +199,9 @@ pub fn validate_school(raw: &SchoolSignals) -> Result<SignalsForm, Vec<SignalFie
     }
 }
 
-/// The time from which a missing start counts, as `<input type="time">` writes it.
+/// The time from which a missing start counts, as `<input type="time">` writes it. The value is
+/// only written back when the browser commits it (`change`): clearing one segment of a time input
+/// empties its value, and writing that back would wipe the whole field.
 #[component]
 pub fn StartTimeInput(
     id: &'static str,
@@ -181,7 +209,7 @@ pub fn StartTimeInput(
     #[props(default)] disabled: bool,
     #[props(default)] invalid: bool,
     #[props(default)] aria_label: Option<String>,
-    on_input: EventHandler<String>,
+    on_change: EventHandler<String>,
 ) -> Element {
     rsx! {
         input {
@@ -193,7 +221,7 @@ pub fn StartTimeInput(
             aria_label: aria_label.map(|l| l.to_string()),
             aria_invalid: invalid,
             aria_describedby: invalid.then(|| error_id(id)),
-            oninput: move |e| on_input.call(e.value()),
+            onchange: move |e| on_change.call(e.value()),
         }
     }
 }
@@ -214,7 +242,7 @@ pub fn StopAfterInput(
             r#type: "text",
             inputmode: "numeric",
             autocomplete: "off",
-            placeholder: "12:00",
+            placeholder: fl!(LANGUAGE_LOADER, "signal-stop-placeholder"),
             value,
             aria_label: aria_label.map(|l| l.to_string()),
             aria_invalid: invalid,
@@ -247,8 +275,8 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
     let has = |field| errors().contains(&field);
     rsx! {
         ErrorNotice { message }
-        section { class: "st-card st-signals", aria_label: fl!(LANGUAGE_LOADER, "signal-title"),
-            h2 { {fl!(LANGUAGE_LOADER, "signal-title")} }
+        section { class: "st-card st-signals", aria_labelledby: "signals-title",
+            h2 { id: "signals-title", {fl!(LANGUAGE_LOADER, "signal-title")} }
             p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-intro")} }
             form {
                 class: "st-form",
@@ -257,15 +285,13 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                     e.prevent_default();
                     saved.set(false);
                     match validate_org(&raw.read()) {
-                        Ok(form) => {
+                        Ok(values) => {
                             errors.set(Vec::new());
                             busy.set(true);
                             spawn(async move {
                                 match save_signal_settings(SignalSettingsInput {
-                                    missing_start_after: form.missing_start_after,
-                                    missing_stop_after_minutes: form
-                                        .missing_stop_after_minutes
-                                        .unwrap_or(1),
+                                    missing_start_after: values.missing_start_after,
+                                    missing_stop_after_minutes: values.missing_stop_after_minutes,
                                 })
                                 .await
                                 {
@@ -289,13 +315,22 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                                 value: raw.read().start_time.clone(),
                                 disabled: raw.read().start_off,
                                 invalid: has(SignalField::StartTime),
-                                on_input: move |text: String| raw.write().start_time = text,
+                                on_change: move |text: String| {
+                                    saved.set(false);
+                                    raw.write().start_time = text;
+                                },
                             }
                             label { class: "st-check-inline",
                                 input {
                                     r#type: "checkbox",
                                     checked: raw.read().start_off,
-                                    oninput: move |e| raw.write().start_off = e.checked(),
+                                    aria_label: fl!(LANGUAGE_LOADER, "signal-off-name"),
+                                    oninput: move |e| {
+                                        // Off has no time to get wrong.
+                                        errors.write().retain(|f| *f != SignalField::StartTime);
+                                        saved.set(false);
+                                        raw.write().start_off = e.checked();
+                                    },
                                 }
                                 {fl!(LANGUAGE_LOADER, "signal-off")}
                             }
@@ -310,7 +345,10 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                             id: "signal-stop-after",
                             value: raw.read().stop_after.clone(),
                             invalid: has(SignalField::StopAfter),
-                            on_input: move |text: String| raw.write().stop_after = text,
+                            on_input: move |text: String| {
+                                saved.set(false);
+                                raw.write().stop_after = text;
+                            },
                         }
                         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-missing-stop-hint")} }
                     }
@@ -320,12 +358,12 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                         class: "st-btn st-btn-tonal",
                         r#type: "submit",
                         disabled: busy(),
-                        {fl!(LANGUAGE_LOADER, "signal-save")}
+                        {fl!(LANGUAGE_LOADER, "setup-org-save")}
                     }
                     if saved() {
                         span { class: "st-sub", role: "status",
                             Icon { kind: IconKind::Check, size: 16 }
-                            {fl!(LANGUAGE_LOADER, "signal-saved")}
+                            {fl!(LANGUAGE_LOADER, "setup-org-saved")}
                         }
                     }
                 }
@@ -374,16 +412,16 @@ mod tests {
     fn the_organisation_form_validates_both_fields_at_once() {
         assert_eq!(
             validate_org(&org(false, "09:30", "10:00")),
-            Ok(SignalsForm {
+            Ok(OrgSignalValues {
                 missing_start_after: Some("09:30".into()),
-                missing_stop_after_minutes: Some(600),
+                missing_stop_after_minutes: 600,
             })
         );
         assert_eq!(
             validate_org(&org(true, "", "1:00")),
-            Ok(SignalsForm {
+            Ok(OrgSignalValues {
                 missing_start_after: None,
-                missing_stop_after_minutes: Some(60),
+                missing_stop_after_minutes: 60,
             }),
             "off ignores the time"
         );
@@ -398,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn a_school_follows_the_organisation_unless_it_sets_its_own_values() {
+    fn a_school_follows_the_organisation_sets_its_own_values_or_switches_the_start_off() {
         assert_eq!(
             validate_school(&SchoolSignals::default()),
             Ok(SignalsForm::default())
@@ -412,6 +450,7 @@ mod tests {
         assert_eq!(
             validate_school(&own),
             Ok(SignalsForm {
+                missing_start_off: false,
                 missing_start_after: Some("08:45".into()),
                 missing_stop_after_minutes: Some(690),
             })
@@ -424,6 +463,7 @@ mod tests {
         assert_eq!(
             validate_school(&own),
             Ok(SignalsForm {
+                missing_start_off: false,
                 missing_start_after: Some("08:45".into()),
                 missing_stop_after_minutes: None,
             }),
@@ -440,24 +480,52 @@ mod tests {
             ..own
         };
         assert_eq!(validate_school(&own), Ok(SignalsForm::default()));
+        let off = SchoolSignals {
+            start: OFF.to_string(),
+            start_time: "x".into(),
+            ..own
+        };
+        assert_eq!(
+            validate_school(&off),
+            Ok(SignalsForm {
+                missing_start_off: true,
+                ..SignalsForm::default()
+            }),
+            "off ignores the time"
+        );
+        let both = SchoolSignals {
+            start: OFF.to_string(),
+            stop: OWN.to_string(),
+            stop_after: "10:00".into(),
+            ..off
+        };
+        assert!(!both.follows_partly(), "nothing follows the organisation");
+        assert!(SchoolSignals::default().follows_partly());
     }
 
     #[test]
     fn stored_overrides_come_back_as_the_school_fields() {
-        let raw = SchoolSignals::of(None, None);
+        let raw = SchoolSignals::of(false, None, None);
         assert_eq!(raw, SchoolSignals::default());
         assert_eq!(
             (raw.start_time.as_str(), raw.stop_after.as_str()),
             ("10:00", "12:00")
         );
-        let raw = SchoolSignals::of(Some("09:15"), Some(600));
+        let raw = SchoolSignals::of(false, Some("09:15"), Some(600));
         assert_eq!((raw.start.as_str(), raw.stop.as_str()), (OWN, OWN));
         assert_eq!(
             (raw.start_time.as_str(), raw.stop_after.as_str()),
             ("09:15", "10:00")
         );
-        let raw = SchoolSignals::of(None, Some(30));
+        let raw = SchoolSignals::of(false, None, Some(30));
         assert_eq!((raw.start.as_str(), raw.stop.as_str()), (INHERIT, OWN));
+        let raw = SchoolSignals::of(true, None, None);
+        assert_eq!(raw.start.as_str(), OFF);
+        assert!(
+            raw.follows_partly(),
+            "the stop still follows the organisation"
+        );
+        assert!(!SchoolSignals::of(true, None, Some(30)).follows_partly());
     }
 
     #[test]

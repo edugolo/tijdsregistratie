@@ -45,8 +45,29 @@ impl<T: Clone + 'static> Loaded<T> {
 }
 
 /// Runs `fetch` on mount and again whenever a signal it reads changes or [`Loaded::reload`] is
-/// called.
-pub fn use_loaded<T, F, Fut>(mut fetch: F) -> Loaded<T>
+/// called. A lost session (401, 403) sends the person to sign-in.
+pub fn use_loaded<T, F, Fut>(fetch: F) -> Loaded<T>
+where
+    T: 'static,
+    F: FnMut() -> Fut + 'static,
+    Fut: Future<Output = Result<T, ServerFnError>> + 'static,
+{
+    use_loaded_with(fetch, true)
+}
+
+/// Like [`use_loaded`], but a failure never navigates away: the previous value stays and
+/// [`Loaded::failed`] is set. For decoration such as a badge, where the page itself decides
+/// what a lost session means.
+pub fn use_loaded_quiet<T, F, Fut>(fetch: F) -> Loaded<T>
+where
+    T: 'static,
+    F: FnMut() -> Fut + 'static,
+    Fut: Future<Output = Result<T, ServerFnError>> + 'static,
+{
+    use_loaded_with(fetch, false)
+}
+
+fn use_loaded_with<T, F, Fut>(mut fetch: F, leave_on_auth_error: bool) -> Loaded<T>
 where
     T: 'static,
     F: FnMut() -> Fut + 'static,
@@ -62,7 +83,7 @@ where
                     data.set(Some(value));
                     failed.set(false);
                 }
-                Err(e) if is_auth_error(&e) => {
+                Err(e) if leave_on_auth_error && is_auth_error(&e) => {
                     navigator().replace(SIGN_IN);
                 }
                 Err(_) => failed.set(true),

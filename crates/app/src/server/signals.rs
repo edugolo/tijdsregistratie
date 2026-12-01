@@ -1,21 +1,23 @@
-//! The signal settings of the organisation (A0 "Signalen") and the settings that apply to one
-//! person's day: the school's override where it has one, otherwise the organisation's.
+//! The signal settings of the organisation (A0 "Signalen"), the overrides a school may set, and
+//! the settings that apply to one person's day.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use domain::{SignalSettings, parse_hhmm};
+use domain::{
+    EffectiveEvent, SignalOverrides, SignalSettings, most_lenient, parse_hhmm, settings_at,
+};
 use store::repo::audit;
+use store::repo::role::StaffScope;
 use store::repo::settings;
-use store::repo::site::{self, Site};
+use store::repo::site::Site;
 use store::repo::time_event::EventRow;
 use uuid::Uuid;
 
-use store::repo::role::StaffScope;
-
-use super::staff::{Result, StaffEnv, StaffError, require_admin};
+use super::staff::{Result, StaffEnv, StaffError, begin, commit, require_admin};
 use crate::api::setup::SignalSettingsInput;
+use crate::api::staff::SiteFormDto;
 
 /// Checks the input the same way the form does: `HH:MM` or `None`, 1 to 1440 minutes.
 pub fn validate(input: &SignalSettingsInput) -> Result<SignalSettings> {
@@ -33,6 +35,28 @@ pub fn validate(input: &SignalSettingsInput) -> Result<SignalSettings> {
     })
 }
 
+/// The signal overrides of a school form: off, or a `HH:MM` start time of its own (never both);
+/// the stop time, when set, is 1 to 1440 minutes. `None` means "as the organisation".
+pub fn validate_school(form: &SiteFormDto) -> Result<SignalOverrides> {
+    let missing_start_after = form
+        .missing_start_after
+        .as_deref()
+        .map(|t| parse_hhmm(t).ok_or(StaffError::Invalid("missing_start_after")))
+        .transpose()?;
+    if form.missing_start_off && missing_start_after.is_some() {
+        return Err(StaffError::Invalid("missing_start_after"));
+    }
+    let missing_stop_after_minutes = form.missing_stop_after_minutes;
+    if missing_stop_after_minutes.is_some_and(|m| !(1..=1440).contains(&m)) {
+        return Err(StaffError::Invalid("missing_stop_after_minutes"));
+    }
+    Ok(SignalOverrides {
+        missing_start_off: form.missing_start_off,
+        missing_start_after,
+        missing_stop_after_minutes,
+    })
+}
+
 /// The signal settings, admin only.
 pub async fn settings(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<SignalSettingsInput> {
     require_admin(scope)?;
@@ -43,8 +67,8 @@ pub async fn settings(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<SignalSe
     })
 }
 
-/// Saves the signal settings and audits which of the two changed (names only, no values). Admin
-/// only.
+/// Saves the signal settings and audits which of the two changed (names only, no values) in one
+/// transaction. An unchanged save writes nothing and no audit row. Admin only.
 pub async fn save(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -60,9 +84,13 @@ pub async fn save(
     if old.missing_stop_after_minutes != wanted.missing_stop_after_minutes {
         changed.push("missing_stop_after_minutes");
     }
-    settings::update_signals(env.pool, &wanted).await?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let mut tx = begin(env).await?;
+    settings::update_signals(&mut *tx, &wanted).await?;
     audit::record(
-        env.pool,
+        &mut *tx,
         Some(scope.person_id),
         "settings.updated",
         "organisation_settings",
@@ -70,17 +98,36 @@ pub async fn save(
         &changed,
     )
     .await?;
-    Ok(())
+    commit(tx).await
 }
 
-/// The settings that apply at a school: its overrides where it has them, otherwise the
-/// organisation's; without a school, the organisation's.
-pub(super) fn at(site: Option<&Site>, organisation: &SignalSettings) -> SignalSettings {
-    site::signals_at(site, organisation)
+/// The settings that apply to a person's day: those of the school where the day's first recorded
+/// effective event happened; without such an event, the most lenient over the person's own employee
+/// schools; without schools, the organisation's.
+pub(super) fn settings_for(
+    raw: &[EventRow],
+    effective: &[EffectiveEvent],
+    person_sites: &[Uuid],
+    overrides: &HashMap<Uuid, SignalOverrides>,
+    organisation: &SignalSettings,
+) -> SignalSettings {
+    let school = effective
+        .iter()
+        .find_map(|e| raw.iter().find(|r| r.id == e.key)?.site_id);
+    match school {
+        Some(id) => settings_at(overrides.get(&id).copied(), organisation),
+        None => most_lenient(
+            &person_sites
+                .iter()
+                .filter_map(|s| overrides.get(s).copied())
+                .collect::<Vec<_>>(),
+            organisation,
+        ),
+    }
 }
 
-/// The school whose signal settings apply to a person's day: the school of the day's first
-/// recorded event, otherwise the person's first employee school.
+/// The school whose break rule applies: the school of the day's first recorded event, otherwise the
+/// person's first employee school.
 pub(super) fn rule_site<'a>(
     events: &[EventRow],
     person_sites: &[Uuid],
@@ -105,6 +152,8 @@ mod tests {
     use crypto::{BlindIndexKey, DataKeys, generate_key_line};
     use sqlx::PgPool;
     use store::repo::role::{self, Role};
+
+    use domain::Event;
 
     use super::*;
 
@@ -233,6 +282,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fields, ["missing_stop_after_minutes"]);
+        // An unchanged save writes nothing and no audit row.
+        let before = audit_count(&pool, admin_id).await;
+        save(&e, &admin, input(Some("09:15"), 480)).await.unwrap();
+        assert_eq!(audit_count(&pool, admin_id).await, before);
         // Refused input changes nothing.
         assert_eq!(
             save(&e, &admin, input(Some("25:00"), 480))
@@ -243,6 +296,138 @@ mod tests {
         assert_eq!(
             save(&e, &admin, input(None, 0)).await.unwrap_err(),
             StaffError::Invalid("missing_stop_after_minutes")
+        );
+    }
+
+    async fn audit_count(pool: &PgPool, actor: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor_id = $1")
+            .bind(actor)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn site_form(start: Option<&str>, off: bool, stop: Option<u32>) -> SiteFormDto {
+        SiteFormDto {
+            id: None,
+            name: "School".into(),
+            address: String::new(),
+            lat: 0.0,
+            lng: 0.0,
+            radius_m: 100,
+            break_minutes: 30,
+            break_after_minutes: 360,
+            missing_start_after: start.map(str::to_string),
+            missing_start_off: off,
+            missing_stop_after_minutes: stop,
+        }
+    }
+
+    #[test]
+    fn a_school_form_is_off_or_has_a_time() {
+        assert_eq!(
+            validate_school(&site_form(None, false, None)).unwrap(),
+            SignalOverrides::default()
+        );
+        assert_eq!(
+            validate_school(&site_form(Some("08:45"), false, Some(600))).unwrap(),
+            SignalOverrides {
+                missing_start_off: false,
+                missing_start_after: NaiveTime::from_hms_opt(8, 45, 0),
+                missing_stop_after_minutes: Some(600),
+            }
+        );
+        let off = validate_school(&site_form(None, true, None)).unwrap();
+        assert!(off.missing_start_off && off.missing_start_after.is_none());
+        assert_eq!(
+            validate_school(&site_form(Some("08:45"), true, None)).unwrap_err(),
+            StaffError::Invalid("missing_start_after")
+        );
+        assert_eq!(
+            validate_school(&site_form(Some("8:45"), false, None)).unwrap_err(),
+            StaffError::Invalid("missing_start_after")
+        );
+        assert_eq!(
+            validate_school(&site_form(None, false, Some(0))).unwrap_err(),
+            StaffError::Invalid("missing_stop_after_minutes")
+        );
+    }
+
+    fn effective(
+        kind: domain::EventKind,
+        at: chrono::DateTime<Utc>,
+        key: Uuid,
+        corrected: bool,
+    ) -> EffectiveEvent {
+        EffectiveEvent {
+            key,
+            corrected,
+            event: Event { kind, at },
+        }
+    }
+
+    #[test]
+    fn the_first_recorded_effective_event_decides_the_school_else_the_most_lenient() {
+        let organisation = SignalSettings::default();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            b,
+            SignalOverrides {
+                missing_start_after: NaiveTime::from_hms_opt(13, 30, 0),
+                ..SignalOverrides::default()
+            },
+        );
+        overrides.insert(
+            c,
+            SignalOverrides {
+                missing_start_off: true,
+                ..SignalOverrides::default()
+            },
+        );
+        let at = |h: u32| Utc.with_ymd_and_hms(2026, 3, 10, h, 0, 0).unwrap();
+        let raw = |id: Uuid, site: Option<Uuid>, h: u32| EventRow {
+            id,
+            person_id: Uuid::nil(),
+            kind: domain::EventKind::Start,
+            server_ts: at(h),
+            site_id: site,
+            zone_status: domain::ZoneStatus::InZone,
+        };
+        let (r1, r2, add) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        // The first effective event is an addition without a school: the next recorded one decides.
+        let events = vec![raw(r1, Some(a), 9), raw(r2, Some(b), 10)];
+        let eff = vec![
+            effective(domain::EventKind::Start, at(8), add, true),
+            effective(domain::EventKind::Start, at(9), r1, false),
+            effective(domain::EventKind::Start, at(10), r2, true),
+        ];
+        assert_eq!(
+            settings_for(&events, &eff, &[b], &overrides, &organisation),
+            organisation
+        );
+        // A replaced event keeps its school: school B's time applies when its event comes first.
+        let eff = vec![
+            effective(domain::EventKind::Start, at(9), r2, true),
+            effective(domain::EventKind::Start, at(10), r1, false),
+        ];
+        assert_eq!(
+            settings_for(&events, &eff, &[b], &overrides, &organisation).missing_start_after,
+            NaiveTime::from_hms_opt(13, 30, 0)
+        );
+        // Only additions: no recorded event, so the most lenient of the person's schools.
+        let eff = vec![effective(domain::EventKind::Start, at(8), add, true)];
+        assert_eq!(
+            settings_for(&events, &eff, &[b], &overrides, &organisation).missing_start_after,
+            NaiveTime::from_hms_opt(13, 30, 0)
+        );
+        assert_eq!(
+            settings_for(&events, &eff, &[a, c], &overrides, &organisation).missing_start_after,
+            None
+        );
+        assert_eq!(
+            settings_for(&[], &[], &[], &overrides, &organisation),
+            organisation
         );
     }
 

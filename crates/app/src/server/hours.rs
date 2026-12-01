@@ -10,9 +10,9 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    BreakRule, DaySummary, EffectiveEvent, Event, MissingSignal, SignalSettings, ZoneStatus,
-    apply_corrections, contract_minutes_on, deviation_minutes, free_text, missing_signal,
-    summarize_day,
+    BreakRule, DaySummary, EffectiveEvent, Event, MissingSignal, SignalOverrides, SignalSettings,
+    ZoneStatus, apply_corrections, contract_minutes_on, deviation_minutes, free_text,
+    missing_signal, summarize_day,
 };
 use sqlx::{PgConnection, PgPool};
 use store::repo::clock_note;
@@ -286,10 +286,16 @@ pub(super) fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
         .collect()
 }
 
-/// What the signal decision needs to know about a day besides its events.
+/// What the signal decision needs to know about a person's day besides its events.
 #[derive(Clone, Copy)]
 struct SignalDay<'a> {
-    settings: &'a SignalSettings,
+    date: NaiveDate,
+    /// The person's employee schools and every school's overrides, to pick the settings that apply.
+    person_sites: &'a [Uuid],
+    overrides: &'a HashMap<Uuid, SignalOverrides>,
+    organisation: &'a SignalSettings,
+    /// Local date of the person's earliest role at a school; no start signal before it.
+    enrolled_on: Option<NaiveDate>,
     contract_minutes: u32,
     local_time: chrono::NaiveTime,
 }
@@ -308,12 +314,21 @@ fn compute_day(
     let effective = apply_corrections(&raw_pairs(events), &domain_corrections);
     let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
     let summary = summarize_day(&plain, rule, now, final_day);
+    let settings = signals::settings_for(
+        events,
+        &effective,
+        signal.person_sites,
+        signal.overrides,
+        signal.organisation,
+    );
+    // Nobody can have a missing registration from before they joined a school.
+    let joined = signal.enrolled_on.is_none_or(|d| signal.date >= d);
     let signal = missing_signal(
         &plain,
-        signal.contract_minutes,
+        if joined { signal.contract_minutes } else { 0 },
         now,
         signal.local_time,
-        signal.settings,
+        &settings,
         final_day,
     );
     // Zone flags only count for events as they were recorded; a corrected time has no zone check.
@@ -343,10 +358,11 @@ fn compute_day(
 
 // --- overview ---
 
+/// One person's recorded events and corrections of one local day.
 #[derive(Default)]
-struct Bucket {
-    events: Vec<EventRow>,
-    corrections: Vec<CorrectionRow>,
+pub(super) struct Bucket {
+    pub(super) events: Vec<EventRow>,
+    pub(super) corrections: Vec<CorrectionRow>,
 }
 
 pub(super) async fn employee_sites_of(
@@ -370,7 +386,7 @@ pub(super) async fn employee_sites_of(
 
 /// Groups events and corrections per person and local day. A correction lies on the day of its
 /// target (corrections keep their target on the same day), an addition on its own day.
-fn bucket_by_day(
+pub(super) fn bucket_by_day(
     tz: Tz,
     events: Vec<EventRow>,
     corrections: Vec<CorrectionRow>,
@@ -488,6 +504,8 @@ pub(super) async fn hours_of_sites(
         .map(|s| (s.id, s))
         .collect();
     let org_signals = settings::get_settings(env.pool).await?.signals;
+    let overrides = site::signal_overrides(env.pool).await?;
+    let enrolled = role::first_site_assignment(env.pool, &ids).await?;
     let person_sites = employee_sites_of(env.pool, &ids).await?;
     let schedules = contract::schedules(env.pool, &ids).await?;
     let events = time_event::events_between(env.pool, &ids, from_utc, to_utc).await?;
@@ -533,14 +551,18 @@ pub(super) async fn hours_of_sites(
                 let bucket = bucket.unwrap_or_default();
                 let rule = break_rule(rule_site(&bucket.events, &own_sites, &sites));
                 let relevant = relevant_sites(&bucket.events, &own_sites);
-                let settings =
-                    signals::at(rule_site(&bucket.events, &own_sites, &sites), &org_signals);
                 let computed = compute_day(
                     &bucket.events,
                     &bucket.corrections,
                     &rule,
                     SignalDay {
-                        settings: &settings,
+                        date,
+                        person_sites: &own_sites,
+                        overrides: &overrides,
+                        organisation: &org_signals,
+                        enrolled_on: enrolled
+                            .get(&p.id)
+                            .map(|t| t.with_timezone(&tz).date_naive()),
                         contract_minutes,
                         local_time,
                     },
@@ -1123,12 +1145,26 @@ mod tests {
         // A school may set its own times: school A stops after 10 hours, school B starts after
         // 13:30. Bob has no events today.
         set_contract(&e, &s.hr, s.emp_b, [456; 7]).await.unwrap();
-        site::set_signals(&pool, s.site_a, None, Some(600))
-            .await
-            .unwrap();
-        site::set_signals(&pool, s.site_b, Some(hms(13, 30)), None)
-            .await
-            .unwrap();
+        site::set_signals(
+            &pool,
+            s.site_a,
+            SignalOverrides {
+                missing_stop_after_minutes: Some(600),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+        site::set_signals(
+            &pool,
+            s.site_b,
+            SignalOverrides {
+                missing_start_after: Some(hms(13, 30)),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
         let out = hours(&e, &s.admin, d(10), d(10), None, None, now())
             .await
             .unwrap();
@@ -1155,7 +1191,7 @@ mod tests {
         )
         .await
         .unwrap();
-        site::set_signals(&pool, s.site_b, None, None)
+        site::set_signals(&pool, s.site_b, SignalOverrides::default())
             .await
             .unwrap();
         let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
@@ -1233,8 +1269,14 @@ mod tests {
         let events = vec![start.clone()];
         // No contract time, the default settings, judged at 12:00 local time.
         let settings = SignalSettings::default();
+        let overrides = HashMap::new();
+        let no_sites: [Uuid; 0] = [];
         let no_contract = SignalDay {
-            settings: &settings,
+            date: d(2),
+            person_sites: &no_sites,
+            overrides: &overrides,
+            organisation: &settings,
+            enrolled_on: None,
             contract_minutes: 0,
             local_time: hms(12, 0),
         };
@@ -1280,6 +1322,7 @@ mod tests {
                 &[],
                 &RULE,
                 SignalDay {
+                    date: d(10),
                     local_time: hms(13, 0),
                     ..no_contract
                 },
@@ -1353,6 +1396,11 @@ mod tests {
         let mgr_b = mk_person(pool, k, "Max Manager", Role::Manager, Some(site_b)).await;
         let emp_a = mk_person(pool, k, "Eva Employee", Role::Employee, Some(site_a)).await;
         let emp_b = mk_person(pool, k, "Bob Employee", Role::Employee, Some(site_b)).await;
+        // The tests work on fixed dates in the past: the people joined long before those.
+        sqlx::query("UPDATE role_assignment SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(pool)
+            .await
+            .unwrap();
         Seed {
             site_a,
             site_b,

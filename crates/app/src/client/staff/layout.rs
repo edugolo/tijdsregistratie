@@ -5,9 +5,9 @@
 use dioxus::prelude::*;
 
 use super::flow::SIGN_IN;
-use super::load::{Skeleton, use_loaded};
+use super::load::{Skeleton, use_loaded, use_loaded_quiet};
 use crate::api::auth::logout;
-use crate::api::staff::{StaffContext, staff_context, today_overview};
+use crate::api::staff::{StaffContext, staff_context, today_signal_count};
 use crate::client::Route;
 use crate::client::employee::use_org_name;
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -87,13 +87,13 @@ pub fn StaffLayout() -> Element {
         .map(String::from)
         .unwrap_or_default();
     // The badge on "Vandaag" counts the signals of the whole scope; reading the route makes it
-    // refresh on every navigation.
+    // refresh on every navigation. A failing call shows no badge and never leaves the page.
     let router = router();
-    let overview = use_loaded(move || {
+    let count = use_loaded_quiet(move || {
         let _ = router.full_route_string();
-        today_overview(None)
+        today_signal_count()
     });
-    let signals = overview.get().map_or(0, |o| o.signals);
+    let signals = count.get().unwrap_or(0);
     rsx! {
         document::Stylesheet { href: STAFF_CSS }
         div { class: "st-shell",
