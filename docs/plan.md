@@ -214,7 +214,8 @@ Encrypted columns marked 🔒.
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text)
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
-  `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
+  `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
+  created_by, created_at
 - `role_assignment` — person_id, role, site_id (nullable), created_by, created_at
 - `enrollment_token` — token_hash, person_id, issued_by, expires_at, used_at
 - `passkey` — id, person_id, credential (JSONB), label (coarse device description from the User-Agent, max 60 chars), created_at, last_used_at, revoked_at, revoked_by
@@ -242,7 +243,13 @@ Encrypted columns marked 🔒.
   validation that overlaps an active one of the same site. A manager cannot correct their own
   hours (HR and admins can). Night shifts crossing midnight are split per local day (known
   limitation): each day is computed, corrected and validated on its own.
-- Reserved for next steps: `contract_type`, `export_batch`, `message`.
+- `contract_type` — id, code (1 to 20 chars `A-Za-z0-9_-`, unique without regard to case), label (1 to
+  60 chars), active, created_at. What kind of contract a person has (lastenboek 6.7): organisation
+  configuration in plaintext, not personal data. `person.contract_type_id` points at it. Admins manage
+  the list under Instellingen › Contracttypes; HR and admins choose a person's type (HR not for admins or
+  HR members). Deactivating a type keeps every assignment; only active types can be assigned. The code
+  is exported (`contract_type` export field) and returned by the API (`GET /people`).
+- Reserved for next steps: `message`.
 
 ## 10. Repository layout
 
