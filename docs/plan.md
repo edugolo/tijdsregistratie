@@ -457,20 +457,24 @@ same link.
 
 Employees consult their own history (lastenboek 6.5) on `/mijn-uren`: a quiet text link at the
 bottom of E4 and E7 opens a screen with this week and the three weeks before it, one week at a
-time ("Vorige week" / "Volgende week", no date pickers). One row per day with events or contract
-time (`ma 24 nov · 07:42 – 15:30 · 7 u 18`) with the marks "aangepast", "niet gestopt" and
-"buiten de school", and the totals of the week (worked, contract, difference).
+time ("Week ervoor" / "Week erna", no date pickers). One row per day with events or contract
+time (`ma 24 nov · 07:42 – 15:30 · 7 u 18`) with the marks "aangepast", "geen start", "niet
+gestopt", "bezig" (today, started and not stopped) and "buiten de school", and the totals of the
+week (worked, contract, difference; the current week says "(tot vandaag)").
 
 - **Server**: `POST /api/hours/my` (`my_hours(from, to)`) is for any signed-in person and reads
   only that person: the person comes from the session, no request can name another one. It reuses
-  the day computation of the Uren overview (`server::hours::hours_of`: effective events after
-  corrections, the break rule of the site of the day's first event, contract minutes per weekday),
-  over at most 62 days, and `to` is not after today in the organisation time zone. The answer
+  the day computation of the Uren overview (`server::hours`: effective events after corrections,
+  the break rule of the site of the day's first event, contract minutes per weekday) over at most
+  62 asked days. The screen asks for whole weeks up to next Sunday, so the end is cut at today in
+  the organisation time zone; only a start after today is refused. The answer names that today and
   holds no coordinates, no correction reasons or authors (only that a day was corrected) and
   nothing of other people; start and stop are `HH:MM` on the wall clock of the organisation time
-  zone. Reading writes no audit row.
+  zone. "Buiten de school" is only for a registration strictly outside the zone; an inaccurate
+  location reading is not flagged here (the staff overview keeps counting it). Reading writes no
+  audit row.
 - **Days and weeks**: a day is listed when it has events or corrections, or (up to and including
   today) contract minutes, exactly as in Uren. So the contract of today already counts in the
   totals of the running week, and a start on a past day without a stop counts minutes until now
   (marked "niet gestopt") until a manager corrects it. Every week (Monday to Sunday) of the period
-  has its totals.
+  has its totals. The weeks on screen follow the organisation's today, not the date of the device.
