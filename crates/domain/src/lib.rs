@@ -5,6 +5,7 @@
 pub mod correction;
 pub mod day;
 pub mod geo;
+pub mod signals;
 pub mod text;
 pub mod zone;
 
@@ -13,6 +14,7 @@ pub use correction::{
 };
 pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, summarize_day};
 pub use geo::{GeoPoint, haversine_m};
+pub use signals::{MissingSignal, SignalSettings, missing_signal, parse_hhmm};
 pub use text::{
     FREE_TEXT_MAX_CHARS, FREE_TEXT_MIN_CHARS, FreeTextError, check_free_text, free_text,
 };
