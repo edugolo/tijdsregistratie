@@ -11,7 +11,7 @@ use dioxus::prelude::ServerFnError;
 use domain::check_message;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::RepoError;
-use store::repo::message::{self, Audience};
+use store::repo::message::{self, Audience, SentScope};
 use store::repo::role::{self, StaffScope};
 use store::repo::site;
 use store::repo::{audit, person};
@@ -68,6 +68,9 @@ impl From<MessageError> for ServerFnError {
         }
     }
 }
+
+/// The most messages one [`mark_read`] call takes; more is refused before anything is written.
+const MARK_READ_MAX: usize = 100;
 
 /// The body of a message: 1 to [`domain::MESSAGE_MAX_CHARS`] characters, trimmed.
 pub fn validate_body(body: &str) -> Result<String> {
@@ -176,15 +179,19 @@ pub async fn inbox(
 }
 
 /// Marks the messages in `ids` that are in `person_id`'s inbox as read. Other ids change
-/// nothing; a message that was read stays read.
+/// nothing; a message that was read stays read. More than [`MARK_READ_MAX`] ids is refused.
 pub async fn mark_read(pool: &PgPool, person_id: Uuid, ids: &[Uuid]) -> Result<()> {
+    if ids.len() > MARK_READ_MAX {
+        return Err(MessageError::Invalid("ids"));
+    }
     message::mark_read(pool, person_id, ids).await?;
     Ok(())
 }
 
-/// The sent messages the caller may see, newest first: managers those to their sites and to the
-/// people with a role at their sites, HR and admins all. `site_id` limits the list to one site
-/// of the scope.
+/// The sent messages the caller may see, newest first: a manager the site messages to their
+/// sites (of any author) and the person messages they wrote themselves; HR and admins all. A
+/// person message of HR, an admin or another manager is never on a manager's list. `site_id`
+/// limits the list to one site of the scope.
 pub async fn sent(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -197,12 +204,19 @@ pub async fn sent(
     {
         return Err(MessageError::Forbidden);
     }
-    let sites: Option<Vec<Uuid>> = match site_id {
-        Some(s) => Some(vec![s]),
-        None if everywhere => None,
-        None => Some(scope.site_ids.clone()),
+    let list = match site_id {
+        // One site of the caller; a manager also sees only their own person messages there.
+        Some(site) => SentScope::Site {
+            site,
+            author: (!everywhere).then_some(scope.person_id),
+        },
+        None if everywhere => SentScope::All,
+        None => SentScope::Own {
+            sites: &scope.site_ids,
+            author: scope.person_id,
+        },
     };
-    let rows = message::sent_for(env.pool, env.keys, sites.as_deref()).await?;
+    let rows = message::sent_for(env.pool, env.keys, list).await?;
     let mut people: Vec<Uuid> = rows.iter().map(|m| m.author_id).collect();
     people.extend(rows.iter().filter_map(|m| match m.audience {
         Audience::Person(id) => Some(id),
@@ -740,22 +754,46 @@ mod tests {
         assert_eq!(receipts(&pool, to_org).await, 1);
         assert_eq!(receipts(&pool, to_b).await, 0);
 
-        // Recipients: a site message everyone with a role at the site, an organisation message
-        // every active person but the author.
+        // Recipients: a site message everyone with a role at the site who is active, an
+        // organisation message every active person but the author.
         let all = sent_of(&env, &s.admin, None).await;
         let counts = |list: &[SentMessageDto], id: Uuid| {
             let m = sent_row(list, id);
             (m.recipient_count, m.read_count)
         };
         assert_eq!(counts(&all, to_a), (1, 1));
-        assert_eq!(counts(&all, to_site), (5, 0));
+        assert_eq!(counts(&all, to_site), (4, 0));
         assert_eq!(counts(&all, to_org), (9, 1));
         assert_eq!(counts(&all, to_b), (1, 0));
         mark_read(&pool, s.emp_a, &[to_site]).await.unwrap();
         assert_eq!(
             counts(&sent_of(&env, &s.admin, None).await, to_site),
-            (5, 1)
+            (4, 1)
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn marking_more_than_a_hundred_messages_read_is_refused(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let env = env(&pool, &k);
+        let to_a = send(&env, &s.hr, person(s.emp_a), "aan Eva").await.unwrap();
+        let mut too_many: Vec<Uuid> = (0..100).map(|_| Uuid::new_v4()).collect();
+        too_many.push(to_a);
+        assert_eq!(
+            mark_read(&pool, s.emp_a, &too_many).await,
+            Err(MessageError::Invalid("ids"))
+        );
+        assert_eq!(receipts(&pool, to_a).await, 0);
+        assert_eq!(
+            inbox_ids(&inbox_of(&pool, &k, s.emp_a).await),
+            [to_a],
+            "nothing was marked"
+        );
+        // A hundred is fine.
+        mark_read(&pool, s.emp_a, &too_many[..100]).await.unwrap();
+        mark_read(&pool, s.emp_a, &[to_a]).await.unwrap();
+        assert_eq!(receipts(&pool, to_a).await, 1);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -870,19 +908,21 @@ mod tests {
         .await
         .unwrap();
 
-        // A manager: their site and everyone with a role there; newest first.
-        assert_eq!(
-            sent_ids(&sent_of(&env, &s.mgr_a, None).await),
-            [m7, m6, m2, m1]
-        );
+        // A manager: the site messages to their sites of any author, and the person messages
+        // they wrote themselves. HR's person message to their employee (2) and another manager's
+        // person message (6) are not on their list at all; newest first.
+        assert_eq!(sent_ids(&sent_of(&env, &s.mgr_a, None).await), [m6, m1]);
         assert_eq!(
             sent_ids(&sent_of(&env, &s.mgr_a, Some(s.site_a)).await),
-            [m7, m6, m2, m1]
+            [m6, m1]
         );
         assert_eq!(
             sent(&env, &s.mgr_a, Some(s.site_b)).await,
             Err(MessageError::Forbidden)
         );
+        // The second manager of site A wrote nothing: only the site messages.
+        assert_eq!(sent_ids(&sent_of(&env, &s.colleague, None).await), [m1]);
+        assert_eq!(sent_ids(&sent_of(&env, &s.mgr_b, None).await), [m3]);
         // HR and admins see everything; a site filter keeps the site and its people.
         assert_eq!(
             sent_ids(&sent_of(&env, &s.hr, None).await),
@@ -949,7 +989,11 @@ mod tests {
         assert_eq!(a.created_at, created.timestamp_millis());
 
         // A purged message stays listed, without its text.
-        location_purge::run_location_purge(&pool, Utc::now(), Some(Utc::now() + Duration::days(1)))
+        sqlx::query("UPDATE organisation_settings SET message_retention_days = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        location_purge::run_location_purge(&pool, Utc::now() + Duration::days(1), None)
             .await
             .unwrap();
         let all = sent_of(&env, &s.admin, None).await;

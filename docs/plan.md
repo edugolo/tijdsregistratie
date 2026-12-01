@@ -475,13 +475,15 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   unchanged; `TRUNCATE` is refused and receipts are append-only. Like locations and clock notes,
   message bodies are not part of key rotation; keep older key versions until the messages written
   with them are purged.
-- **Recipients are resolved at read time** (SQL function `message_reaches`): a person message reaches
-  that person, a site message everyone with an employee or manager role at the site at that moment
-  (so someone who joins the site later sees it), an organisation message every active person. The
-  author never receives their own message. The same rule decides the inbox (`/api/messages/inbox`:
-  unread, not withdrawn, not purged, oldest first, at most 20), what `mark_messages_read` may mark
-  (ids outside the caller's inbox change nothing; idempotent) and the recipient and read counts of
-  the "sent" list.
+- **Recipients are resolved at read time** (SQL function `message_reaches`): only active people
+  are recipients. A person message reaches that person; a site message reaches everyone with an
+  employee or manager role at the site that existed when the message was sent (so nobody gets
+  messages from before they joined the site); an organisation message reaches every active person
+  who existed when it was sent. The author never receives their own message. The same rule decides
+  the inbox (`/api/messages/inbox`: after an indexable prefilter on the audience, unread, not
+  withdrawn, not purged, oldest first, at most 20), what `mark_messages_read` may mark (ids
+  outside the caller's inbox change nothing; idempotent; at most 100 ids per call) and the
+  recipient and read counts of the "sent" list.
 - **Retention**: the daily retention purge also nulls `body_enc` of messages older than
   `message_retention_days` (default 365), in its own statement and with its own cutoff, in the same
   transaction and recorded run (`last_message_purge_count`). An explicit cutoff (`admin
@@ -495,6 +497,6 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   site, or to themselves. Withdrawing (`message.withdrawn`) is for the author, HR and admins; a
   withdrawn message is no longer shown and a second withdrawal changes nothing. `message.sent`
   records the audience kind (`changed_fields` `["audience:site"]`); the body never reaches the audit
-  log. The "sent" list shows managers the messages to their sites and to the people of their sites,
-  HR and admins everything, newest first (at most 200); names and bodies are decrypted only there
-  and in the inbox of the recipient.
+  log. The "sent" list shows managers the site messages to their sites (of any author) and the
+  person messages they wrote themselves, HR and admins everything, newest first (at most 100);
+  names and bodies are decrypted only there and in the inbox of the recipient.

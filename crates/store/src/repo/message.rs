@@ -1,16 +1,18 @@
 //! Internal messages: a short text a staff member sends to one person, one site or the whole
 //! organisation. The body is personal free text, so it is encrypted and only decrypted here.
 //! Recipients are resolved when they read their inbox ([`inbox_for`], SQL function
-//! `message_reaches`); the author never receives their own message. Rows are never deleted: the
-//! database only allows withdrawing a message once ([`withdraw`]) and the retention purge
-//! ([`purge_bodies`]).
+//! `message_reaches`): only active people, and nobody gets a message from before they joined. The
+//! author never receives their own message. Rows are never deleted: the database only allows
+//! withdrawing a message once ([`withdraw`]) and the retention purge ([`purge_bodies`]).
+
+use std::slice;
 
 use chrono::{DateTime, Utc};
 use crypto::DataKeys;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
-use super::{RepoError, Result};
+use super::{RepoError, Result, role};
 use crate::crypto_ext::{open_str, seal_str};
 
 const TABLE: &str = "message";
@@ -18,7 +20,7 @@ const BODY_COLUMN: &str = "body";
 /// The most messages an inbox returns (the oldest unread ones).
 pub const INBOX_MAX: i64 = 20;
 /// The most messages a "sent" list returns (the newest ones).
-pub const SENT_MAX: i64 = 200;
+pub const SENT_MAX: i64 = 100;
 
 /// Who a message is for. The database checks that `person_id` and `site_id` match the kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,20 @@ pub struct MessageState {
     pub withdrawn_at: Option<DateTime<Utc>>,
 }
 
+/// Whose messages a "sent" list holds. Person messages of other authors (HR, admins, other
+/// managers) are never on a manager's list; HR and admin see everything.
+#[derive(Debug, Clone, Copy)]
+pub enum SentScope<'a> {
+    /// Every message: HR and admin without a site filter.
+    All,
+    /// A manager: the site messages to `sites` of any author, and every person message `author`
+    /// wrote.
+    Own { sites: &'a [Uuid], author: Uuid },
+    /// One site of the caller: its site messages of any author, and the person messages to people
+    /// with a role there; with `author` only the person messages that author wrote (a manager).
+    Site { site: Uuid, author: Option<Uuid> },
+}
+
 /// Stores a message of `author_id` and returns its id. The caller has checked the audience
 /// against the author's scope and the body; it is stored exactly as given.
 pub async fn insert<'e>(
@@ -129,23 +145,31 @@ pub async fn insert<'e>(
     Ok(id)
 }
 
-/// The unread, not withdrawn, not purged messages that reach `person_id` (SQL function
-/// `message_reaches`), oldest first, at most [`INBOX_MAX`]. Never log the result. A message that
-/// cannot be decrypted is logged by id only and left out, so one bad blob cannot break a page.
+/// The unread, not withdrawn, not purged messages that reach `person_id`, oldest first, at most
+/// [`INBOX_MAX`]. The candidates come from an indexable prefilter on the audience (a person
+/// message to them, a site message to a site they have a role at, an organisation message); the
+/// SQL function `message_reaches` is the final rule on those. Never log the result. A message
+/// that cannot be decrypted is logged by id only and left out, so one bad blob cannot break a
+/// page.
 pub async fn inbox_for(
     pool: &PgPool,
     keys: &DataKeys,
     person_id: Uuid,
 ) -> Result<Vec<InboxMessage>> {
+    let sites = role::role_sites(pool, person_id).await?;
     let rows: Vec<(Uuid, Uuid, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
         "SELECT m.id, m.author_id, m.created_at, m.body_enc FROM message m \
-         WHERE message_reaches(m, $1) AND m.withdrawn_at IS NULL AND m.body_enc IS NOT NULL \
+         WHERE ((m.audience = 'person' AND m.person_id = $1) \
+                OR (m.audience = 'site' AND m.site_id = ANY($3)) \
+                OR m.audience = 'organisation') \
+           AND message_reaches(m, $1) AND m.withdrawn_at IS NULL AND m.body_enc IS NOT NULL \
            AND NOT EXISTS (SELECT 1 FROM message_receipt r \
                            WHERE r.message_id = m.id AND r.person_id = $1) \
          ORDER BY m.created_at, m.id LIMIT $2",
     )
     .bind(person_id)
     .bind(INBOX_MAX)
+    .bind(&sites)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -238,15 +262,20 @@ pub async fn purge_bodies<'e>(executor: impl PgExecutor<'e>, before: DateTime<Ut
     Ok(done.rows_affected())
 }
 
-/// The newest [`SENT_MAX`] messages, oldest last. `sites` `None` is every message (HR and
-/// admin); otherwise the messages to those sites and to people with a role at those sites (a
-/// manager's scope), so never an organisation message. `recipient_count` is how many people the
-/// message reaches now, `read_count` how many of them have a receipt.
+/// The newest [`SENT_MAX`] messages of `scope`, oldest last. `recipient_count` is how many people
+/// the message reaches now, `read_count` how many of them have a receipt.
 pub async fn sent_for(
     pool: &PgPool,
     keys: &DataKeys,
-    sites: Option<&[Uuid]>,
+    scope: SentScope<'_>,
 ) -> Result<Vec<SentMessage>> {
+    // Outside the sites nothing is listed; a person message must then be by `author` when one is
+    // given, and go to someone with a role at the sites when `at_sites` is set.
+    let (filtered, sites, author, at_sites): (bool, &[Uuid], Option<Uuid>, bool) = match &scope {
+        SentScope::All => (false, &[], None, false),
+        SentScope::Own { sites, author } => (true, *sites, Some(*author), false),
+        SentScope::Site { site, author } => (true, slice::from_ref(site), *author, true),
+    };
     let rows: Vec<SentRow> = sqlx::query_as(
         "SELECT m.id, m.author_id, m.audience, m.person_id, m.site_id, m.created_at, \
                 m.withdrawn_at, \
@@ -257,13 +286,17 @@ pub async fn sent_for(
          FROM message m \
          WHERE NOT $1 OR ( \
                (m.audience = 'site' AND m.site_id = ANY($2)) \
-            OR (m.audience = 'person' AND EXISTS ( \
-                   SELECT 1 FROM role_assignment a \
-                   WHERE a.person_id = m.person_id AND a.site_id = ANY($2)))) \
-         ORDER BY m.created_at DESC, m.id DESC LIMIT $3",
+            OR (m.audience = 'person' \
+                AND ($3::uuid IS NULL OR m.author_id = $3) \
+                AND (NOT $4 OR EXISTS ( \
+                       SELECT 1 FROM role_assignment a \
+                       WHERE a.person_id = m.person_id AND a.site_id = ANY($2))))) \
+         ORDER BY m.created_at DESC, m.id DESC LIMIT $5",
     )
-    .bind(sites.is_some())
-    .bind(sites.unwrap_or(&[]))
+    .bind(filtered)
+    .bind(sites)
+    .bind(author)
+    .bind(at_sites)
     .bind(SENT_MAX)
     .fetch_all(pool)
     .await?;
@@ -408,6 +441,16 @@ mod tests {
             .collect()
     }
 
+    /// The ids of a "sent" list, in its order.
+    async fn listed(pool: &PgPool, k: &DataKeys, scope: SentScope<'_>) -> Vec<Uuid> {
+        sent_for(pool, k, scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn body_is_encrypted_bound_to_its_row_and_round_trips(pool: PgPool) {
         let k = keys();
@@ -486,7 +529,7 @@ mod tests {
         let id = insert(&pool, &k, author, Audience::Organisation, BODY)
             .await
             .unwrap();
-        let all = sent_for(&pool, &k, None).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].id, all[0].audience), (id, Audience::Organisation));
     }
@@ -614,6 +657,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&pool, &k, a).await, [to_a, to_site, to_org, to_site_b]);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn newcomers_do_not_receive_messages_from_before_they_joined(pool: PgPool) {
+        let k = keys();
+        let hr = mk_person(&pool, &k, "Hanna Hr").await;
+        let a = mk_person(&pool, &k, "Eva Employee").await;
+        let site_a = mk_site(&pool, &k, "School A").await;
+        assign(&pool, a, Role::Employee, Some(site_a)).await;
+        // From before anyone existed: an organisation message reaches nobody who is created
+        // later, a site message nobody whose role at the site started later.
+        let old_org = insert_backdated(
+            &pool,
+            &k,
+            hr,
+            Audience::Organisation,
+            "oud aan iedereen",
+            AT(),
+        )
+        .await;
+        let old_site = insert_backdated(
+            &pool,
+            &k,
+            hr,
+            Audience::Site(site_a),
+            "oud aan school A",
+            AT(),
+        )
+        .await;
+        assert!(ids(&pool, &k, a).await.is_empty());
+        // A person message from before is still for them.
+        let old_person =
+            insert_backdated(&pool, &k, hr, Audience::Person(a), "oud aan Eva", AT()).await;
+        assert_eq!(ids(&pool, &k, a).await, [old_person]);
+
+        // From now on: Bob is created after the old organisation message and before the new one.
+        let b = mk_person(&pool, &k, "Bob Employee").await;
+        let new_org = insert(&pool, &k, hr, Audience::Organisation, "nieuw aan iedereen")
+            .await
+            .unwrap();
+        let new_site = insert(&pool, &k, hr, Audience::Site(site_a), "nieuw aan school A")
+            .await
+            .unwrap();
+        assert_eq!(ids(&pool, &k, a).await, [old_person, new_org, new_site]);
+        assert_eq!(ids(&pool, &k, b).await, [new_org]);
+        // Bob joins site A after that site message: he does not get it, only the next one.
+        assign(&pool, b, Role::Employee, Some(site_a)).await;
+        assert_eq!(ids(&pool, &k, b).await, [new_org]);
+        let newest_site = insert(
+            &pool,
+            &k,
+            hr,
+            Audience::Site(site_a),
+            "nieuwst aan school A",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&pool, &k, b).await, [new_org, newest_site]);
+        assert_eq!(
+            ids(&pool, &k, a).await,
+            [old_person, new_org, new_site, newest_site]
+        );
+
+        // The counts follow the same rule.
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
+        fn row(list: &[SentMessage], id: Uuid) -> &SentMessage {
+            list.iter().find(|m| m.id == id).unwrap()
+        }
+        assert_eq!(
+            (
+                row(&all, old_org).recipient_count,
+                row(&all, old_site).recipient_count,
+                row(&all, old_person).recipient_count,
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            (
+                row(&all, new_org).recipient_count,
+                row(&all, new_site).recipient_count,
+                row(&all, newest_site).recipient_count,
+            ),
+            (2, 1, 2)
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -750,12 +877,12 @@ mod tests {
             .await
             .unwrap();
 
-        // A site message counts everyone with a role at the site, an organisation message every
-        // active person but the author.
+        // A site message counts everyone with a role at the site who is active, an organisation
+        // message every active person but the author.
         fn row(list: &[SentMessage], id: Uuid) -> &SentMessage {
             list.iter().find(|m| m.id == id).unwrap()
         }
-        let all = sent_for(&pool, &k, None).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
         assert_eq!(
             all.iter().map(|m| m.id).collect::<Vec<_>>(),
             [to_both, to_org, to_site, to_a]
@@ -769,7 +896,7 @@ mod tests {
                 row(&all, to_site).recipient_count,
                 row(&all, to_site).read_count
             ),
-            (4, 0)
+            (3, 0)
         );
         assert_eq!(
             (
@@ -792,7 +919,7 @@ mod tests {
 
         mark_read(&pool, a, &[to_a, to_site, to_org]).await.unwrap();
         mark_read(&pool, both, &[to_org, to_both]).await.unwrap();
-        let all = sent_for(&pool, &k, None).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
         assert_eq!(
             [
                 (row(&all, to_a).recipient_count, row(&all, to_a).read_count),
@@ -809,25 +936,125 @@ mod tests {
                     row(&all, to_both).read_count
                 ),
             ],
-            [(1, 1), (4, 1), (5, 2), (1, 1)]
+            [(1, 1), (3, 1), (5, 2), (1, 1)]
         );
 
-        // A manager's list: the site and the people with a role at it.
-        let of_a: Vec<Uuid> = sent_for(&pool, &k, Some(&[site_a]))
+        // A deactivated person is no recipient of any audience: the count drops and the inbox is
+        // empty, for every audience they were reached by.
+        person::set_active(&pool, a, false).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
+        assert_eq!(
+            [
+                row(&all, to_a).recipient_count,
+                row(&all, to_site).recipient_count,
+                row(&all, to_org).recipient_count,
+            ],
+            [0, 2, 4]
+        );
+        assert!(ids(&pool, &k, a).await.is_empty());
+        assert_eq!(mark_read(&pool, a, &[to_site]).await.unwrap(), 0);
+        person::set_active(&pool, a, true).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
+        assert_eq!(
+            [
+                row(&all, to_a).recipient_count,
+                row(&all, to_site).recipient_count,
+                row(&all, to_org).recipient_count,
+            ],
+            [1, 3, 5]
+        );
+
+        // One site of HR or an admin: the site messages of any author and the person messages to
+        // people with a role there, of any author.
+        assert_eq!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Site {
+                    site: site_a,
+                    author: None
+                }
+            )
+            .await,
+            [to_both, to_site, to_a]
+        );
+        assert_eq!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Site {
+                    site: site_b,
+                    author: None
+                }
+            )
+            .await,
+            [to_both]
+        );
+
+        // A manager: the site messages to their sites of any author, and only the person messages
+        // they wrote themselves (wherever those people work now).
+        assert_eq!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Own {
+                    sites: &[site_a],
+                    author: admin
+                }
+            )
+            .await,
+            [to_both, to_site]
+        );
+        assert_eq!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Own {
+                    sites: &[site_a],
+                    author: hr
+                }
+            )
+            .await,
+            [to_site, to_a]
+        );
+        assert_eq!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Own {
+                    sites: &[],
+                    author: admin
+                }
+            )
+            .await,
+            [to_both]
+        );
+        // The same manager with a site filter: the site messages, and their own person messages
+        // to the people of that site.
+        assert_eq!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Site {
+                    site: site_a,
+                    author: Some(admin)
+                }
+            )
+            .await,
+            [to_both, to_site]
+        );
+        assert!(
+            listed(
+                &pool,
+                &k,
+                SentScope::Site {
+                    site: site_b,
+                    author: Some(hr)
+                }
+            )
             .await
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(of_a, [to_both, to_site, to_a]);
-        let of_b: Vec<Uuid> = sent_for(&pool, &k, Some(&[site_b]))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(of_b, [to_both]);
-        assert!(sent_for(&pool, &k, Some(&[])).await.unwrap().is_empty());
+            .is_empty()
+        );
 
         // Withdrawal and purge show on the row; the row stays.
         assert!(withdraw(&pool, to_site, hr, AT()).await.unwrap());
@@ -837,7 +1064,7 @@ mod tests {
                 .unwrap(),
             4
         );
-        let all = sent_for(&pool, &k, None).await.unwrap();
+        let all = sent_for(&pool, &k, SentScope::All).await.unwrap();
         assert_eq!(all.len(), 4);
         assert_eq!(row(&all, to_site).withdrawn_at, Some(AT()));
         assert!(all.iter().all(|m| m.body.is_none()));

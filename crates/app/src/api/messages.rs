@@ -62,8 +62,8 @@ pub async fn my_unread_messages() -> Result<Vec<InboxMessageDto>, ServerFnError>
     Ok(logic::inbox(&state.pool, &state.keys, user.person_id).await?)
 }
 
-/// Marks messages of the signed-in person as read. Ids that are not in their inbox change
-/// nothing; a message that was read stays read.
+/// Marks messages of the signed-in person as read, at most 100 ids per call (more is refused).
+/// Ids that are not in their inbox change nothing; a message that was read stays read.
 #[post("/api/messages/read")]
 pub async fn mark_messages_read(ids: Vec<Uuid>) -> Result<(), ServerFnError> {
     use crate::server::{app_state, auth::current_user, messages as logic};
@@ -84,8 +84,9 @@ pub async fn send_message(audience: AudienceDto, body: String) -> Result<Uuid, S
     Ok(logic::send(&staff::StaffEnv::new(&state), &scope, audience, &body).await?)
 }
 
-/// The caller's sent messages, newest first: managers those to their sites and to the people of
-/// their sites, HR and admins all. `site_id` limits the list to one site of the scope.
+/// The caller's sent messages, newest first: a manager the site messages to their sites and the
+/// person messages they wrote themselves, HR and admins all. `site_id` limits the list to one
+/// site of the scope.
 #[post("/api/messages/sent")]
 pub async fn sent_messages(site_id: Option<Uuid>) -> Result<Vec<SentMessageDto>, ServerFnError> {
     use crate::server::{app_state, auth, messages as logic, staff};

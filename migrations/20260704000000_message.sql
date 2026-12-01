@@ -1,10 +1,12 @@
 -- Internal messages: a staff member sends a short text to one person, one site or the whole
 -- organisation. The body is personal free text, so it is encrypted (associated data
 -- message || body || id) and becomes NULL when the retention purge removes it.
--- Recipients are resolved when they read their inbox, by message_reaches(): a person message
--- reaches that person, a site message everyone with an employee or manager role at the site at
--- that moment, an organisation message every active person. The author never receives their own
--- message. A read receipt is written once per person and message.
+-- Recipients are resolved when they read their inbox, by message_reaches(): only active people
+-- are recipients; a person message reaches that person, a site message everyone with an employee
+-- or manager role at the site that existed when the message was sent, an organisation message
+-- every active person who existed when it was sent. Nobody gets a message from before they
+-- joined. The author never receives their own message. A read receipt is written once per person
+-- and message.
 -- Rows are never deleted. The only allowed updates are withdrawing a message once
 -- (withdrawn_at and withdrawn_by together) and the retention purge (body_enc -> NULL).
 
@@ -33,6 +35,9 @@ CREATE TABLE message (
 CREATE INDEX message_person_idx ON message (person_id);
 CREATE INDEX message_site_idx ON message (site_id);
 CREATE INDEX message_created_idx ON message (created_at);
+-- The inbox prefilter asks for person, site or organisation messages; the partial index makes the
+-- organisation arm as indexable as the other two.
+CREATE INDEX message_organisation_idx ON message (created_at) WHERE audience = 'organisation';
 
 CREATE TABLE message_receipt (
     message_id  uuid NOT NULL REFERENCES message (id),
@@ -45,14 +50,16 @@ CREATE TABLE message_receipt (
 -- the recipient and read counts of the "sent" list.
 CREATE FUNCTION message_reaches(msg message, recipient uuid) RETURNS boolean
 LANGUAGE sql STABLE AS $$
-    SELECT recipient <> msg.author_id AND (
-           (msg.audience = 'person' AND msg.person_id = recipient)
-        OR (msg.audience = 'site' AND EXISTS (
-                SELECT 1 FROM role_assignment r
-                WHERE r.person_id = recipient AND r.site_id = msg.site_id
-                  AND r.role IN ('employee', 'manager')))
-        OR (msg.audience = 'organisation' AND EXISTS (
-                SELECT 1 FROM person p WHERE p.id = recipient AND p.active)))
+    SELECT EXISTS (
+        SELECT 1 FROM person p
+        WHERE p.id = recipient AND p.active AND recipient <> msg.author_id
+          AND ((msg.audience = 'person' AND msg.person_id = recipient)
+            OR (msg.audience = 'site' AND EXISTS (
+                   SELECT 1 FROM role_assignment r
+                   WHERE r.person_id = recipient AND r.site_id = msg.site_id
+                     AND r.role IN ('employee', 'manager')
+                     AND r.created_at <= msg.created_at))
+            OR (msg.audience = 'organisation' AND p.created_at <= msg.created_at)))
 $$;
 
 CREATE FUNCTION message_guard() RETURNS trigger LANGUAGE plpgsql AS $$

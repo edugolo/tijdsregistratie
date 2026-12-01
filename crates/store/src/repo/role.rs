@@ -127,6 +127,16 @@ pub async fn managed_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>> 
     sites_with_role(pool, person_id, Role::Manager).await
 }
 
+/// Every site the person has a role at, employee or manager (admin and HR have no site).
+pub async fn role_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT site_id FROM role_assignment WHERE person_id = $1 AND site_id IS NOT NULL",
+    )
+    .bind(person_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn is_admin(pool: &PgPool, person_id: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM role_assignment WHERE person_id = $1 AND role = 'admin')",
