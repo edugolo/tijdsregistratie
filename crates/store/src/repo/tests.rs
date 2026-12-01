@@ -83,6 +83,31 @@ async fn raw_row_contains_no_plaintext_name(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn display_names_cover_the_given_ids_only(pool: PgPool) {
+    let (k, b) = keys();
+    let a = person::create_person(&pool, &k, &b, "Jan Peeters", None)
+        .await
+        .unwrap();
+    let c = person::create_person(&pool, &k, &b, "Mia Maes", None)
+        .await
+        .unwrap();
+    assert!(
+        person::display_names(&pool, &k, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let names = person::display_names(&pool, &k, &[a.id, c.id, Uuid::new_v4()])
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 2);
+    assert_eq!(
+        (names[&a.id].as_str(), names[&c.id].as_str()),
+        ("Jan Peeters", "Mia Maes")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn name_index_is_normalised(pool: PgPool) {
     let (k, b) = keys();
     let a = person::create_person(&pool, &k, &b, "  Jan  Peeters", None)

@@ -9,6 +9,7 @@ pub mod enrollment;
 pub mod export_batch;
 pub mod export_profile;
 pub mod location_purge;
+pub mod message;
 pub mod passkey;
 pub mod person;
 pub mod role;

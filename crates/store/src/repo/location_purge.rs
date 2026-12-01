@@ -1,11 +1,12 @@
 //! The retention purge: removes `time_event.location_enc` and `clock_note.note_enc` after the
-//! retention period, in one transaction, and records the last run. Shared by the server's daily
-//! task and the `admin purge-locations` CLI.
+//! location retention period and `message.body_enc` after the message retention period, each in
+//! its own statement but in one transaction, and records the last run. Shared by the server's
+//! daily task and the `admin purge-locations` CLI.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgExecutor, PgPool};
 
-use super::{Result, clock_note, time_event};
+use super::{Result, clock_note, message, time_event};
 
 /// Advisory lock key ("tijdloc" as bytes) so only one instance purges at a time.
 pub const LOCK_KEY: i64 = 0x0074_696a_646c_6f63;
@@ -18,6 +19,10 @@ pub struct PurgeRun {
     pub locations: u64,
     /// Clock notes whose text was removed.
     pub notes: u64,
+    /// Messages older than this had their body removed.
+    pub message_cutoff: DateTime<Utc>,
+    /// Messages whose text was removed.
+    pub messages: u64,
 }
 
 /// The last recorded purge, if any.
@@ -26,12 +31,14 @@ pub struct LastPurge {
     pub at: DateTime<Utc>,
     pub locations: i64,
     pub notes: i64,
+    pub messages: i64,
 }
 
-/// Purges coordinates and clock notes of events older than `before`, or by default older than the
-/// retention period (read from the settings), and records the run. Notes follow the server time
-/// of their event, so an event's coordinates and its note disappear together. Returns `None` when
-/// another instance holds the lock; nothing is done then.
+/// Purges coordinates and clock notes of events older than `before`, and message bodies of
+/// messages older than `before`; by default each uses its own retention period (read from the
+/// settings). Notes follow the server time of their event, so an event's coordinates and its note
+/// disappear together. Records the run. Returns `None` when another instance holds the lock;
+/// nothing is done then.
 pub async fn run_location_purge(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -45,21 +52,27 @@ pub async fn run_location_purge(
     if !locked {
         return Ok(None);
     }
-    let cutoff = match before {
-        Some(t) => t,
+    let (cutoff, message_cutoff) = match before {
+        Some(t) => (t, t),
         None => {
-            let days: i32 = sqlx::query_scalar(
-                "SELECT location_retention_days FROM organisation_settings WHERE id = 1",
+            let (days, message_days): (i32, i32) = sqlx::query_as(
+                "SELECT location_retention_days, message_retention_days \
+                 FROM organisation_settings WHERE id = 1",
             )
             .fetch_one(&mut *tx)
             .await?;
-            now - Duration::days(i64::from(days))
+            (
+                now - Duration::days(i64::from(days)),
+                now - Duration::days(i64::from(message_days)),
+            )
         }
     };
     let run = PurgeRun {
         cutoff,
         locations: time_event::purge_locations(&mut *tx, cutoff).await?,
         notes: clock_note::purge_notes(&mut *tx, cutoff).await?,
+        message_cutoff,
+        messages: message::purge_bodies(&mut *tx, message_cutoff).await?,
     };
     record_run(&mut *tx, now, &run).await?;
     tx.commit().await?;
@@ -74,32 +87,36 @@ async fn record_run<'e>(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE organisation_settings SET last_location_purge_at = $1, \
-         last_location_purge_count = $2, last_note_purge_count = $3 WHERE id = 1",
+         last_location_purge_count = $2, last_note_purge_count = $3, \
+         last_message_purge_count = $4 WHERE id = 1",
     )
     .bind(at)
     .bind(i64::try_from(run.locations).unwrap_or(i64::MAX))
     .bind(i64::try_from(run.notes).unwrap_or(i64::MAX))
+    .bind(i64::try_from(run.messages).unwrap_or(i64::MAX))
     .execute(executor)
     .await?;
     Ok(())
 }
 
-/// `last_location_purge_at`, `last_location_purge_count`, `last_note_purge_count`.
-type LastPurgeRow = (Option<DateTime<Utc>>, Option<i64>, Option<i64>);
+/// `last_location_purge_at`, `last_location_purge_count`, `last_note_purge_count`,
+/// `last_message_purge_count`.
+type LastPurgeRow = (Option<DateTime<Utc>>, Option<i64>, Option<i64>, Option<i64>);
 
 /// The last recorded purge, or `None` when it never ran.
 pub async fn last_purge(pool: &PgPool) -> Result<Option<LastPurge>> {
     let row: Option<LastPurgeRow> = sqlx::query_as(
-        "SELECT last_location_purge_at, last_location_purge_count, last_note_purge_count \
-         FROM organisation_settings WHERE id = 1",
+        "SELECT last_location_purge_at, last_location_purge_count, last_note_purge_count, \
+         last_message_purge_count FROM organisation_settings WHERE id = 1",
     )
     .fetch_optional(pool)
     .await?;
     Ok(match row {
-        Some((Some(at), Some(locations), Some(notes))) => Some(LastPurge {
+        Some((Some(at), Some(locations), Some(notes), Some(messages))) => Some(LastPurge {
             at,
             locations,
             notes,
+            messages,
         }),
         _ => None,
     })
@@ -112,6 +129,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::repo::message::{self, Audience};
     use crate::repo::time_event::{self, NewEvent};
     use crate::repo::{clock_note, person};
 
@@ -243,6 +261,61 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    async fn has_body(pool: &PgPool, id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT body_enc IS NOT NULL FROM message WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn message_at(pool: &PgPool, k: &DataKeys, author: Uuid, at: DateTime<Utc>) -> Uuid {
+        message::insert_backdated(
+            pool,
+            k,
+            author,
+            Audience::Person(author),
+            "oudercontacten overmorgen",
+            at,
+        )
+        .await
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn purges_message_bodies_after_their_own_retention(pool: PgPool) {
+        let k = keys();
+        let p = person_id(&pool, &k).await;
+        let now = Utc::now();
+        // 40 days old: its coordinates go (31 days), its body stays (365 days).
+        let old = event(&pool, &k, p, EventKind::Start, now - Duration::days(40)).await;
+        let body_recent = message_at(&pool, &k, p, now - Duration::days(40)).await;
+        let body_old = message_at(&pool, &k, p, now - Duration::days(400)).await;
+        let body_fresh = message_at(&pool, &k, p, now - Duration::days(1)).await;
+
+        let run = run_location_purge(&pool, now, None).await.unwrap().unwrap();
+        assert_eq!(run.cutoff, now - Duration::days(31));
+        assert_eq!(run.message_cutoff, now - Duration::days(365));
+        assert_eq!((run.locations, run.notes, run.messages), (1, 0, 1));
+        assert!(!has_location(&pool, old).await);
+        assert!(has_body(&pool, body_recent).await);
+        assert!(!has_body(&pool, body_old).await);
+        assert!(has_body(&pool, body_fresh).await);
+        let last = last_purge(&pool).await.unwrap().unwrap();
+        assert_eq!((last.locations, last.notes, last.messages), (1, 0, 1));
+
+        // Lowering the message retention reaches the 40-day-old body in the next run.
+        sqlx::query("UPDATE organisation_settings SET message_retention_days = 30")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let run = run_location_purge(&pool, now, None).await.unwrap().unwrap();
+        assert_eq!(run.message_cutoff, now - Duration::days(30));
+        assert_eq!((run.locations, run.notes, run.messages), (0, 0, 1));
+        assert!(!has_body(&pool, body_recent).await);
+        assert!(has_body(&pool, body_fresh).await);
+        assert_eq!(last_purge(&pool).await.unwrap().unwrap().messages, 1);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
