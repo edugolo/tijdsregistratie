@@ -142,7 +142,7 @@ fn zone_offset_at(ms: i64) -> i32 {
 /// A date from unix milliseconds as "di 19 nov", in the organisation time zone.
 #[cfg(feature = "web")]
 pub fn date_label(ms: i64) -> String {
-    super::hours_fmt::day_label(super::tz::date_at(ms, zone_offset_at(ms)))
+    crate::client::fmt::day_label(super::tz::date_at(ms, zone_offset_at(ms)))
 }
 
 #[cfg(not(feature = "web"))]

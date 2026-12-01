@@ -242,6 +242,33 @@ test('3. employee in the zone: one START event, then STOP gives the day summary'
   await expect(row(admin.page, 'Fatima Test')).toHaveCount(0);
 });
 
+test('3b. employee opens Mijn uren and sees today\'s start and stop', async () => {
+  const { page } = fatima;
+  // The day summary of scenario 3 is still showing; the link sits below everything else.
+  await page.getByRole('link', { name: 'Mijn uren' }).click();
+  await expect(page).toHaveURL(/\/mijn-uren$/);
+  await expect(page.getByRole('heading', { name: 'Mijn uren', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Deze week' })).toBeVisible();
+  // One row for today, with the start and the stop of scenario 3.
+  await expect(page.getByRole('listitem')).toHaveCount(1);
+  await expect(page.getByRole('listitem').filter({ hasText: /\d{2}:\d{2} – \d{2}:\d{2}/ })).toBeVisible();
+  await expect(page.getByText(/^Gewerkt .* · contract .* · verschil .* \(tot vandaag\)$/)).toBeVisible();
+  // The buttons stay reachable (aria-disabled, not disabled); there is no week after this one.
+  await expect(page.getByRole('button', { name: 'Week erna' })).toHaveAttribute('aria-disabled', 'true');
+  await shot(page, '08b-employee-my-hours');
+  // The three weeks before can be opened one by one; the focus moves to the week title.
+  await page.getByRole('button', { name: 'Week ervoor' }).click();
+  const lastWeek = page.getByRole('heading', { name: 'Vorige week', exact: true });
+  await expect(lastWeek).toBeVisible();
+  await expect(lastWeek).toBeFocused();
+  await expect(page.getByText('Geen uren in deze week.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Week erna' })).toHaveAttribute('aria-disabled', 'false');
+  // "Terug" returns to the clock screen.
+  await page.getByRole('button', { name: 'Terug' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('heading', { name: /Gestopt om|Goeiemorgen/ })).toBeVisible();
+});
+
 test('4. employee out of the zone: start is kept and flagged', async ({ browser }) => {
   const jonas = await enrollEmployee(browser, 'Jonas Test', FAR_AWAY);
   early.push(jonas);

@@ -3,6 +3,7 @@
 mod address_search;
 mod components;
 mod employee;
+mod fmt;
 #[cfg(feature = "web")]
 pub mod glue;
 pub mod i18n;
@@ -15,7 +16,7 @@ pub mod staff;
 use dioxus::prelude::*;
 
 use crate::api::setup::setup_required;
-use employee::{EnrollPage, HomePage, LegacyCode, LegacyEnrollPage, LoginPage};
+use employee::{EnrollPage, HomePage, LegacyCode, LegacyEnrollPage, LoginPage, MyHoursPage};
 use preview::{PreviewAll, PreviewOne, ScreenId};
 use setup::SetupPage;
 use staff::{StaffHoursPage, StaffLayout, StaffPeoplePage, StaffSettingsPage, StaffTodayPage};
@@ -32,6 +33,8 @@ enum Route {
         LegacyEnrollPage { code: LegacyCode },
         #[route("/aanmelden")]
         LoginPage {},
+        #[route("/mijn-uren")]
+        MyHoursPage {},
         #[layout(StaffLayout)]
             #[route("/beheer")]
             StaffTodayPage {},

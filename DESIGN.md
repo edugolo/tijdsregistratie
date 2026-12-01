@@ -130,6 +130,7 @@ Employee (mobile first):
 | E6 | Niet op school | warning after an out-of-zone registration; never blocks |
 | E7 | Gestopt | day summary, unread messages; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
+| E9 | Mijn uren | own hours of this week and the three before, one week at a time; quiet link at the bottom of E4 and E7 |
 
 Manager (laptop and mobile):
 

@@ -6,13 +6,14 @@ use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
-use super::hours_fmt::{format_duration, format_hhmm, parse_hhmm};
+use super::hours_fmt::{format_hhmm, parse_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, contract_types, person_contract, set_contract,
     set_payroll_number, set_person_contract_type,
 };
+use crate::client::fmt::format_duration;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 

@@ -14,7 +14,7 @@ use super::export_fmt::{
 };
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
-use super::hours_fmt::{Preset, day_label, parse_date, preset_range};
+use super::hours_fmt::{Preset, parse_date, preset_range};
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
@@ -25,6 +25,7 @@ use crate::api::export::{
     export_preview, export_profiles, export_verify,
 };
 use crate::client::Route;
+use crate::client::fmt::day_label;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 

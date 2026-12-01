@@ -6,6 +6,7 @@ mod env;
 mod home;
 mod logic;
 mod login;
+mod my_hours;
 
 pub use branding::{provide_branding, use_org_name};
 pub use enroll::{EnrollPage, LegacyCode, LegacyEnrollPage};
@@ -14,6 +15,7 @@ pub use env::init_install_prompt;
 pub use home::HomePage;
 pub use logic::InstallHint;
 pub use login::LoginPage;
+pub use my_hours::MyHoursPage;
 
 use dioxus::prelude::*;
 use dioxus::router::Navigator;

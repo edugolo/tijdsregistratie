@@ -1,14 +1,18 @@
 //! Dev-only preview of every employee screen with fake data.
 
+use chrono::NaiveDate;
 use dioxus::prelude::*;
 use uuid::Uuid;
 
 use super::components::{StatusChip, Tone};
 use super::employee::InstallHint;
+use super::fmt::monday_of;
+use super::screens::employee::my_hours_fmt::{week_rows, week_totals};
 use super::screens::employee::{
-    CreateKey, Home, IosInstall, LocationExplain, Login, Message, MessageList, OutOfZone, Stopped,
-    Welcome, Working,
+    CreateKey, Home, IosInstall, LocationExplain, Login, Message, MessageList, MyHours, OutOfZone,
+    Stopped, Welcome, Working,
 };
+use crate::api::my_hours::{MyDayDto, MyHoursDto, MyWeekDto};
 use crate::client::i18n::{LANGUAGE_LOADER, format_time};
 use i18n_embed_fl::fl;
 
@@ -29,7 +33,7 @@ fn person() -> String {
 }
 
 /// Screen ids accepted by `/preview/:screen`.
-const SCREENS: [&str; 13] = [
+const SCREENS: [&str; 14] = [
     "e1",
     "e1b",
     "e2",
@@ -43,6 +47,7 @@ const SCREENS: [&str; 13] = [
     "e7",
     "e7install",
     "e8",
+    "e9",
 ];
 
 /// A validated screen id. A fallible type is needed as route parameter: the router derive emits
@@ -94,6 +99,51 @@ const FIRST_MESSAGE: (&str, &str, &str) = (
     "Els, di 10 mrt om 08:00",
     "Morgen speelpleinwerking om 9 uur.\nTot dan!",
 );
+
+/// A day of November 2026 for the "Mijn uren" preview.
+fn d(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 11, day).unwrap_or_default()
+}
+
+/// This week for the "Mijn uren" preview (today is Tuesday 24 November): a day that ended
+/// without a start, and today, still running and changed by a manager.
+fn hours_preview() -> MyHoursDto {
+    fn day(
+        date: NaiveDate,
+        start: Option<&str>,
+        stop: Option<&str>,
+        worked: u32,
+        corrected: bool,
+        out_of_zone: bool,
+    ) -> MyDayDto {
+        MyDayDto {
+            date,
+            start: start.map(str::to_string),
+            stop: stop.map(str::to_string),
+            break_minutes: 30,
+            worked_minutes: worked,
+            contract_minutes: 456,
+            corrected,
+            missing_stop: false,
+            out_of_zone,
+        }
+    }
+    MyHoursDto {
+        from: d(2),
+        to: d(24),
+        today: d(24),
+        days: vec![
+            day(d(23), None, Some("15:30"), 0, false, false),
+            day(d(24), Some("07:40"), None, 265, true, true),
+        ],
+        weeks: vec![MyWeekDto {
+            monday: d(23),
+            worked_minutes: 265,
+            contract_minutes: 912,
+            deviation_minutes: -647,
+        }],
+    }
+}
 
 fn screen(id: &str) -> Element {
     let started = format_time(7, 42);
@@ -170,6 +220,24 @@ fn screen(id: &str) -> Element {
             }
         },
         "e8" => rsx! { Login { org_name: org(), busy: false, error: None, on_login: noop() } },
+        "e9" => {
+            let hours = hours_preview();
+            let monday = monday_of(hours.today);
+            rsx! {
+                MyHours {
+                    org_name: org(),
+                    person_name: person(),
+                    week_title: fl!(LANGUAGE_LOADER, "my-hours-this-week"),
+                    rows: week_rows(&hours, monday, hours.today),
+                    totals: week_totals(&hours, monday),
+                    has_earlier: true,
+                    has_later: false,
+                    on_earlier: noop(),
+                    on_later: noop(),
+                    on_back: noop(),
+                }
+            }
+        }
         _ => rsx! { p { "Unknown screen" } },
     }
 }

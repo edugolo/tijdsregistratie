@@ -1,10 +1,12 @@
-//! Pure helpers of the "Uren" screens: period presets, durations, clock input and the status of a
-//! validated period. No browser calls, so everything here is unit tested.
+//! Pure helpers of the "Uren" screens: period presets, clock input and the status of a validated
+//! period. No browser calls, so everything here is unit tested. Day labels, the Monday of a week,
+//! durations and differences are shared with the employee screens and live in `crate::client::fmt`.
 
 use chrono::{Datelike, Duration, NaiveDate};
 use dioxus::prelude::ServerFnError;
 
 use crate::api::hours::PersonHoursDto;
+use crate::client::fmt::monday_of;
 
 /// Longest range the overview shows, in days (the server refuses more).
 pub const MAX_RANGE_DAYS: i64 = 62;
@@ -27,10 +29,6 @@ impl Preset {
         Self::LastMonth,
         Self::Custom,
     ];
-}
-
-fn monday_of(date: NaiveDate) -> NaiveDate {
-    date - Duration::days(i64::from(date.weekday().num_days_from_monday()))
 }
 
 fn month_range(year: i32, month: u32) -> Option<(NaiveDate, NaiveDate)> {
@@ -88,36 +86,6 @@ pub fn validation_range(
     (from <= to).then_some((from, to))
 }
 
-/// `7 u 18`.
-pub fn format_duration(minutes: u32) -> String {
-    format!("{} u {:02}", minutes / 60, minutes % 60)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sign {
-    Plus,
-    Minus,
-    Zero,
-}
-
-pub fn sign_of(minutes: i32) -> Sign {
-    match minutes {
-        0 => Sign::Zero,
-        m if m > 0 => Sign::Plus,
-        _ => Sign::Minus,
-    }
-}
-
-/// `+0 u 42`, `-1 u 05`; a difference of zero has no sign.
-pub fn format_deviation(minutes: i32) -> String {
-    let text = format_duration(minutes.unsigned_abs());
-    match sign_of(minutes) {
-        Sign::Plus => format!("+{text}"),
-        Sign::Minus => format!("-{text}"),
-        Sign::Zero => text,
-    }
-}
-
 /// Contract input: `7:18`, `07:30`, `24:00` or whole hours (`7`). At most 24 hours.
 pub fn parse_hhmm(text: &str) -> Option<u32> {
     let text = text.trim();
@@ -152,17 +120,6 @@ pub fn parse_clock(text: &str) -> Option<(u32, u32)> {
 #[cfg(any(feature = "web", test))]
 pub fn clock_label(hour: u32, minute: u32) -> String {
     format!("{hour:02}:{minute:02}")
-}
-
-/// `di 19 nov`.
-pub fn day_label(date: NaiveDate) -> String {
-    const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
-    ];
-    let weekday = DAYS[date.weekday().num_days_from_monday() as usize];
-    let month = MONTHS[date.month0() as usize];
-    format!("{weekday} {} {month}", date.day())
 }
 
 /// Why a correction reason would be refused, by the same rule as the server.
@@ -355,25 +312,6 @@ mod tests {
     }
 
     #[test]
-    fn durations_read_as_hours_and_minutes() {
-        assert_eq!(format_duration(438), "7 u 18");
-        assert_eq!(format_duration(0), "0 u 00");
-        assert_eq!(format_duration(65), "1 u 05");
-        assert_eq!(format_duration(1440), "24 u 00");
-    }
-
-    #[test]
-    fn a_deviation_always_has_its_sign() {
-        assert_eq!(format_deviation(42), "+0 u 42");
-        assert_eq!(format_deviation(-65), "-1 u 05");
-        assert_eq!(format_deviation(0), "0 u 00");
-        assert_eq!(format_deviation(i32::MIN), "-35791394 u 08");
-        assert_eq!(sign_of(1), Sign::Plus);
-        assert_eq!(sign_of(-1), Sign::Minus);
-        assert_eq!(sign_of(0), Sign::Zero);
-    }
-
-    #[test]
     fn contract_time_is_read_as_hours_and_minutes() {
         assert_eq!(parse_hhmm("7:18"), Some(438));
         assert_eq!(parse_hhmm("07:30"), Some(450));
@@ -403,14 +341,6 @@ mod tests {
         assert_eq!(parse_clock("07:60"), None);
         assert_eq!(parse_clock(""), None);
         assert_eq!(clock_label(7, 5), "07:05");
-    }
-
-    #[test]
-    fn days_are_labelled_like_the_design_says() {
-        assert_eq!(day_label(d(2026, 11, 19)), "do 19 nov");
-        assert_eq!(day_label(d(2026, 11, 24)), "di 24 nov");
-        assert_eq!(day_label(d(2026, 3, 1)), "zo 1 mrt");
-        assert_eq!(day_label(d(2026, 5, 4)), "ma 4 mei");
     }
 
     #[test]

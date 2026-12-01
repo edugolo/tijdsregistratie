@@ -8,6 +8,7 @@ pub mod geocode;
 pub mod hours;
 pub mod integrations;
 pub mod messages;
+pub mod my_hours;
 pub mod setup;
 pub mod staff;
 

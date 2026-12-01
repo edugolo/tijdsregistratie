@@ -11,9 +11,8 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
-    Coverage, Issues, MAX_RANGE_DAYS, Preset, Sign, coverage, day_label, format_deviation,
-    format_duration, is_same_time, open_issues, parse_clock, parse_date, preset_range,
-    range_is_valid, reason_error, sign_of, validation_range,
+    Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, is_same_time, open_issues, parse_clock,
+    parse_date, preset_range, range_is_valid, reason_error, validation_range,
 };
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
@@ -26,6 +25,7 @@ use crate::api::hours::{
     EffectiveEventDto, PersonHoursDto, ValidationDto, correct, day_detail, hours, period_status,
     reopen_period, validate_period,
 };
+use crate::client::fmt::{Sign, day_label, format_deviation, format_duration, sign_of};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 

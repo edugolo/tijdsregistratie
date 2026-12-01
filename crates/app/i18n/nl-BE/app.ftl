@@ -680,3 +680,26 @@ contract-type-err-load = Het lukt niet om de contracttypes te laden. Probeer het
 contract-type-label = Soort contract
 contract-type-none = Geen
 contract-type-inactive-option = { $name } (uitgeschakeld)
+
+# --- my hours (employee) ---
+my-hours-title = Mijn uren
+my-hours-link = Mijn uren
+my-hours-weeks-label = Weken
+my-hours-this-week = Deze week
+my-hours-last-week = Vorige week
+my-hours-earlier = Week ervoor
+my-hours-later = Week erna
+my-hours-week-range = { $from } – { $to }
+my-hours-day-times = { $start } – { $stop }
+# A day row ends in its duration, which is written apart so that it never breaks inside.
+my-hours-day-with-times = { $date } · { $times } ·
+my-hours-day-without-times = { $date } ·
+my-hours-totals = Gewerkt { $worked } · contract { $contract } · verschil { $difference }
+my-hours-so-far = (tot vandaag)
+my-hours-mark-corrected = aangepast
+my-hours-mark-no-start = geen start
+my-hours-mark-missing-stop = niet gestopt
+my-hours-mark-running = bezig
+my-hours-mark-out-of-zone = buiten de school
+my-hours-empty = Geen uren in deze week.
+my-hours-back = Terug
