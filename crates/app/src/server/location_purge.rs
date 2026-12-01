@@ -1,5 +1,6 @@
 //! Automatic retention purge: shortly after startup and then daily, coordinates and clock notes
-//! older than the retention period are removed. The work lives in `store::repo::location_purge`.
+//! older than the location retention period and message bodies older than the message retention
+//! period are removed. The work lives in `store::repo::location_purge`.
 
 use std::time::Duration;
 
@@ -31,7 +32,9 @@ async fn purge_once(pool: &PgPool) {
         Ok(Some(run)) => tracing::info!(
             locations = run.locations,
             notes = run.notes,
+            messages = run.messages,
             cutoff = %run.cutoff.to_rfc3339(),
+            message_cutoff = %run.message_cutoff.to_rfc3339(),
             "retention purge done"
         ),
         Ok(None) => tracing::debug!("retention purge skipped: another instance is running it"),

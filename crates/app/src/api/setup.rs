@@ -41,7 +41,8 @@ pub struct OrgSettingsInput {
     pub timezone: String,
 }
 
-/// When coordinates and clock notes were last purged. `None` while the purge never ran.
+/// When coordinates, clock notes and message bodies were last purged. `None` while the purge
+/// never ran.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocationPurgeStatus {
     pub last: Option<LastLocationPurge>,
@@ -55,6 +56,8 @@ pub struct LastLocationPurge {
     pub locations: i64,
     /// Clock notes whose text was removed.
     pub notes: i64,
+    /// Messages whose text was removed.
+    pub messages: i64,
 }
 
 /// Everything the wizard collects. Sent once, at the end of step S4.

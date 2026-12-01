@@ -238,6 +238,7 @@ pub async fn location_purge_status(pool: &PgPool) -> Result<LocationPurgeStatus>
             at_ms: l.at.timestamp_millis(),
             locations: l.locations,
             notes: l.notes,
+            messages: l.messages,
         }),
     })
 }
@@ -364,7 +365,7 @@ mod tests {
             .await
             .unwrap();
         let last = location_purge_status(&pool).await.unwrap().last.unwrap();
-        assert_eq!((last.locations, last.notes), (0, 0));
+        assert_eq!((last.locations, last.notes, last.messages), (0, 0, 0));
         assert!((last.at_ms - now.timestamp_millis()).abs() < 1000);
     }
 

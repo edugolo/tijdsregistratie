@@ -53,9 +53,9 @@ enum Command {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Purge stored coordinates and clock notes older than the retention period
+    /// Purge stored coordinates, clock notes and message texts older than their retention period
     PurgeLocations {
-        /// Cutoff on the event time (RFC 3339); default: now minus the configured retention days
+        /// Cutoff on the event or message time (RFC 3339); default: now minus the configured retention days
         #[arg(long)]
         before: Option<DateTime<Utc>>,
     },
@@ -161,10 +161,12 @@ async fn run(command: Command) -> Result<()> {
                 bail!("another instance is running the purge; try again later");
             };
             println!(
-                "Purged {} locations and {} clock notes older than {}",
+                "Purged {} locations and {} clock notes older than {}, and {} messages older than {}",
                 run.locations,
                 run.notes,
-                run.cutoff.to_rfc3339()
+                run.cutoff.to_rfc3339(),
+                run.messages,
+                run.message_cutoff.to_rfc3339()
             );
         }
         Command::RotateKey => {
@@ -176,10 +178,10 @@ async fn run(command: Command) -> Result<()> {
             println!("  person e-mail addresses: {}", r.person_email);
             println!("  site addresses: {}", r.site_address);
             println!(
-                "Not rotated (append-only): time_event locations, clock notes and correction \
-                 reasons. Keep older key versions in the key file until every location and \
-                 clock note written with them has been purged and the correction reasons \
-                 written with them are no longer needed."
+                "Not rotated (append-only): time_event locations, clock notes, correction \
+                 reasons and message bodies. Keep older key versions in the key file until \
+                 every location, clock note and message written with them has been purged, \
+                 and as long as the correction reasons written with them are needed."
             );
         }
         Command::SetupCode => {
