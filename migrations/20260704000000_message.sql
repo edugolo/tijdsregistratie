@@ -54,7 +54,7 @@ LANGUAGE sql STABLE AS $$
         SELECT 1 FROM person p
         WHERE p.id = recipient AND p.active AND recipient <> msg.author_id
           AND ((msg.audience = 'person' AND msg.person_id = recipient)
-            -- The earliest role at the site: a promotion there does not make older messages vanish.
+            -- Any site role there that started before the message: a promotion does not make older messages vanish.
             OR (msg.audience = 'site' AND EXISTS (
                    SELECT 1 FROM role_assignment r
                    WHERE r.person_id = recipient AND r.site_id = msg.site_id
