@@ -216,7 +216,8 @@ pub async fn reopen_period(
     Ok(logic::reopen_period(&env, &scope, site_id, from, to).await?)
 }
 
-/// HR and admins. Contract minutes Monday first, each at most 1440.
+/// HR and admins, on people they may manage (not admins, HR members or themselves). Contract
+/// minutes Monday first, each at most 1440.
 #[post("/api/hours/contract")]
 pub async fn set_contract(
     person_id: Uuid,
@@ -229,7 +230,8 @@ pub async fn set_contract(
     Ok(logic::set_contract(&env, &scope, person_id, minutes_per_weekday).await?)
 }
 
-/// HR and admins. 1 to 20 characters, unique (409 when taken); `None` clears it.
+/// HR and admins, on people they may manage (not admins, HR members or themselves). 1 to 20
+/// characters, unique (409 when taken); `None` clears it.
 #[post("/api/hours/payroll-number")]
 pub async fn set_payroll_number(
     person_id: Uuid,

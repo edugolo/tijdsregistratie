@@ -940,6 +940,8 @@ async fn contract_change(
     Ok(tx)
 }
 
+/// HR and admins, on people they may manage (see [`contract_change`]). Monday first, each day
+/// at most 1440 minutes.
 pub async fn set_contract(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -953,10 +955,7 @@ pub async fn set_contract(
     {
         return Err(HoursError::Invalid("minutes"));
     }
-    let mut tx = env.pool.begin().await?;
-    person::get_person(&mut *tx, env.keys, person_id)
-        .await?
-        .ok_or(HoursError::NotFound)?;
+    let mut tx = contract_change(env, scope, person_id).await?;
     contract::set_schedule(&mut tx, person_id, &minutes_per_weekday).await?;
     audit::record(
         &mut *tx,
@@ -971,6 +970,8 @@ pub async fn set_contract(
     Ok(())
 }
 
+/// HR and admins, on people they may manage (see [`contract_change`]). A taken number is a
+/// conflict.
 pub async fn set_payroll_number(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -981,7 +982,7 @@ pub async fn set_payroll_number(
     let number = payroll_number
         .map(|n| validate_code(n, PAYROLL_NUMBER_MAX_CHARS, "payroll_number"))
         .transpose()?;
-    let mut tx = env.pool.begin().await?;
+    let mut tx = contract_change(env, scope, person_id).await?;
     // A taken number aborts the statement; the transaction is dropped (rolled back) then.
     if !person::set_payroll_number(&mut *tx, env.keys, env.blind, person_id, number.as_deref())
         .await?
@@ -2445,6 +2446,70 @@ mod tests {
             last_fields(&pool, "person.contract_type_set").await,
             ["contract_type_id"]
         );
+    }
+
+    /// HR changes the contract minutes and the payroll number only of people they may manage:
+    /// not of an admin, an HR member or themselves (the same rule as for the contract type).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn minutes_and_payroll_number_follow_the_person_rule_of_the_contract_type(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let other_hr = mk_person(&pool, &k, "Henny Hr", Role::Hr, None).await;
+        let week = [456, 456, 228, 456, 456, 0, 0];
+        let untouchable = [s.admin.person_id, s.hr.person_id, other_hr];
+        let audits = audit_count(&pool).await;
+        for who in untouchable {
+            let r = set_contract(&e, &s.hr, who, week).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+            let r = set_payroll_number(&e, &s.hr, who, Some("P-1")).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        }
+        // Nothing was written, also no audit row.
+        assert!(
+            contract::schedules(&pool, &untouchable)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            person::payroll_numbers(&pool, &k.0, &untouchable)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(audit_count(&pool).await, audits);
+        // Admins change anyone's, their own included.
+        for (n, who) in untouchable.iter().enumerate() {
+            set_contract(&e, &s.admin, *who, week).await.unwrap();
+            set_payroll_number(&e, &s.admin, *who, Some(&format!("P-{}", n + 2)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            contract::schedules(&pool, &untouchable)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            person::payroll_numbers(&pool, &k.0, &untouchable)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(audit_count(&pool).await, audits + 6);
+        // HR still changes those of an employee; an unknown person is not found.
+        set_contract(&e, &s.hr, s.emp_a, week).await.unwrap();
+        set_payroll_number(&e, &s.hr, s.emp_a, Some("P-9"))
+            .await
+            .unwrap();
+        let r = set_contract(&e, &s.hr, Uuid::new_v4(), week).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        let r = set_payroll_number(&e, &s.hr, Uuid::new_v4(), Some("P-8")).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
