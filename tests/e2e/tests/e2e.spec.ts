@@ -237,13 +237,17 @@ test('3b. employee opens Mijn uren and sees today\'s start and stop', async () =
   // One row for today, with the start and the stop of scenario 3.
   await expect(page.getByRole('listitem')).toHaveCount(1);
   await expect(page.getByRole('listitem').filter({ hasText: /\d{2}:\d{2} – \d{2}:\d{2}/ })).toBeVisible();
-  await expect(page.getByText(/^Gewerkt .* · contract .* · /)).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Volgende week' })).toBeDisabled();
+  await expect(page.getByText(/^Gewerkt .* · contract .* · verschil .* \(tot vandaag\)$/)).toBeVisible();
+  // The buttons stay reachable (aria-disabled, not disabled); there is no week after this one.
+  await expect(page.getByRole('button', { name: 'Week erna' })).toHaveAttribute('aria-disabled', 'true');
   await shot(page, '08b-employee-my-hours');
-  // The three weeks before can be opened one by one; this week has no next week.
-  await page.getByRole('button', { name: 'Vorige week' }).click();
-  await expect(page.getByRole('heading', { name: 'Vorige week' })).toBeVisible();
+  // The three weeks before can be opened one by one; the focus moves to the week title.
+  await page.getByRole('button', { name: 'Week ervoor' }).click();
+  const lastWeek = page.getByRole('heading', { name: 'Vorige week', exact: true });
+  await expect(lastWeek).toBeVisible();
+  await expect(lastWeek).toBeFocused();
   await expect(page.getByText('Geen uren in deze week.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Week erna' })).toHaveAttribute('aria-disabled', 'false');
   // "Terug" returns to the clock screen.
   await page.getByRole('button', { name: 'Terug' }).click();
   await expect(page).toHaveURL(/\/$/);
