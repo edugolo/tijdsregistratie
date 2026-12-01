@@ -5,6 +5,9 @@ use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::icons::{Icon, IconKind};
+use super::signals::{
+    INHERIT, OFF, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput, validate_school,
+};
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -32,6 +35,11 @@ pub struct SiteRow {
     pub active: bool,
     /// Empty when there is none.
     pub cost_centre: String,
+    /// The school switches the start signal off.
+    pub missing_start_off: bool,
+    /// Signal overrides: `missing_start_after` as `HH:MM`; `None` means "as the organisation".
+    pub missing_start_after: Option<String>,
+    pub missing_stop_after_minutes: Option<u32>,
 }
 
 /// Validated form output. `id` is `None` for a new site.
@@ -47,6 +55,11 @@ pub struct SiteForm {
     pub break_after_minutes: u32,
     /// `None` clears it.
     pub cost_centre: Option<String>,
+    /// Signal overrides; the school switches the start signal off, or sets its own values;
+    /// `None` means "as the organisation".
+    pub missing_start_off: bool,
+    pub missing_start_after: Option<String>,
+    pub missing_stop_after_minutes: Option<u32>,
 }
 
 /// Raw text of the form fields, as typed.
@@ -61,6 +74,7 @@ pub struct RawSiteForm {
     pub break_minutes: String,
     pub break_after_minutes: String,
     pub cost_centre: String,
+    pub signals: SchoolSignals,
 }
 
 impl RawSiteForm {
@@ -97,6 +111,11 @@ impl RawSiteForm {
             break_minutes: row.break_minutes.to_string(),
             break_after_minutes: row.break_after_minutes.to_string(),
             cost_centre: row.cost_centre.clone(),
+            signals: SchoolSignals::of(
+                row.missing_start_off,
+                row.missing_start_after.as_deref(),
+                row.missing_stop_after_minutes,
+            ),
         }
     }
 }
@@ -110,6 +129,10 @@ pub enum SiteField {
     BreakMinutes,
     BreakAfter,
     CostCentre,
+    /// The school's own start time of the signal is not a time.
+    SignalStart,
+    /// The school's own stop time of the signal is not 1 minute to 24 hours.
+    SignalStop,
 }
 
 impl SiteField {
@@ -122,7 +145,16 @@ impl SiteField {
             Self::BreakMinutes => fl!(LANGUAGE_LOADER, "sites-err-break-minutes"),
             Self::BreakAfter => fl!(LANGUAGE_LOADER, "sites-err-break-after"),
             Self::CostCentre => fl!(LANGUAGE_LOADER, "sites-err-cost-centre"),
+            Self::SignalStart => fl!(LANGUAGE_LOADER, "signal-err-start-time"),
+            Self::SignalStop => fl!(LANGUAGE_LOADER, "signal-err-stop-after"),
         }
+    }
+}
+
+fn site_field(field: SignalField) -> SiteField {
+    match field {
+        SignalField::StartTime => SiteField::SignalStart,
+        SignalField::StopAfter => SiteField::SignalStop,
     }
 }
 
@@ -146,6 +178,7 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
     let break_after = parse_uint(&raw.break_after_minutes, 0, 720);
 
     let cost_centre = raw.cost_centre.trim();
+    let signals = validate_school(&raw.signals);
     let mut errors = Vec::new();
     if name.is_empty() {
         errors.push(SiteField::Name);
@@ -170,22 +203,31 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
     {
         errors.push(SiteField::CostCentre);
     }
-    match (lat, lng, radius, break_minutes, break_after) {
-        (Some(lat), Some(lng), Some(radius_m), Some(break_minutes), Some(break_after_minutes))
-            if errors.is_empty() =>
-        {
-            Ok(SiteForm {
-                id: raw.id,
-                name: name.to_string(),
-                address: raw.address.trim().to_string(),
-                lat,
-                lng,
-                radius_m,
-                break_minutes,
-                break_after_minutes,
-                cost_centre: (!cost_centre.is_empty()).then(|| cost_centre.to_string()),
-            })
-        }
+    if let Err(wrong) = &signals {
+        errors.extend(wrong.iter().map(|f| site_field(*f)));
+    }
+    match (lat, lng, radius, break_minutes, break_after, signals.ok()) {
+        (
+            Some(lat),
+            Some(lng),
+            Some(radius_m),
+            Some(break_minutes),
+            Some(break_after_minutes),
+            Some(signals),
+        ) if errors.is_empty() => Ok(SiteForm {
+            id: raw.id,
+            name: name.to_string(),
+            address: raw.address.trim().to_string(),
+            lat,
+            lng,
+            radius_m,
+            break_minutes,
+            break_after_minutes,
+            cost_centre: (!cost_centre.is_empty()).then(|| cost_centre.to_string()),
+            missing_start_off: signals.missing_start_off,
+            missing_start_after: signals.missing_start_after,
+            missing_stop_after_minutes: signals.missing_stop_after_minutes,
+        }),
         _ => Err(errors),
     }
 }
@@ -362,7 +404,7 @@ pub fn SitesPage(
                     {fl!(LANGUAGE_LOADER, "sites-add")}
                 }
             }
-            if saved() {
+            if saved() && !editor.read().is_dirty() {
                 div { class: "st-notice st-notice-ok", role: "status",
                     Icon { kind: IconKind::Check, size: 20 }
                     p { {fl!(LANGUAGE_LOADER, "sites-saved")} }
@@ -717,6 +759,79 @@ fn SiteEditorPanel(
                         }
                     }
                 }
+                fieldset { class: "st-fieldset",
+                    legend { {fl!(LANGUAGE_LOADER, "signal-title")} }
+                    Field {
+                        control_id: "site-signal-start",
+                        label: fl!(LANGUAGE_LOADER, "signal-missing-start-after"),
+                        error: has_error(SiteField::SignalStart).then(|| SiteField::SignalStart.error()),
+                        error_control: Some("site-signal-start-time".to_string()),
+                        div { class: "st-signal-row",
+                            select {
+                                id: "site-signal-start",
+                                class: "st-input",
+                                value: raw.signals.start.clone(),
+                                onchange: move |e| {
+                                    if let Some(form) = editor.write().form_mut() {
+                                        form.signals.start = e.value();
+                                    }
+                                },
+                                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                                option { value: OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                                option { value: OFF, {fl!(LANGUAGE_LOADER, "signal-off")} }
+                            }
+                            if raw.signals.start == OWN {
+                                StartTimeInput {
+                                    id: "site-signal-start-time",
+                                    value: raw.signals.start_time.clone(),
+                                    invalid: has_error(SiteField::SignalStart),
+                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-start-time-name")),
+                                    on_change: move |text: String| {
+                                        if let Some(form) = editor.write().form_mut() {
+                                            form.signals.start_time = text;
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    Field {
+                        control_id: "site-signal-stop",
+                        label: fl!(LANGUAGE_LOADER, "signal-missing-stop-after"),
+                        error: has_error(SiteField::SignalStop).then(|| SiteField::SignalStop.error()),
+                        error_control: Some("site-signal-stop-after".to_string()),
+                        div { class: "st-signal-row",
+                            select {
+                                id: "site-signal-stop",
+                                class: "st-input",
+                                value: raw.signals.stop.clone(),
+                                onchange: move |e| {
+                                    if let Some(form) = editor.write().form_mut() {
+                                        form.signals.stop = e.value();
+                                    }
+                                },
+                                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                                option { value: OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                            }
+                            if raw.signals.stop == OWN {
+                                StopAfterInput {
+                                    id: "site-signal-stop-after",
+                                    value: raw.signals.stop_after.clone(),
+                                    invalid: has_error(SiteField::SignalStop),
+                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-stop-after-name")),
+                                    on_input: move |text: String| {
+                                        if let Some(form) = editor.write().form_mut() {
+                                            form.signals.stop_after = text;
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    if raw.signals.follows_partly() {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-site-hint")} }
+                    }
+                }
                 Field {
                     control_id: "site-cost-centre",
                     label: fl!(LANGUAGE_LOADER, "sites-form-cost-centre"),
@@ -771,7 +886,50 @@ mod tests {
             break_minutes: "30".into(),
             break_after_minutes: "240".into(),
             cost_centre: String::new(),
+            signals: SchoolSignals::default(),
         }
+    }
+
+    #[test]
+    fn signal_overrides_follow_the_organisation_unless_set() {
+        let mut raw = valid();
+        let form = validate_site_form(&raw).unwrap();
+        assert_eq!(
+            (
+                form.missing_start_after.clone(),
+                form.missing_stop_after_minutes
+            ),
+            (None, None)
+        );
+        raw.signals = SchoolSignals {
+            start: OWN.to_string(),
+            start_time: "08:30".into(),
+            stop: OWN.to_string(),
+            stop_after: "11:00".into(),
+        };
+        let form = validate_site_form(&raw).unwrap();
+        assert_eq!(
+            (
+                form.missing_start_off,
+                form.missing_start_after.clone(),
+                form.missing_stop_after_minutes
+            ),
+            (false, Some("08:30".to_string()), Some(660))
+        );
+        raw.signals.start = OFF.to_string();
+        let form = validate_site_form(&raw).unwrap();
+        assert!(form.missing_start_off && form.missing_start_after.is_none());
+        raw.signals.start = OWN.to_string();
+        raw.signals.start_time = "x".into();
+        raw.signals.stop_after = "0:00".into();
+        assert_eq!(
+            validate_site_form(&raw),
+            Err(vec![SiteField::SignalStart, SiteField::SignalStop])
+        );
+        // Inherited values are not checked.
+        raw.signals.start = INHERIT.to_string();
+        raw.signals.stop = INHERIT.to_string();
+        assert!(validate_site_form(&raw).is_ok());
     }
 
     #[test]
@@ -853,6 +1011,9 @@ mod tests {
                 break_after_minutes: 300,
                 active: true,
                 cost_centre: String::new(),
+                missing_start_off: false,
+                missing_start_after: None,
+                missing_stop_after_minutes: None,
             })
             .collect()
     }

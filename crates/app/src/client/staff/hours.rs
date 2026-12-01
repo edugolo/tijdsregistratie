@@ -489,6 +489,12 @@ fn DayRow(
                             {fl!(LANGUAGE_LOADER, "hours-flag-missing-stop")}
                         }
                     }
+                    if flags.missing_start {
+                        span { class: "st-chip st-chip-error",
+                            Icon { kind: IconKind::Alert, size: 14 }
+                            {fl!(LANGUAGE_LOADER, "signal-flag-missing-start")}
+                        }
+                    }
                     if flags.corrected {
                         span { class: "st-chip st-chip-neutral",
                             Icon { kind: IconKind::Pencil, size: 14 }
@@ -514,6 +520,13 @@ fn issues_text(issues: Issues) -> Vec<String> {
             LANGUAGE_LOADER,
             "hours-issue-missing-stop",
             count = issues.missing_stop
+        ));
+    }
+    if issues.missing_start > 0 {
+        parts.push(fl!(
+            LANGUAGE_LOADER,
+            "signal-issue-missing-start",
+            count = issues.missing_start
         ));
     }
     if issues.out_of_zone > 0 {

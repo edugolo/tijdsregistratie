@@ -11,9 +11,10 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    Anomaly, BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, ZoneStatus,
-    apply_corrections, contract_minutes_on, correction_history, deviation_minutes, free_text,
-    single_line_allowed, summarize_day,
+    Anomaly, BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
+    SignalOverrides, SignalSettings, ZoneStatus, apply_corrections, contract_minutes_on,
+    correction_history, deviation_minutes, free_text, missing_signal, single_line_allowed,
+    summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
@@ -27,6 +28,7 @@ use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
 
 use super::clock::today_bounds;
+use super::signals::{self, rule_site};
 use super::staff::{self, StaffEnv};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
@@ -281,21 +283,6 @@ fn break_rule(site: Option<&Site>) -> BreakRule {
     )
 }
 
-/// The site whose break rule applies: the site of the day's first recorded event, otherwise the
-/// person's first employee site.
-fn rule_site<'a>(
-    events: &[EventRow],
-    person_sites: &[Uuid],
-    sites: &'a HashMap<Uuid, Site>,
-) -> Option<&'a Site> {
-    events
-        .iter()
-        .min_by_key(|e| e.server_ts)
-        .and_then(|e| e.site_id)
-        .or_else(|| person_sites.first().copied())
-        .and_then(|id| sites.get(&id))
-}
-
 /// The sites that can lock a person's day: where the day's events were recorded plus the
 /// person's current employee sites. A day is closed when ANY of them is validated for it, so
 /// moving a person to another school never reopens a validated day. Sorted, without duplicates.
@@ -353,7 +340,7 @@ struct Computed {
     outside: bool,
 }
 
-fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
+pub(super) fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
     events
         .iter()
         .map(|e| {
@@ -368,11 +355,27 @@ fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
         .collect()
 }
 
-/// Effective events, totals and flags of one person's day. `validated` is left false.
+/// What the signal decision needs to know about a person's day besides its events.
+#[derive(Clone, Copy)]
+struct SignalDay<'a> {
+    date: NaiveDate,
+    /// The person's employee schools and every school's overrides, to pick the settings that apply.
+    person_sites: &'a [Uuid],
+    overrides: &'a HashMap<Uuid, SignalOverrides>,
+    organisation: &'a SignalSettings,
+    /// Local date the person was created; no start signal before it.
+    enrolled_on: Option<NaiveDate>,
+    contract_minutes: u32,
+    local_time: chrono::NaiveTime,
+}
+
+/// Effective events, totals and flags of one person's day. `final_day` is whether the day lies in
+/// the past; `validated` is left false.
 fn compute_day(
     events: &[EventRow],
     corrections: &[CorrectionRow],
     rule: &BreakRule,
+    signal: SignalDay<'_>,
     now: DateTime<Utc>,
     final_day: bool,
 ) -> Computed {
@@ -380,6 +383,23 @@ fn compute_day(
     let effective = apply_corrections(&raw_pairs(events), &domain_corrections);
     let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
     let summary = summarize_day(&plain, rule, now, final_day);
+    let settings = signals::settings_for(
+        events,
+        &effective,
+        signal.person_sites,
+        signal.overrides,
+        signal.organisation,
+    );
+    // Nobody can have a missing registration from before they existed as a person.
+    let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
+    let signal = missing_signal(
+        &plain,
+        if existed { signal.contract_minutes } else { 0 },
+        now,
+        signal.local_time,
+        &settings,
+        final_day,
+    );
     // Zone flags only count for events as they were recorded; a corrected time has no zone check.
     let zones: HashMap<Uuid, ZoneStatus> = events.iter().map(|e| (e.id, e.zone_status)).collect();
     let recorded = effective
@@ -401,7 +421,8 @@ fn compute_day(
     let flags = DayFlagsDto {
         out_of_zone,
         no_location,
-        missing_stop: summary.anomalies.contains(&Anomaly::MissingStop),
+        missing_stop: matches!(signal, Some(MissingSignal::Stop { .. })),
+        missing_start: matches!(signal, Some(MissingSignal::Start { .. })),
         corrected: !corrections.is_empty(),
         validated: false,
     };
@@ -414,6 +435,7 @@ fn compute_day(
 
 // --- overview ---
 
+/// One person's recorded events and corrections of one local day.
 #[derive(Default)]
 struct Bucket {
     events: Vec<EventRow>,
@@ -423,7 +445,7 @@ struct Bucket {
 pub(super) async fn employee_sites_of(
     pool: &PgPool,
     person_ids: &[Uuid],
-) -> Result<HashMap<Uuid, Vec<Uuid>>> {
+) -> std::result::Result<HashMap<Uuid, Vec<Uuid>>, RepoError> {
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT person_id, site_id FROM role_assignment \
          WHERE role = 'employee' AND site_id IS NOT NULL AND person_id = ANY($1) \
@@ -588,6 +610,9 @@ async fn day_facts(
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
+    let org_signals = settings::get_settings(env.pool).await?.signals;
+    let overrides = site::signal_overrides(env.pool).await?;
+    let created = person::created_at(env.pool, ids).await?;
     let person_sites = employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
     let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
@@ -602,6 +627,7 @@ async fn day_facts(
     let validations = validation::active_between(env.pool, &all_site_ids, from, to).await?;
     let mut buckets = bucket_by_day(tz, events, corrections);
     let today = local_date(tz, now);
+    let local_time = now.with_timezone(&tz).time();
 
     let mut out = Vec::new();
     for id in ids {
@@ -636,6 +662,17 @@ async fn day_facts(
                     &bucket.events,
                     &bucket.corrections,
                     &rule,
+                    SignalDay {
+                        date,
+                        person_sites: &own_sites,
+                        overrides: &overrides,
+                        organisation: &org_signals,
+                        enrolled_on: created
+                            .get(&p.id)
+                            .map(|t| t.with_timezone(&tz).date_naive()),
+                        contract_minutes,
+                        local_time,
+                    },
                     now,
                     date < today,
                 );
@@ -1493,7 +1530,108 @@ mod tests {
         applies_after_minutes: 360,
     };
 
+    fn hms(h: u32, m: u32) -> chrono::NaiveTime {
+        chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
     // --- pure logic ---
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn days_flag_a_missing_start_and_a_missing_stop_by_the_signal_settings(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        // Today (10 March) Eva started at 07:00 local time and did not stop yet.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(10, 6, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        // now() is 13:00 local time: six hours open, and past the start signal time of 10:00.
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days.len(), 2);
+        // Yesterday: a contract day without a start.
+        assert!(days[0].flags.missing_start && !days[0].flags.missing_stop);
+        // Today: started, open for six hours: no signal yet.
+        assert!(!days[1].flags.missing_start && !days[1].flags.missing_stop);
+        // At 19:00 local time the open start counts as not stopped.
+        let out = hours(&e, &s.admin, d(10), d(10), None, None, at(10, 18, 0))
+            .await
+            .unwrap();
+        assert!(out.people[0].days[0].flags.missing_stop);
+        // A school may set its own times: school A stops after 10 hours, school B starts after
+        // 13:30. Bob has no events today.
+        set_contract(&e, &s.hr, s.emp_b, [456; 7]).await.unwrap();
+        site::set_signals(
+            &pool,
+            s.site_a,
+            SignalOverrides {
+                missing_stop_after_minutes: Some(600),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+        site::set_signals(
+            &pool,
+            s.site_b,
+            SignalOverrides {
+                missing_start_after: Some(hms(13, 30)),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+        let out = hours(&e, &s.admin, d(10), d(10), None, None, now())
+            .await
+            .unwrap();
+        let flags = |out: &HoursDto, id: Uuid| {
+            out.people.iter().find(|p| p.person_id == id).unwrap().days[0].flags
+        };
+        assert!(!flags(&out, s.emp_a).missing_stop, "six hours open");
+        assert!(!flags(&out, s.emp_b).missing_start, "13:00 is before 13:30");
+        let out = hours(&e, &s.admin, d(10), d(10), None, None, at(10, 16, 30))
+            .await
+            .unwrap();
+        assert!(
+            flags(&out, s.emp_a).missing_stop,
+            "ten and a half hours open"
+        );
+        assert!(flags(&out, s.emp_b).missing_start);
+        // With the start signal off, a contract day without a start gets no flag.
+        settings::update_signals(
+            &pool,
+            &SignalSettings {
+                missing_start_after: None,
+                missing_stop_after_minutes: 720,
+            },
+        )
+        .await
+        .unwrap();
+        site::set_signals(&pool, s.site_b, SignalOverrides::default())
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        assert!(!flags(&out, s.emp_b).missing_start);
+        let eva = &out
+            .people
+            .iter()
+            .find(|p| p.person_id == s.emp_a)
+            .unwrap()
+            .days;
+        assert!(!eva[0].flags.missing_start && !eva[1].flags.missing_start);
+    }
 
     #[test]
     fn reason_is_trimmed_and_bounded() {
@@ -1631,7 +1769,20 @@ mod tests {
     fn compute_day_applies_corrections_and_flags() {
         let start = row(EventKind::Start, at(2, 7, 0), ZoneStatus::OutOfZone);
         let events = vec![start.clone()];
-        let plain = compute_day(&events, &[], &RULE, now(), true);
+        // No contract time, the default settings, judged at 12:00 local time.
+        let settings = SignalSettings::default();
+        let overrides = HashMap::new();
+        let no_sites: [Uuid; 0] = [];
+        let no_contract = SignalDay {
+            date: d(2),
+            person_sites: &no_sites,
+            overrides: &overrides,
+            organisation: &settings,
+            enrolled_on: None,
+            contract_minutes: 0,
+            local_time: hms(12, 0),
+        };
+        let plain = compute_day(&events, &[], &RULE, no_contract, now(), true);
         assert!(plain.flags.out_of_zone && plain.flags.missing_stop && !plain.flags.corrected);
         assert!(plain.outside, "recorded outside the zone");
 
@@ -1645,7 +1796,14 @@ mod tests {
             created_by: Uuid::nil(),
             created_at: at(3, 9, 0),
         };
-        let fixed = compute_day(&events, std::slice::from_ref(&add), &RULE, now(), true);
+        let fixed = compute_day(
+            &events,
+            std::slice::from_ref(&add),
+            &RULE,
+            no_contract,
+            now(),
+            true,
+        );
         assert_eq!(fixed.summary.net_minutes, 480);
         assert!(fixed.flags.corrected && !fixed.flags.missing_stop && fixed.flags.out_of_zone);
 
@@ -1656,7 +1814,7 @@ mod tests {
             corrected_ts: at(2, 7, 5),
             ..add
         };
-        let moved = compute_day(&events, &[replace], &RULE, now(), true);
+        let moved = compute_day(&events, &[replace], &RULE, no_contract, now(), true);
         assert!(!moved.flags.out_of_zone && moved.flags.corrected);
         assert!(!moved.outside);
 
@@ -1670,14 +1828,25 @@ mod tests {
         );
         assert!(unsure.flags.out_of_zone && !unsure.outside);
 
-        let none = compute_day(
-            &[row(EventKind::Start, at(2, 7, 0), ZoneStatus::NoLocation)],
-            &[],
-            &RULE,
-            now(),
-            false,
-        );
+        // Today's open start counts as not stopped only once the configured time (720 minutes)
+        // has passed: half an hour after the start it does not, twelve hours later it does.
+        let today = |h: u32, m: u32| {
+            compute_day(
+                &[row(EventKind::Start, at(10, h, m), ZoneStatus::NoLocation)],
+                &[],
+                &RULE,
+                SignalDay {
+                    date: d(10),
+                    local_time: hms(13, 0),
+                    ..no_contract
+                },
+                now(),
+                false,
+            )
+        };
+        let none = today(11, 30);
         assert!(none.flags.no_location && !none.flags.missing_stop);
+        assert!(today(0, 0).flags.missing_stop);
     }
 
     // --- database ---
@@ -1741,6 +1910,11 @@ mod tests {
         let mgr_b = mk_person(pool, k, "Max Manager", Role::Manager, Some(site_b)).await;
         let emp_a = mk_person(pool, k, "Eva Employee", Role::Employee, Some(site_a)).await;
         let emp_b = mk_person(pool, k, "Bob Employee", Role::Employee, Some(site_b)).await;
+        // The tests work on fixed dates in the past: the people were created long before those.
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(pool)
+            .await
+            .unwrap();
         Seed {
             site_a,
             site_b,

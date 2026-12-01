@@ -143,9 +143,9 @@ Admin:
 
 | Id | Screen | Notes |
 |---|---|---|
-| A1 | Scholen | name, address, map pin + radius, break length, active |
+| A1 | Scholen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
 | A2 | Personen en rollen | assign manager to sites, make admin, deactivate |
-| A0 | Organisatie | name, short name, colour, logo, time zone |
+| A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count |
 
 First-run setup (only when there is no admin yet; laptop first, works on phone):
 
@@ -168,6 +168,11 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
 - Double tap protection: the button is disabled until the server answers or the action is queued.
 - Haptic feedback on success where supported.
 - Errors are shown in place, in one sentence, with one action ("Probeer opnieuw").
+- Missing registrations: "Vandaag" lists a day without a start (from the configured time, only
+  with contract time that weekday) as "Geen start sinds 10:00" and a start without a stop (from
+  the configured time, or the next day) as "Niet gestopt sinds 08:00" under "Aandacht nodig";
+  the "Vandaag" tab shows how many there are. Never colour alone: icon and word, like the other
+  chips.
 
 ## 8. Accessibility
 

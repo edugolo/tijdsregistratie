@@ -44,6 +44,15 @@ fn status_chip(status: &TodayStatusDto) -> (&'static str, IconKind, String) {
             IconKind::Alert,
             fl!(LANGUAGE_LOADER, "chip-missing-stop", since = since.as_str()),
         ),
+        TodayStatusDto::MissingStart { since } => (
+            "st-chip-error",
+            IconKind::Alert,
+            fl!(
+                LANGUAGE_LOADER,
+                "signal-missing-start",
+                time = since.as_str()
+            ),
+        ),
     }
 }
 
@@ -207,5 +216,10 @@ mod tests {
         let (class, _, label) = status_chip(&TodayStatusDto::NotStarted);
         assert_eq!(class, "st-chip-neutral");
         assert_eq!(label, "Nog niet gestart");
+        let (class, _, label) = status_chip(&TodayStatusDto::MissingStart {
+            since: "10:00".into(),
+        });
+        assert_eq!(class, "st-chip-error");
+        assert_eq!(label, "Geen start sinds 10:00");
     }
 }

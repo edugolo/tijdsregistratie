@@ -703,3 +703,31 @@ my-hours-mark-running = bezig
 my-hours-mark-out-of-zone = buiten de school
 my-hours-empty = Geen uren in deze week.
 my-hours-back = Terug
+
+# --- signals for missing registrations (Vandaag, Uren, Instellingen) ---
+signal-title = Signalen
+signal-intro = Vanaf wanneer krijgt een dag zonder start of zonder stop aandacht?
+signal-missing-start = Geen start sinds { $time }
+signal-missing-start-after = Geen start na
+signal-missing-start-hint = Iemand met contracturen die dan nog niet gestart is, krijgt aandacht.
+signal-missing-stop-after = Niet gestopt na
+signal-missing-stop-hint = Na zoveel tijd zonder stop krijgt de dag aandacht. Gebruik uren en minuten, bijvoorbeeld 12:00.
+signal-off = Uit
+signal-off-name = Startsignaal uit
+signal-inherit = Zoals de organisatie
+signal-own = Zelf instellen
+signal-start-time-name = Geen start na, tijdstip
+signal-stop-after-name = Niet gestopt na, uren en minuten
+signal-stop-placeholder = 12:00
+signal-site-hint = Zoals de organisatie: deze school volgt de waarden bij Organisatie.
+signal-err-start-time = Kies een tijdstip, bijvoorbeeld 09:30.
+signal-err-stop-after = Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.
+signal-flag-missing-start = Geen start
+signal-issue-missing-start = { $count ->
+    [one] 1 dag zonder start
+    *[other] { $count } dagen zonder start
+}
+signal-badge = , { $count ->
+    [one] 1 signaal
+    *[other] { $count } signalen
+}

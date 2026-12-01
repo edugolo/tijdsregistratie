@@ -8,6 +8,8 @@ use super::role::{self, Role};
 use super::role::{ScopeKind, StaffScope, scope_allows_sites, scope_from_roles};
 use super::site::{self, SiteInput, ZonePolicy};
 use super::{audit, person, settings};
+use chrono::NaiveTime;
+use domain::{SignalOverrides, SignalSettings};
 
 fn keys() -> (DataKeys, BlindIndexKey) {
     (
@@ -292,6 +294,140 @@ async fn only_employee_and_manager_are_swapped_at_a_site(pool: PgPool) {
             role: Role::Employee,
             site_id: Some(s.id),
         }]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPool) {
+    let (k, b) = keys();
+    let own_time = NaiveTime::from_hms_opt(9, 15, 0);
+    let plain = site::create_site(&pool, &k, &site_input("School A"))
+        .await
+        .unwrap();
+    assert_eq!(plain.overrides(), SignalOverrides::default());
+    site::set_signals(
+        &pool,
+        plain.id,
+        SignalOverrides {
+            missing_start_off: false,
+            missing_start_after: own_time,
+            missing_stop_after_minutes: Some(600),
+        },
+    )
+    .await
+    .unwrap();
+    let own = site::get_site(&pool, &k, plain.id).await.unwrap().unwrap();
+    assert_eq!(own.missing_start_after, own_time);
+    assert_eq!(own.missing_stop_after_minutes, Some(600));
+    assert_eq!(
+        site::signal_overrides(&pool).await.unwrap()[&plain.id],
+        own.overrides()
+    );
+    // A school may switch the start signal off, but not be off and have a time as well.
+    site::set_signals(
+        &pool,
+        plain.id,
+        SignalOverrides {
+            missing_start_off: true,
+            ..SignalOverrides::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        site::get_site(&pool, &k, plain.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .missing_start_off
+    );
+    assert!(
+        site::set_signals(
+            &pool,
+            plain.id,
+            SignalOverrides {
+                missing_start_off: true,
+                missing_start_after: own_time,
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .is_err()
+    );
+    // A time with seconds, or a stop time out of range, is refused by the database.
+    assert!(
+        site::set_signals(
+            &pool,
+            plain.id,
+            SignalOverrides {
+                missing_start_after: NaiveTime::from_hms_opt(9, 15, 30),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        site::set_signals(
+            &pool,
+            plain.id,
+            SignalOverrides {
+                missing_stop_after_minutes: Some(0),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .is_err()
+    );
+    // Clearing both overrides returns to the organisation's values.
+    site::set_signals(&pool, plain.id, SignalOverrides::default())
+        .await
+        .unwrap();
+    let cleared = site::get_site(&pool, &k, plain.id).await.unwrap().unwrap();
+    assert_eq!(cleared.overrides(), SignalOverrides::default());
+    assert!(matches!(
+        site::set_signals(&pool, Uuid::new_v4(), SignalOverrides::default())
+            .await
+            .unwrap_err(),
+        super::RepoError::NotFound
+    ));
+    // Plain id reads.
+    let ids = site::active_ids(&pool).await.unwrap();
+    assert_eq!(ids, vec![plain.id]);
+    let other = person::create_person(&pool, &k, &b, "Bob Employee", None)
+        .await
+        .unwrap()
+        .id;
+    role::assign(&pool, other, Role::Employee, Some(plain.id), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        person::ids_for_sites(&pool, &[plain.id]).await.unwrap(),
+        vec![other]
+    );
+    assert!(person::ids_for_sites(&pool, &[]).await.unwrap().is_empty());
+    let created = person::created_at(&pool, &[other, Uuid::new_v4()])
+        .await
+        .unwrap();
+    assert!(created.contains_key(&other) && created.len() == 1);
+    // The organisation's stop time is saved inside a transaction like its audit row.
+    let mut tx = pool.begin().await.unwrap();
+    settings::update_signals(
+        &mut *tx,
+        &SignalSettings {
+            missing_start_after: None,
+            missing_stop_after_minutes: 90,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        settings::get_settings(&pool).await.unwrap().signals,
+        SignalSettings {
+            missing_start_after: None,
+            missing_stop_after_minutes: 90,
+        }
     );
 }
 

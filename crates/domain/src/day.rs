@@ -67,6 +67,8 @@ pub enum Anomaly {
 pub struct DaySummary {
     pub first_start: Option<DateTime<Utc>>,
     pub last_stop: Option<DateTime<Utc>>,
+    /// The start of the interval that is still open, if any.
+    pub open_since: Option<DateTime<Utc>>,
     pub gross_minutes: u32,
     pub break_minutes: u32,
     pub net_minutes: u32,
@@ -132,6 +134,7 @@ pub fn summarize_day(
     DaySummary {
         first_start,
         last_stop,
+        open_since,
         gross_minutes,
         break_minutes,
         net_minutes: gross_minutes - break_minutes,
@@ -273,6 +276,22 @@ mod tests {
         assert!(s.open);
         assert_eq!(s.gross_minutes, 120);
         assert_eq!(s.last_stop, Some(t(9, 0)));
+    }
+
+    #[test]
+    fn open_since_is_the_start_that_is_still_open() {
+        assert_eq!(summarize_day(&[], &RULE, t(20, 0), true).open_since, None);
+        assert_eq!(
+            summarize_day(&[start(8, 0), stop(12, 0)], &RULE, t(20, 0), true).open_since,
+            None
+        );
+        let ev = [start(8, 0), stop(9, 0), start(10, 0), start(10, 5)];
+        let s = summarize_day(&ev, &RULE, t(11, 0), false);
+        assert_eq!(s.open_since, Some(t(10, 0)), "the second start is ignored");
+        assert_eq!(
+            summarize_day(&[start(8, 0)], &RULE, t(20, 0), true).open_since,
+            Some(t(8, 0))
+        );
     }
 
     #[test]

@@ -199,6 +199,37 @@ pub async fn is_active<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<bool> {
     Ok(active.unwrap_or(false))
 }
 
+/// When each of the given people was created (absent people are not in the map), without
+/// decrypting anything. The person, not a role row: moving someone to another school replaces
+/// the role rows, not the person.
+pub async fn created_at(
+    pool: &PgPool,
+    person_ids: &[Uuid],
+) -> Result<HashMap<Uuid, DateTime<Utc>>> {
+    Ok(
+        sqlx::query_as("SELECT id, created_at FROM person WHERE id = ANY($1)")
+            .bind(person_ids)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// The ids of the active employees of any of `site_ids`, without decrypting anything.
+pub async fn ids_for_sites(pool: &PgPool, site_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if site_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT p.id FROM person p WHERE p.active AND p.id IN \
+         (SELECT person_id FROM role_assignment WHERE role = 'employee' AND site_id = ANY($1))",
+    )
+    .bind(site_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Employees of any of `site_ids`, sorted by name.
 pub async fn list_people_for_sites(
     pool: &PgPool,

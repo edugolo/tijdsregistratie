@@ -22,6 +22,7 @@ mod messages;
 pub mod people;
 mod profiles;
 pub mod settings;
+pub mod signals;
 pub mod sites;
 pub(crate) mod timing;
 pub mod today;

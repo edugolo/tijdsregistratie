@@ -13,7 +13,8 @@ use super::timing::sleep_ms;
 pub const SKELETON_DELAY_MS: i32 = 300;
 
 /// The latest successful result of a server call. A refresh keeps the previous value until the
-/// new one arrives; signed-out people are sent to sign-in.
+/// new one arrives. Made by [`use_loaded`], which sends a signed-out person to sign-in, or by
+/// [`use_loaded_quiet`], which never navigates.
 pub struct Loaded<T: 'static> {
     data: Signal<Option<T>>,
     failed: Signal<bool>,
@@ -33,7 +34,8 @@ impl<T: Clone + 'static> Loaded<T> {
         self.data.read().clone()
     }
 
-    /// The last call failed (other than by a lost session).
+    /// The last call failed. With [`use_loaded`] a lost session (401, 403) navigates instead of
+    /// setting this; with [`use_loaded_quiet`] every failure, 401 and 403 included, only sets this.
     pub fn failed(&self) -> bool {
         *self.failed.read()
     }
@@ -45,8 +47,29 @@ impl<T: Clone + 'static> Loaded<T> {
 }
 
 /// Runs `fetch` on mount and again whenever a signal it reads changes or [`Loaded::reload`] is
-/// called.
-pub fn use_loaded<T, F, Fut>(mut fetch: F) -> Loaded<T>
+/// called. A lost session (401, 403) sends the person to sign-in.
+pub fn use_loaded<T, F, Fut>(fetch: F) -> Loaded<T>
+where
+    T: 'static,
+    F: FnMut() -> Fut + 'static,
+    Fut: Future<Output = Result<T, ServerFnError>> + 'static,
+{
+    use_loaded_with(fetch, true)
+}
+
+/// Like [`use_loaded`], but a failure never navigates away: the previous value stays and
+/// [`Loaded::failed`] is set. For decoration such as a badge, where the page itself decides
+/// what a lost session means.
+pub fn use_loaded_quiet<T, F, Fut>(fetch: F) -> Loaded<T>
+where
+    T: 'static,
+    F: FnMut() -> Fut + 'static,
+    Fut: Future<Output = Result<T, ServerFnError>> + 'static,
+{
+    use_loaded_with(fetch, false)
+}
+
+fn use_loaded_with<T, F, Fut>(mut fetch: F, leave_on_auth_error: bool) -> Loaded<T>
 where
     T: 'static,
     F: FnMut() -> Fut + 'static,
@@ -62,7 +85,7 @@ where
                     data.set(Some(value));
                     failed.set(false);
                 }
-                Err(e) if is_auth_error(&e) => {
+                Err(e) if leave_on_auth_error && is_auth_error(&e) => {
                     navigator().replace(SIGN_IN);
                 }
                 Err(_) => failed.set(true),

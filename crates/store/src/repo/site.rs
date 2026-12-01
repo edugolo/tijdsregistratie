@@ -1,10 +1,11 @@
 //! Sites. Location and configuration are plaintext (needed for the zone check); the address is encrypted.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use crypto::DataKeys;
-use domain::{GeoPoint, SiteZone};
+use domain::{GeoPoint, SignalOverrides, SiteZone};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -56,6 +57,23 @@ pub struct Site {
     pub created_at: DateTime<Utc>,
     /// Payroll cost centre (organisation configuration, not personal data).
     pub cost_centre: Option<String>,
+    /// Overrides of the organisation's signal settings; `None` means "as the organisation".
+    pub missing_start_off: bool,
+    pub missing_start_after: Option<NaiveTime>,
+    pub missing_stop_after_minutes: Option<i32>,
+}
+
+impl Site {
+    /// The school's signal overrides as the domain decides about them.
+    pub fn overrides(&self) -> SignalOverrides {
+        SignalOverrides {
+            missing_start_off: self.missing_start_off,
+            missing_start_after: self.missing_start_after,
+            missing_stop_after_minutes: self
+                .missing_stop_after_minutes
+                .and_then(|m| u32::try_from(m).ok()),
+        }
+    }
 }
 
 /// Editable fields of a site.
@@ -86,6 +104,9 @@ struct SiteRow {
     active: bool,
     created_at: DateTime<Utc>,
     cost_centre: Option<String>,
+    missing_start_after: Option<NaiveTime>,
+    missing_start_off: bool,
+    missing_stop_after_minutes: Option<i32>,
 }
 
 impl SiteRow {
@@ -108,13 +129,16 @@ impl SiteRow {
             active: self.active,
             created_at: self.created_at,
             cost_centre: self.cost_centre,
+            missing_start_after: self.missing_start_after,
+            missing_start_off: self.missing_start_off,
+            missing_stop_after_minutes: self.missing_stop_after_minutes,
         })
     }
 }
 
 macro_rules! site_columns {
     () => {
-        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre"
+        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre, missing_start_after, missing_start_off, missing_stop_after_minutes"
     };
 }
 
@@ -231,6 +255,67 @@ pub async fn list_sites(pool: &PgPool, keys: &DataKeys, active_only: bool) -> Re
     .into_iter()
     .map(|r| r.decrypt(keys))
     .collect()
+}
+
+/// The signal overrides of every school, by id. A plain read: no address is decrypted.
+pub async fn signal_overrides(pool: &PgPool) -> Result<HashMap<Uuid, SignalOverrides>> {
+    let rows: Vec<(Uuid, Option<NaiveTime>, bool, Option<i32>)> = sqlx::query_as(
+        "SELECT id, missing_start_after, missing_start_off, missing_stop_after_minutes FROM site",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, start, off, stop)| {
+            (
+                id,
+                SignalOverrides {
+                    missing_start_off: off,
+                    missing_start_after: start,
+                    missing_stop_after_minutes: stop.and_then(|m| u32::try_from(m).ok()),
+                },
+            )
+        })
+        .collect())
+}
+
+/// The ids of the active schools, without decrypting anything.
+pub async fn active_ids(pool: &PgPool) -> Result<Vec<Uuid>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM site WHERE active ORDER BY id")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+/// Sets or clears the signal overrides of a school; the database refuses a school that is off
+/// and has a time as well. Fails with [`RepoError::NotFound`] if the site does not exist. Takes a
+/// pool or a transaction.
+pub async fn set_signals<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    overrides: SignalOverrides,
+) -> Result<()> {
+    let done = sqlx::query(
+        "UPDATE site SET missing_start_after = $2, missing_start_off = $3, \
+         missing_stop_after_minutes = $4 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(overrides.missing_start_after)
+    .bind(overrides.missing_start_off)
+    .bind(
+        overrides
+            .missing_stop_after_minutes
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| RepoError::InvalidValue("missing_stop_after_minutes"))?,
+    )
+    .execute(db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(RepoError::NotFound);
+    }
+    Ok(())
 }
 
 /// The zone of the site, or `None` if it has no coordinates yet.
