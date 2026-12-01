@@ -490,5 +490,6 @@ problem is now configurable, and the app draws attention to it.
   roadmap), so a day off with contract time shows as "Geen start" until the contract or the day is
   corrected. A night shift that crosses midnight is flagged by the earlier-day rule (the previous
   day's start is still open), not by the minutes setting. Nobody gets a missing start from before
-  their earliest role at a school.
+  the person was created (`person.created_at`; moving someone to another school does not change
+  that).
 - No push or e-mail (roadmap); the API gets nothing new.
