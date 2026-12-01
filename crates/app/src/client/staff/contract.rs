@@ -75,19 +75,60 @@ fn option_label(t: &ContractTypeDto) -> String {
     }
 }
 
-/// `can_set_type` is false for HR on a person they may not change: the select is shown, but off.
+/// The type select shows `shown`; `saved` is what the server has. They differ only while a
+/// choice is being saved: a refused one puts the select back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TypeChoice {
+    saved: Option<Uuid>,
+    shown: Option<Uuid>,
+}
+
+impl TypeChoice {
+    fn new(saved: Option<Uuid>) -> Self {
+        Self {
+            saved,
+            shown: saved,
+        }
+    }
+
+    /// A pick in the select: true when it differs from the saved type and must be saved.
+    fn pick(&mut self, picked: Option<Uuid>) -> bool {
+        self.shown = picked;
+        picked != self.saved
+    }
+
+    /// The choice was saved.
+    fn saved_ok(&mut self) {
+        self.saved = self.shown;
+    }
+
+    /// The choice was refused: the select goes back to the saved type.
+    fn refused(&mut self) {
+        self.shown = self.saved;
+    }
+}
+
+/// `can_manage` is false for HR on a person they may not change: the whole block is shown, but
+/// off (the server refuses the change anyway). The minutes and the payroll number do not
+/// depend on the list of types: when that list fails to load, only the select shows the error.
 #[component]
-pub fn ContractSection(person_id: Uuid, can_set_type: bool) -> Element {
+pub fn ContractSection(person_id: Uuid, can_manage: bool) -> Element {
     let loaded = use_loaded(move || person_contract(person_id));
     let types = use_loaded(contract_types);
     rsx! {
         section { class: "st-panel-section st-stretch",
             h3 { {fl!(LANGUAGE_LOADER, "contract-title")} }
-            match (loaded.get(), types.get()) {
-                (Some(contract), Some(types)) => rsx! {
-                    ContractForm { person_id, contract, types, can_set_type }
+            match loaded.get() {
+                Some(contract) => rsx! {
+                    ContractForm {
+                        person_id,
+                        contract,
+                        types: types.get(),
+                        types_failed: types.failed(),
+                        can_manage,
+                    }
                 },
-                _ if loaded.failed() || types.failed() => rsx! {
+                _ if loaded.failed() => rsx! {
                     p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} }
                 },
                 _ => rsx! { Skeleton { rows: 3 } },
@@ -96,16 +137,22 @@ pub fn ContractSection(person_id: Uuid, can_set_type: bool) -> Element {
     }
 }
 
+/// `types` is `None` while the list loads or when loading it failed (`types_failed`).
 #[component]
 fn ContractForm(
     person_id: Uuid,
     contract: ContractDto,
-    types: Vec<ContractTypeDto>,
-    can_set_type: bool,
+    types: Option<Vec<ContractTypeDto>>,
+    types_failed: bool,
+    can_manage: bool,
 ) -> Element {
     let week = contract.minutes_per_weekday;
-    let current = contract.contract_type_id;
-    let options = options(&types, current);
+    // The select follows this state, not its own last pick: a refused choice puts it back.
+    let mut choice = use_signal(|| TypeChoice::new(contract.contract_type_id));
+    let options = types
+        .as_deref()
+        .map(|t| options(t, choice.read().saved))
+        .unwrap_or_default();
     let mut texts = use_signal(|| week.map(format_hhmm));
     let mut payroll = use_signal(|| contract.payroll_number.clone().unwrap_or_default());
     let mut revealed = use_signal(|| false);
@@ -117,37 +164,58 @@ fn ContractForm(
     rsx! {
         ErrorNotice { message }
         div { class: "st-form",
-            Field {
-                control_id: "contract-type",
-                label: fl!(LANGUAGE_LOADER, "contract-type-label"),
-                select {
-                    id: "contract-type",
-                    class: "st-input",
-                    disabled: !can_set_type,
-                    onchange: move |e| {
-                        // Chosen and saved at once, like the role and the schools above.
-                        let picked = Uuid::parse_str(&e.value()).ok();
-                        saved.set(None);
-                        if picked == current {
-                            return;
-                        }
-                        spawn(async move {
-                            match set_person_contract_type(person_id, picked).await {
-                                Ok(()) => saved.set(Some("type")),
-                                Err(e) => report_error(&e, message),
+            match (types.as_deref(), types_failed) {
+                (Some(_), _) => rsx! {
+                    Field {
+                        control_id: "contract-type",
+                        label: fl!(LANGUAGE_LOADER, "contract-type-label"),
+                        select {
+                            id: "contract-type",
+                            class: "st-input",
+                            disabled: !can_manage,
+                            onchange: move |e| {
+                                // Chosen and saved at once, like the role and the schools above.
+                                let picked = Uuid::parse_str(&e.value()).ok();
+                                saved.set(None);
+                                if !choice.write().pick(picked) {
+                                    return;
+                                }
+                                spawn(async move {
+                                    match set_person_contract_type(person_id, picked).await {
+                                        Ok(()) => {
+                                            choice.write().saved_ok();
+                                            saved.set(Some("type"));
+                                        }
+                                        Err(e) => {
+                                            choice.write().refused();
+                                            report_error(&e, message);
+                                        }
+                                    }
+                                });
+                            },
+                            option {
+                                value: "",
+                                selected: choice.read().shown.is_none(),
+                                {fl!(LANGUAGE_LOADER, "contract-type-none")}
                             }
-                        });
-                    },
-                    option { value: "", selected: current.is_none(), {fl!(LANGUAGE_LOADER, "contract-type-none")} }
-                    for t in options.iter() {
-                        option {
-                            key: "{t.id}",
-                            value: "{t.id}",
-                            selected: current == Some(t.id),
-                            {option_label(t)}
+                            for t in options.iter() {
+                                option {
+                                    key: "{t.id}",
+                                    value: "{t.id}",
+                                    selected: choice.read().shown == Some(t.id),
+                                    {option_label(t)}
+                                }
+                            }
                         }
                     }
-                }
+                },
+                (_, true) => rsx! {
+                    p { class: "st-error", role: "alert",
+                        Icon { kind: IconKind::Alert, size: 14 }
+                        {fl!(LANGUAGE_LOADER, "contract-type-err-load")}
+                    }
+                },
+                _ => rsx! { Skeleton { rows: 1 } },
             }
             if saved() == Some("type") {
                 span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
@@ -183,6 +251,7 @@ fn ContractForm(
                             inputmode: "numeric",
                             autocomplete: "off",
                             placeholder: "0:00",
+                            disabled: !can_manage,
                             aria_invalid: week_problem() && parse_hhmm(&texts.read()[index]).is_none() && !texts.read()[index].trim().is_empty(),
                             value: "{texts.read()[index]}",
                             oninput: move |e| texts.write()[index] = e.value(),
@@ -200,7 +269,7 @@ fn ContractForm(
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "contract-total", time = format_duration(total))} }
             }
             div { class: "st-inline",
-                button { class: "st-btn st-btn-tonal", r#type: "submit", {fl!(LANGUAGE_LOADER, "contract-save")} }
+                button { class: "st-btn st-btn-tonal", r#type: "submit", disabled: !can_manage, {fl!(LANGUAGE_LOADER, "contract-save")} }
                 if saved() == Some("contract") {
                     span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
                 }
@@ -239,6 +308,7 @@ fn ContractForm(
                         r#type: if revealed() { "text" } else { "password" },
                         autocomplete: "off",
                         spellcheck: "false",
+                        disabled: !can_manage,
                         aria_invalid: payroll_problem().is_some(),
                         aria_describedby: payroll_problem().is_some().then(|| error_id("payroll-number")),
                         value: "{payroll}",
@@ -262,7 +332,7 @@ fn ContractForm(
                 }
             }
             div { class: "st-inline",
-                button { class: "st-btn st-btn-tonal", r#type: "submit", {fl!(LANGUAGE_LOADER, "contract-payroll-save")} }
+                button { class: "st-btn st-btn-tonal", r#type: "submit", disabled: !can_manage, {fl!(LANGUAGE_LOADER, "contract-payroll-save")} }
                 if saved() == Some("payroll") {
                     span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
                 }
@@ -322,6 +392,37 @@ mod tests {
         assert_eq!(names(Some(gone)), ["Aan", "Weg"]);
         assert_eq!(option_label(&all[0]), "Aan");
         assert_eq!(option_label(&all[1]), "Uit (uitgeschakeld)");
+    }
+
+    #[test]
+    fn the_select_follows_the_saved_type_not_its_own_last_pick() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut choice = TypeChoice::new(Some(a));
+        assert_eq!((choice.saved, choice.shown), (Some(a), Some(a)));
+        // Picking what is saved already saves nothing.
+        assert!(!choice.pick(Some(a)));
+        assert_eq!(choice.shown, Some(a));
+        // Change, then change back: both are saved.
+        assert!(choice.pick(Some(b)));
+        choice.saved_ok();
+        assert_eq!((choice.saved, choice.shown), (Some(b), Some(b)));
+        assert!(choice.pick(Some(a)));
+        choice.saved_ok();
+        assert_eq!(choice.saved, Some(a));
+        // A refused choice puts the select back; choosing it again saves again.
+        assert!(choice.pick(Some(c)));
+        choice.refused();
+        assert_eq!((choice.saved, choice.shown), (Some(a), Some(a)));
+        assert!(choice.pick(Some(c)));
+        choice.saved_ok();
+        // Clearing is a choice too.
+        assert!(choice.pick(None));
+        choice.saved_ok();
+        assert_eq!(choice.saved, None);
+        assert!(!choice.pick(None));
+        let mut none = TypeChoice::new(None);
+        assert!(!none.pick(None));
+        assert!(none.pick(Some(a)));
     }
 
     #[test]

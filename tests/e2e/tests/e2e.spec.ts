@@ -618,6 +618,19 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
     'Contractueel',
   );
+  // Changing it back saves too: the select follows the saved type, not its own last pick.
+  await panel.getByLabel('Soort contract').selectOption({ label: 'Geen' });
+  await expect(panel.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText('Geen');
+  await panel.getByLabel('Soort contract').selectOption({ label: 'Contractueel' });
+  await expect(panel.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
+    'Contractueel',
+  );
 });
 
 /** Yesterday in the organisation time zone as `<input type="date">` writes it. */

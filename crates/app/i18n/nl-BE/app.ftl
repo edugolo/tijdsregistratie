@@ -625,6 +625,7 @@ contract-type-inactive = Uitgeschakeld
 contract-type-err-code = Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens, die begint met een letter of cijfer.
 contract-type-err-name = Vul een naam in van hoogstens 60 tekens, zonder speciale tekens.
 contract-type-err-taken = Deze code bestaat al.
+contract-type-err-load = Het lukt niet om de contracttypes te laden. Probeer het opnieuw.
 contract-type-label = Soort contract
 contract-type-none = Geen
 contract-type-inactive-option = { $name } (uitgeschakeld)
