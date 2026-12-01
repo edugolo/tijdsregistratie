@@ -10,6 +10,7 @@ use crypto::{BlindIndexKey, DataKeys};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use store::repo::api_key::{ApiKey, ApiScope};
+use store::repo::contract_type;
 use store::repo::role::{self, Role};
 use store::repo::{RepoError, audit, person, site};
 use uuid::Uuid;
@@ -40,6 +41,9 @@ pub struct PersonDto {
     pub sites: Vec<Uuid>,
     /// Whether the person has a registered device (passkey) to clock with.
     pub device_linked: bool,
+    /// Code of the person's contract type (lastenboek 6.7), `null` without one. The code stays
+    /// when the type is deactivated.
+    pub contract_type: Option<String>,
 }
 
 /// List people.
@@ -121,6 +125,7 @@ async fn dtos(
     .map_err(store::repo::RepoError::from)?
     .into_iter()
     .collect();
+    let contract_types = contract_type::codes_for(pool, &ids).await?;
 
     let mut roles: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut person_sites: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
@@ -145,6 +150,7 @@ async fn dtos(
             roles: roles.remove(&p.id).unwrap_or_default(),
             sites: person_sites.remove(&p.id).unwrap_or_default(),
             device_linked: linked.contains(&p.id),
+            contract_type: contract_types.get(&p.id).cloned(),
             id: p.id,
             name: p.display_name,
             active: p.active,
