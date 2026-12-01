@@ -753,6 +753,11 @@ pub async fn correct(
     let (target, kind, corrected_ts, voids_event, field) = match change {
         CorrectionChangeDto::Replace { event_id, new_time } => {
             let e = effective(event_id)?;
+            // The time the event already has (as far as the client can see it) changes nothing:
+            // refuse it like any other impossible time.
+            if new_time == ms(e.event.at) {
+                return Err(HoursError::Invalid("time"));
+            }
             (
                 target_of(event_id),
                 e.event.kind,
@@ -1829,6 +1834,100 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn correct_refuses_a_replacement_that_changes_nothing(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (start, _) = eva_monday(&pool, &k, &s).await;
+        let before = audit_count(&pool).await;
+        let replace = |event_id, t: DateTime<Utc>| CorrectionChangeDto::Replace {
+            event_id,
+            new_time: t.timestamp_millis(),
+        };
+        // The time the event was recorded with.
+        let r = correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            replace(start, at(2, 7, 0)),
+            REASON,
+            now(),
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), HoursError::Invalid("time"));
+        // The time an earlier replacement set.
+        correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            replace(start, at(2, 7, 5)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let r = correct(
+            &e,
+            &s.hr,
+            s.emp_a,
+            d(2),
+            replace(start, at(2, 7, 5)),
+            REASON,
+            now(),
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), HoursError::Invalid("time"));
+        // The time an addition was added with.
+        let det = correct(
+            &e,
+            &s.hr,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Add {
+                kind: EventKind::Stop,
+                time: at(2, 16, 0).timestamp_millis(),
+            },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let added = det.corrections.last().unwrap().id;
+        let r = correct(
+            &e,
+            &s.admin,
+            s.emp_a,
+            d(2),
+            replace(added, at(2, 16, 0)),
+            REASON,
+            now(),
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), HoursError::Invalid("time"));
+        // Only the two real changes were written, each with its audit row.
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM correction")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(audit_count(&pool).await, before + 2);
+        // A different time still goes through.
+        correct(
+            &e,
+            &s.admin,
+            s.emp_a,
+            d(2),
+            replace(added, at(2, 16, 5)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn correct_scope_matrix(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
@@ -1845,8 +1944,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
-        for who in [&s.mgr_a, &s.hr, &s.admin] {
-            correct(&e, who, s.emp_a, d(2), change.clone(), REASON, now())
+        // Each scope moves the start once: a second replacement to the same time changes nothing
+        // and is refused.
+        for (who, t) in [
+            (&s.mgr_a, at(2, 7, 5)),
+            (&s.hr, at(2, 7, 10)),
+            (&s.admin, at(2, 7, 15)),
+        ] {
+            let change = CorrectionChangeDto::Replace {
+                event_id: start,
+                new_time: t.timestamp_millis(),
+            };
+            correct(&e, who, s.emp_a, d(2), change, REASON, now())
                 .await
                 .unwrap();
         }

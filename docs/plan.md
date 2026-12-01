@@ -229,9 +229,10 @@ Encrypted columns marked 🔒.
   event, voids it, or (no target) adds a missing event; an addition can itself be replaced or voided
   through `target_correction_id`. The latest correction per target wins; `time_event` is never touched.
   A correction keeps its target on the same local day. Audit rows never contain the reason.
-  The day detail also says what each replacement replaced (`previous_at`: the time its target had
-  just before, as recorded, set by an earlier correction or added with) and shows the recorded time
-  of a moved event next to its effective time (`original_at`); both come from
+  A replacement to the time its target already has changes nothing and is refused as an invalid
+  time. The day detail also says what each replacement replaced (`previous_at`: the time its target
+  had just before, as recorded, set by an earlier correction or added with) and shows the recorded
+  time of a moved event next to its effective time (`original_at`); both come from
   `domain::correction_history`, which walks the corrections of a day in the order they win.
 - `period_validation` — id, site_id, period_start, period_end (inclusive), validated_by, validated_at,
   reopened_by, reopened_at. Rows are never deleted; reopening only fills the `reopened_*` columns
