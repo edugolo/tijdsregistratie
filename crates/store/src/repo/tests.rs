@@ -83,6 +83,31 @@ async fn raw_row_contains_no_plaintext_name(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn display_names_cover_the_given_ids_only(pool: PgPool) {
+    let (k, b) = keys();
+    let a = person::create_person(&pool, &k, &b, "Jan Peeters", None)
+        .await
+        .unwrap();
+    let c = person::create_person(&pool, &k, &b, "Mia Maes", None)
+        .await
+        .unwrap();
+    assert!(
+        person::display_names(&pool, &k, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let names = person::display_names(&pool, &k, &[a.id, c.id, Uuid::new_v4()])
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 2);
+    assert_eq!(
+        (names[&a.id].as_str(), names[&c.id].as_str()),
+        ("Jan Peeters", "Mia Maes")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn name_index_is_normalised(pool: PgPool) {
     let (k, b) = keys();
     let a = person::create_person(&pool, &k, &b, "  Jan  Peeters", None)
@@ -229,6 +254,45 @@ async fn site_crud_and_zone(pool: PgPool) {
     no_geo.lng = None;
     let n = site::create_site(&pool, &k, &no_geo).await.unwrap();
     assert!(site::to_zone(&n).is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_employee_and_manager_are_swapped_at_a_site(pool: PgPool) {
+    let (k, b) = keys();
+    let s = site::create_site(&pool, &k, &site_input("A"))
+        .await
+        .unwrap();
+    let p = person::create_person(&pool, &k, &b, "Eva Employee", None)
+        .await
+        .unwrap();
+    role::assign(&pool, p.id, Role::Employee, Some(s.id), None)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    for (from, to) in [
+        (Role::Employee, Role::Hr),
+        (Role::Employee, Role::Admin),
+        (Role::Hr, Role::Manager),
+        (Role::Admin, Role::Employee),
+        (Role::Manager, Role::Manager),
+    ] {
+        assert!(
+            matches!(
+                role::swap_role_at_site(&mut conn, p.id, s.id, from, to, None).await,
+                Err(super::RepoError::InvalidArgument(_))
+            ),
+            "{from:?} into {to:?} is refused"
+        );
+    }
+    drop(conn);
+    // Nothing changed.
+    assert_eq!(
+        role::roles_of(&pool, p.id).await.unwrap(),
+        vec![role::RoleAssignment {
+            role: Role::Employee,
+            site_id: Some(s.id),
+        }]
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]

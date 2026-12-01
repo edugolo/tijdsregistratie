@@ -13,7 +13,7 @@ use super::profiles::ProfilesSection;
 use super::sites::{SaveRequest, SitesPage};
 use super::timing::{date_label, time_label};
 use crate::api::hours::set_site_cost_centre;
-use crate::api::setup::{LocationPurgeStatus, location_purge_status};
+use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_status};
 use crate::api::staff::{list_sites, save_site, set_site_active};
 use crate::client::components::AppearancePicker;
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -114,7 +114,8 @@ pub fn StaffSettingsPage() -> Element {
     }
 }
 
-/// One line under the organisation form: when coordinates and clock notes were last removed.
+/// One line under the organisation form: when coordinates, clock notes and message texts were
+/// last removed.
 #[component]
 fn LocationPurgeLine() -> Element {
     let status = use_loaded(location_purge_status);
@@ -126,16 +127,22 @@ fn LocationPurgeLine() -> Element {
 
 fn purge_line(status: &LocationPurgeStatus) -> String {
     match &status.last {
-        Some(last) => fl!(
-            LANGUAGE_LOADER,
-            "location-purge-last",
-            date = date_label(last.at_ms),
-            time = time_label(last.at_ms),
-            count = last.locations,
-            notes = last.notes
-        ),
+        Some(last) => purge_text(&date_label(last.at_ms), &time_label(last.at_ms), last),
         None => fl!(LANGUAGE_LOADER, "location-purge-never"),
     }
+}
+
+/// What the last run removed; `date` and `time` are preformatted in the organisation time zone.
+fn purge_text(date: &str, time: &str, last: &LastLocationPurge) -> String {
+    fl!(
+        LANGUAGE_LOADER,
+        "location-purge-last",
+        date = date,
+        time = time,
+        count = last.locations,
+        notes = last.notes,
+        messages = last.messages
+    )
 }
 
 #[component]
@@ -217,5 +224,27 @@ mod tests {
             vec![Section::Appearance, Section::Devices]
         );
         assert_eq!(Section::available(false, false), vec![Section::Devices]);
+    }
+
+    fn line(locations: i64, notes: i64, messages: i64) -> String {
+        purge_text(
+            "di 2 dec",
+            "04:00",
+            &LastLocationPurge {
+                at_ms: 0,
+                locations,
+                notes,
+                messages,
+            },
+        )
+    }
+
+    #[test]
+    fn the_purge_line_also_counts_the_removed_message_texts() {
+        assert_eq!(
+            line(12, 1, 3),
+            "Laatst opgeruimd op di 2 dec om 04:00: 12 locaties, 1 toelichting en 3 berichten."
+        );
+        assert!(line(1, 2, 1).ends_with(": 1 locatie, 2 toelichtingen en 1 bericht."));
     }
 }

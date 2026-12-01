@@ -3,6 +3,7 @@
 use chrono::{DateTime, Timelike, Utc};
 use dioxus::prelude::ServerFnError;
 use domain::{EventKind, ZoneStatus};
+use uuid::Uuid;
 
 use super::env::PasskeyError;
 use crate::api::auth::Me;
@@ -185,6 +186,46 @@ pub fn code_error_message(error: &ServerFnError) -> String {
             fl!(LANGUAGE_LOADER, "enroll-code-invalid")
         }
         _ => fl!(LANGUAGE_LOADER, "error-generic"),
+    }
+}
+
+/// The most unread message cards one day screen shows.
+pub const MESSAGES_SHOWN: usize = 3;
+
+/// The message cards of a day screen and the line above them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cards<T> {
+    /// The oldest unread messages, at most [`MESSAGES_SHOWN`].
+    pub shown: Vec<T>,
+    /// How many new messages there are in total, only when more than [`MESSAGES_SHOWN`] wait.
+    pub more: Option<usize>,
+}
+
+/// Which unread messages the day screens show as cards, and whether the line "Je hebt N nieuwe
+/// berichten" is needed above them. The inbox comes oldest first.
+pub fn message_cards<T: Clone>(unread: &[T]) -> Cards<T> {
+    let (shown, waiting) = unread.split_at(unread.len().min(MESSAGES_SHOWN));
+    Cards {
+        shown: shown.to_vec(),
+        more: (!waiting.is_empty()).then_some(unread.len()),
+    }
+}
+
+/// The unread message whose card takes the place of `read` once that card is gone: the one at
+/// the same position among the cards shown (a fourth message steps forward). Was `read` the
+/// last card shown while cards remain, then the one before it: the focus stays on a card instead
+/// of jumping to START or STOP. `None` when no card remains or `read` is not among those shown.
+pub fn card_after_read(unread: &[Uuid], read: Uuid) -> Option<Uuid> {
+    let shown = message_cards(unread).shown;
+    let position = shown.iter().position(|id| *id == read)?;
+    let remaining: Vec<Uuid> = unread.iter().copied().filter(|id| *id != read).collect();
+    let after = message_cards(&remaining).shown;
+    match after.get(position) {
+        Some(next) => Some(*next),
+        None => position
+            .checked_sub(1)
+            .and_then(|before| after.get(before))
+            .copied(),
     }
 }
 
@@ -508,5 +549,49 @@ mod tests {
         assert!(!refusal_needs_message(EventKind::Start, EventKind::Stop));
         // Blocked start: START is still next.
         assert!(refusal_needs_message(EventKind::Start, EventKind::Start));
+    }
+
+    #[test]
+    fn up_to_three_message_cards_show_without_a_count_line() {
+        let cards = message_cards(&["a", "b", "c"]);
+        assert_eq!(cards.shown, ["a", "b", "c"]);
+        assert_eq!(cards.more, None);
+        assert!(message_cards::<&str>(&[]).shown.is_empty());
+        assert_eq!(
+            message_cards(&["a"]).shown,
+            ["a"],
+            "the oldest come first, in the order of the inbox"
+        );
+    }
+
+    #[test]
+    fn more_than_three_messages_show_three_cards_and_the_total() {
+        let cards = message_cards(&["a", "b", "c", "d", "e"]);
+        assert_eq!(cards.shown, ["a", "b", "c"]);
+        assert_eq!(cards.more, Some(5));
+        // One read: the next card takes its place and the line counts what is left.
+        let cards = message_cards(&["b", "c", "d", "e"]);
+        assert_eq!(cards.shown, ["b", "c", "d"]);
+        assert_eq!(cards.more, Some(4));
+        // Down to three: the line goes.
+        let cards = message_cards(&["c", "d", "e"]);
+        assert_eq!(cards.more, None);
+    }
+
+    #[test]
+    fn the_next_card_takes_the_place_of_a_read_one() {
+        let ids: Vec<Uuid> = (1..=5).map(Uuid::from_u128).collect();
+        assert_eq!(card_after_read(&ids, ids[0]), Some(ids[1]));
+        assert_eq!(card_after_read(&ids, ids[1]), Some(ids[2]));
+        // The fourth, so far hidden behind the three cards, steps forward.
+        assert_eq!(card_after_read(&ids, ids[2]), Some(ids[3]));
+        // The last of the cards shown: the card before it, so the focus stays on a card and
+        // does not jump to START or STOP.
+        assert_eq!(card_after_read(&ids[..3], ids[2]), Some(ids[1]));
+        assert_eq!(card_after_read(&ids[..2], ids[1]), Some(ids[0]));
+        // Nothing else is shown.
+        assert_eq!(card_after_read(&ids[..1], ids[0]), None);
+        // Or the message was never among the cards shown.
+        assert_eq!(card_after_read(&ids, Uuid::from_u128(99)), None);
     }
 }

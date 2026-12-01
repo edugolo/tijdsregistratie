@@ -2,6 +2,9 @@
 //! inert stand-ins, which are never reached because effects and event handlers only run in the
 //! browser.
 
+#[cfg(feature = "web")]
+use dioxus::prelude::*;
+
 use crate::api::clock::FixDto;
 
 /// Why a passkey ceremony did not complete.
@@ -44,6 +47,16 @@ mod imp {
         platform::is_ios_safari()
     }
 
+    /// Moves the focus to the first element that matches the CSS `selector`.
+    pub fn focus(selector: &str) {
+        platform::focus(selector);
+    }
+
+    /// Whether nothing has the focus, as after the element that had it was removed.
+    pub fn focus_is_lost() -> bool {
+        platform::focus_is_lost()
+    }
+
     pub fn can_prompt_install() -> bool {
         platform::can_prompt_install()
     }
@@ -81,6 +94,17 @@ mod imp {
 
     pub async fn location_granted() -> bool {
         geolocation::permission_granted().await
+    }
+
+    pub fn init_foreground_listener() {
+        platform::on_visible(|| {
+            let mut count = super::FOREGROUND.signal();
+            count += 1;
+        });
+    }
+
+    pub fn foreground() -> u32 {
+        super::FOREGROUND()
     }
 
     fn map_error(error: webauthn::WebauthnClientError) -> PasskeyError {
@@ -127,6 +151,12 @@ mod imp {
         false
     }
 
+    pub fn focus(_selector: &str) {}
+
+    pub fn focus_is_lost() -> bool {
+        false
+    }
+
     pub fn can_prompt_install() -> bool {
         false
     }
@@ -151,6 +181,12 @@ mod imp {
         false
     }
 
+    pub fn init_foreground_listener() {}
+
+    pub fn foreground() -> u32 {
+        0
+    }
+
     pub async fn create_passkey(
         _options: CreationChallengeResponse,
     ) -> Result<RegisterPublicKeyCredential, PasskeyError> {
@@ -163,5 +199,10 @@ mod imp {
         Err(PasskeyError::Unsupported)
     }
 }
+
+/// How often the app came back to the foreground since it started. Effects that read it run
+/// again every time, so they can reload what may have changed meanwhile.
+#[cfg(feature = "web")]
+static FOREGROUND: GlobalSignal<u32> = Signal::global(|| 0);
 
 pub use imp::*;

@@ -8,6 +8,7 @@ pub mod export;
 pub mod geocode;
 pub mod hours;
 pub mod location_purge;
+pub mod messages;
 pub mod passkey;
 pub mod session;
 pub mod setup;

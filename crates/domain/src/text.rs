@@ -1,10 +1,14 @@
-//! Free text typed by people: correction reasons and clock notes.
+//! Free text typed by people: correction reasons, clock notes and internal messages.
 
 use unicode_normalization::char::canonical_combining_class;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 pub const FREE_TEXT_MIN_CHARS: usize = 3;
 pub const FREE_TEXT_MAX_CHARS: usize = 500;
+/// The body of an internal message: at least one visible character and at most this many
+/// characters after trimming, with the same character rules as free text.
+const MESSAGE_MIN_CHARS: usize = 1;
+pub const MESSAGE_MAX_CHARS: usize = 1000;
 /// The most combining marks (`Mn`/`Me`) allowed on one base character.
 pub const FREE_TEXT_MAX_MARKS: usize = 4;
 
@@ -22,9 +26,11 @@ const VIRAMA_CLASS: u8 = 9;
 /// Why a free text was refused, so a client can tell the person what to change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreeTextError {
-    /// Fewer than [`FREE_TEXT_MIN_CHARS`] visible characters.
+    /// Fewer than the minimum number of visible characters: [`FREE_TEXT_MIN_CHARS`], or
+    /// [`MESSAGE_MIN_CHARS`] for a message.
     TooShort,
-    /// More than [`FREE_TEXT_MAX_CHARS`] characters in total.
+    /// More than the maximum number of characters in total: [`FREE_TEXT_MAX_CHARS`], or
+    /// [`MESSAGE_MAX_CHARS`] for a message.
     TooLong,
     /// An invisible, bidi or control character, or a misplaced joiner, selector, mark or tag.
     InvalidCharacters,
@@ -35,7 +41,8 @@ pub fn free_text(value: &str) -> Option<&str> {
     check_free_text(value).ok()
 }
 
-/// Checks a correction reason or clock note and returns it trimmed.
+/// Checks a correction reason or clock note (3 to [`FREE_TEXT_MAX_CHARS`] characters) and returns
+/// it trimmed.
 ///
 /// Surrounding whitespace (spaces, tabs, CR/LF, line and paragraph separators) is trimmed
 /// first. More than four bytes per allowed character is [`FreeTextError::TooLong`] before any
@@ -63,20 +70,30 @@ pub fn free_text(value: &str) -> Option<&str> {
 /// and [`FreeTextError::TooShort`] with fewer than [`FREE_TEXT_MIN_CHARS`] visible characters
 /// (letters, numbers, punctuation and symbols).
 pub fn check_free_text(value: &str) -> Result<&str, FreeTextError> {
+    check_text(value, FREE_TEXT_MIN_CHARS, FREE_TEXT_MAX_CHARS)
+}
+
+/// Checks the body of an internal message: the character rules of [`check_free_text`], but 1 to
+/// [`MESSAGE_MAX_CHARS`] characters after trimming. Returns it trimmed.
+pub fn check_message(value: &str) -> Result<&str, FreeTextError> {
+    check_text(value, MESSAGE_MIN_CHARS, MESSAGE_MAX_CHARS)
+}
+
+fn check_text(value: &str, min_visible: usize, max_chars: usize) -> Result<&str, FreeTextError> {
     let value = value.trim();
     // A char is at most four bytes, so this bounds the work below without changing the result
     // for any text that could be short enough.
-    if value.len() > 4 * FREE_TEXT_MAX_CHARS {
+    if value.len() > 4 * max_chars {
         return Err(FreeTextError::TooLong);
     }
     let chars: Vec<char> = value.chars().collect();
     if !chars_allowed(&chars) {
         return Err(FreeTextError::InvalidCharacters);
     }
-    if chars.len() > FREE_TEXT_MAX_CHARS {
+    if chars.len() > max_chars {
         return Err(FreeTextError::TooLong);
     }
-    if chars.iter().filter(|&&c| is_visible(c)).count() < FREE_TEXT_MIN_CHARS {
+    if chars.iter().filter(|&&c| is_visible(c)).count() < min_visible {
         return Err(FreeTextError::TooShort);
     }
     Ok(value)
@@ -411,6 +428,66 @@ mod tests {
         .map(|(input, expected)| (input, expected, check_free_text(input)))
         .collect::<Vec<_>>();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn message_bodies_are_trimmed_and_bounded_by_their_own_limits() {
+        assert_eq!((MESSAGE_MIN_CHARS, MESSAGE_MAX_CHARS), (1, 1000));
+        assert_eq!(check_message("  ok  "), Ok("ok"));
+        assert_eq!(check_message("x"), Ok("x"));
+        assert_eq!(check_message("-"), Ok("-"));
+        let longest = "x".repeat(1000);
+        assert_eq!(check_message(&longest), Ok(longest.as_str()));
+        assert_eq!(check_message(&"x".repeat(1001)), Err(TooLong));
+        // Characters, not bytes.
+        assert!(check_message(&"é".repeat(1000)).is_ok());
+        // A single character is enough, but it must be visible.
+        assert_eq!(check_message(""), Err(TooShort));
+        assert_eq!(check_message("   "), Err(TooShort));
+        assert_eq!(check_message("\n"), Err(TooShort));
+        assert_eq!(check_message("a b"), Ok("a b"));
+    }
+
+    #[test]
+    fn message_bodies_follow_the_free_text_character_rules() {
+        let zalgo = format!("a{}bc", "\u{0300}".repeat(5));
+        for input in [
+            "abc\u{200B}",
+            "abc\tdef",
+            "abc\u{202E}def",
+            "ab \u{0301}c",
+            zalgo.as_str(),
+            "\u{0301}",
+            "\u{FEFF}",
+        ] {
+            assert_eq!(check_message(input), Err(InvalidCharacters), "{input:?}");
+            assert_eq!(check_free_text(input), Err(InvalidCharacters), "{input:?}");
+        }
+        // Accepted texts come back trimmed, line breaks and emoji sequences included.
+        for (input, expected) in [
+            (
+                "uitstap met de klas 👩\u{200D}🏫",
+                "uitstap met de klas 👩\u{200D}🏫",
+            ),
+            ("regel\nonder regel", "regel\nonder regel"),
+            (" café ☕ 10 € ", "café ☕ 10 €"),
+        ] {
+            assert_eq!(check_message(input), Ok(expected), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn free_text_limits_are_unchanged() {
+        assert_eq!(check_free_text("ab"), Err(TooShort));
+        assert_eq!(check_free_text("abc"), Ok("abc"));
+        let longest = "x".repeat(500);
+        assert_eq!(check_free_text(&longest), Ok(longest.as_str()));
+        assert_eq!(check_free_text(&"x".repeat(501)), Err(TooLong));
+        assert_eq!(check_free_text(&"\u{0300}".repeat(1_000_000)), Err(TooLong));
+        assert_eq!(check_message(&"\u{0300}".repeat(1_000_000)), Err(TooLong));
+        // Spaces count towards the maximum of a message too.
+        let spaced = format!("abc{}def", " ".repeat(1000));
+        assert_eq!(check_message(&spaced), Err(TooLong));
     }
 
     #[test]

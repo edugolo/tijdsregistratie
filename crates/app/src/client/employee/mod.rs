@@ -9,6 +9,7 @@ mod login;
 
 pub use branding::{provide_branding, use_org_name};
 pub use enroll::{EnrollPage, LegacyCode, LegacyEnrollPage};
+pub use env::init_foreground_listener;
 pub use env::init_install_prompt;
 pub use home::HomePage;
 pub use logic::InstallHint;

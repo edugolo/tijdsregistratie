@@ -101,6 +101,8 @@ today-working-empty = Er is nog niemand aan het werk.
 today-view = Bekijk
 today-show-less = Minder tonen
 people-title = Mensen
+people-tabs-label = Mensen en berichten
+people-tab-overview = Overzicht
 people-search = Zoek op naam
 people-add = Persoon toevoegen
 people-add-name = Naam
@@ -192,7 +194,6 @@ today-working-title = Aan het werk ({ $count })
 people-no-device-hint = Nog geen toestel. Laat { $name } de QR-code scannen.
 enroll-countdown = Nog { $time } geldig
 enroll-for = Toestel koppelen voor { $name }
-home-message = Bericht van { $from }: { $text }
 
 # Staff screens
 more-others = { $count ->
@@ -580,11 +581,14 @@ export-download-no-rows = Er zijn geen gevalideerde uren in deze periode.
 location-purge-last = Laatst opgeruimd op { $date } om { $time }: { $count ->
     [one] 1 locatie
     *[other] { $count } locaties
-} en { $notes ->
+}, { $notes ->
     [one] 1 toelichting
     *[other] { $notes } toelichtingen
+} en { $messages ->
+    [one] 1 bericht
+    *[other] { $messages } berichten
 }.
-location-purge-never = Locaties en toelichtingen zijn nog niet opgeruimd.
+location-purge-never = Locaties, toelichtingen en berichten zijn nog niet opgeruimd.
 
 # --- clock note ---
 clock-note-label = Wil je dit uitleggen? Dat hoeft niet.
@@ -612,3 +616,42 @@ free-text-invalid = Deze tekst bevat tekens die we niet kunnen bewaren. Typ hem 
 
 # --- free text display ---
 free-text-note-label = Uitleg:
+
+# --- internal messages: the cards on the employee day screens ---
+msg-from-at = { $name }, { $date } om { $time }
+msg-new-count = { $count ->
+    [one] Je hebt 1 nieuw bericht
+    *[other] Je hebt { $count } nieuwe berichten
+}
+msg-read = Gelezen
+msg-read-of = Gelezen: bericht van { $name }
+
+# --- internal messages: "Berichten" next to Mensen ---
+msg-view = Berichten
+msg-compose-title = Nieuw bericht
+msg-audience = Aan
+msg-to-person = Eén persoon
+msg-to-site = Een school
+msg-to-all = Iedereen
+msg-to-all-hint = Iedereen in deze organisatie krijgt dit bericht.
+msg-person-label = Persoon
+msg-person-change = Wijzigen
+msg-body-label = Bericht
+msg-char-count = { $used } / { $max }
+msg-send = Versturen
+msg-sent = Verstuurd.
+msg-err-person = Kies een persoon.
+msg-err-site = Kies een school.
+msg-pick-site = Kies een school
+msg-err-empty = Schrijf een bericht.
+msg-err-long = Je bericht is te lang.
+msg-send-person = Bericht sturen
+msg-sent-list = Verzonden berichten
+msg-sent-empty = Je hebt nog geen berichten verstuurd.
+msg-to-name = Aan { $name }
+msg-to-everyone = Aan iedereen
+msg-by = { $name }, { $date } om { $time }
+msg-read-count = { $read } van { $total } gelezen
+msg-withdraw = Intrekken
+msg-withdrawn = Ingetrokken op { $date } om { $time }
+msg-purged = Deze tekst is niet meer bewaard.

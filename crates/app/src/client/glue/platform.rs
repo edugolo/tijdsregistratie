@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use dioxus::core::Runtime;
 use js_sys::{Function, Reflect};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -101,11 +102,72 @@ pub fn is_standalone() -> bool {
     media || ios
 }
 
+/// Moves the keyboard and screen reader focus to the first element that matches `selector`.
+/// Does nothing when there is none, or when it cannot be focused.
+pub fn focus(selector: &str) {
+    let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(selector).ok().flatten())
+    else {
+        return;
+    };
+    let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let _ = element.focus();
+}
+
+/// True when nothing has the focus: `document.activeElement` is the body or null, as after the
+/// element that had it was removed. A screen that moves the focus on after its own DOM change
+/// checks this, so it does not take the focus away from wherever the person put it meanwhile.
+pub fn focus_is_lost() -> bool {
+    let active = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+        .map(|element| element.tag_name());
+    focus_lost_on(active.as_deref())
+}
+
+/// [`focus_is_lost`] for the tag name of `document.activeElement`, `None` when there is none.
+pub fn focus_lost_on(active_tag: Option<&str>) -> bool {
+    active_tag.is_none_or(|tag| tag.eq_ignore_ascii_case("body"))
+}
+
 /// Best-effort haptic feedback; silently does nothing where unsupported (e.g. iOS).
 pub fn vibrate(ms: u32) {
     if let Some(window) = web_sys::window() {
         let _ = window.navigator().vibrate_with_duration(ms);
     }
+}
+
+/// Whether the page is on screen, from what `document.visibilityState` says. Hidden, prerendered
+/// and anything unknown count as "not on screen".
+pub fn page_is_visible(visibility_state: Option<&str>) -> bool {
+    visibility_state == Some("visible")
+}
+
+/// Calls `on_visible` whenever the page becomes visible again (the app returns to the
+/// foreground). Call it once, early, from inside the Dioxus runtime: the callback then runs
+/// there too, through `Runtime::wrap_closure`. Listens for as long as the page lives.
+pub fn on_visible(on_visible: impl Fn() + 'static) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let page = document.clone();
+    let on_change = Runtime::wrap_closure(move |_: web_sys::Event| {
+        let state: String = Reflect::get(page.as_ref(), &"visibilityState".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        if page_is_visible(Some(state.as_str())) {
+            on_visible();
+        }
+    });
+    let handler = Closure::<dyn FnMut(web_sys::Event)>::new(on_change);
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", handler.as_ref().unchecked_ref());
+    // Lives for the whole page.
+    handler.forget();
 }
 
 thread_local! {
@@ -241,5 +303,22 @@ mod tests {
         assert_eq!(platform_from_user_agent(mac, 0), Platform::Other);
         assert_eq!(platform_from_user_agent(linux, 0), Platform::Other);
         assert_eq!(platform_from_user_agent("", 0), Platform::Other);
+    }
+
+    #[test]
+    fn only_a_visible_page_is_on_screen() {
+        assert!(page_is_visible(Some("visible")));
+        assert!(!page_is_visible(Some("hidden")));
+        assert!(!page_is_visible(Some("prerender")));
+        assert!(!page_is_visible(None));
+    }
+
+    #[test]
+    fn the_focus_is_lost_on_the_body_or_on_nothing() {
+        assert!(focus_lost_on(None));
+        assert!(focus_lost_on(Some("BODY")), "the tag name as HTML gives it");
+        assert!(focus_lost_on(Some("body")));
+        assert!(!focus_lost_on(Some("BUTTON")));
+        assert!(!focus_lost_on(Some("H1")), "a heading that took it");
     }
 }

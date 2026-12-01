@@ -1,5 +1,6 @@
 //! People. The display name is stored encrypted; `name_index` is a blind index for exact lookups.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -216,6 +217,32 @@ pub async fn list_people_for_sites(
     .fetch_all(pool)
     .await?;
     decrypt_sorted(rows, keys)
+}
+
+/// Display names of the given people, by id; people without a row are left out. Meant for a
+/// page's worth of ids (the authors of a list). Never log the result.
+pub async fn display_names<'e>(
+    executor: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, PersonRow>(concat!(
+        "SELECT ",
+        person_columns!(),
+        " FROM person WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(executor)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            let p = r.decrypt(keys)?;
+            Ok((p.id, p.display_name))
+        })
+        .collect()
 }
 
 pub async fn list_all_people(pool: &PgPool, keys: &DataKeys) -> Result<Vec<Person>> {

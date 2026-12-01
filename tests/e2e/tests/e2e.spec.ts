@@ -89,17 +89,32 @@ async function enrollEmployee(
   await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
   await page.getByLabel('Naam', { exact: true }).fill(fullName);
   await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
-  const personRow = row(page, fullName);
-  await expect(personRow).toBeVisible();
+  await expect(row(page, fullName)).toBeVisible();
+  return linkDeviceAndEnroll(browser, fullName, geolocation, true);
+}
+
+/** Links a phone for a person who exists, through the QR link, and walks the employee onboarding.
+ *  `takeShots` takes the screenshots of the very first enrollment. */
+async function linkDeviceAndEnroll(
+  browser: Browser,
+  fullName: string,
+  geolocation: { latitude: number; longitude: number; accuracy: number } | undefined,
+  takeShots: boolean,
+): Promise<Device> {
+  const page = admin.page;
   // The row opens the detail panel, which holds "Toestel koppelen".
-  await personRow.getByRole('button').click();
+  await row(page, fullName).getByRole('button').click();
   await page.getByRole('button', { name: 'Toestel koppelen' }).click();
 
+  // Step-up: confirm with the passkey before the code is made, unless an earlier check is still fresh.
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
   const qr = page.getByRole('img', { name: 'QR-code om het toestel te koppelen' });
+  await expect(qr.or(confirm)).toBeVisible();
+  if (await confirm.isVisible()) await confirm.click();
   await expect(qr).toBeVisible();
   qrFits.push(await qrFitsContainer(qr));
   const link = await readQrLink(qr);
-  if (fullName === 'Fatima Test') await shot(page, '02-admin-enroll-qr');
+  if (takeShots) await shot(page, '02-admin-enroll-qr');
 
   // Employee phone: no geolocation permission yet, so the explanation screen is shown.
   const phone = await newDevice(browser, { mobile: true });
@@ -108,12 +123,12 @@ async function enrollEmployee(
   await expect(phone.page.getByRole('heading', { name: `Welkom ${first}` })).toBeVisible({
     timeout: EMPLOYEE_PAGE_TIMEOUT,
   });
-  if (fullName === 'Fatima Test') await shot(phone.page, '03-employee-welcome');
+  if (takeShots) await shot(phone.page, '03-employee-welcome');
   await phone.page.getByRole('button', { name: 'Verder' }).click();
   await expect(phone.page.getByRole('heading', { name: 'Maak je sleutel aan' })).toBeVisible();
   await phone.page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
   await expect(phone.page.getByRole('heading', { name: 'Waarom je locatie?' })).toBeVisible();
-  if (fullName === 'Fatima Test') await shot(phone.page, '04-employee-location-explain');
+  if (takeShots) await shot(phone.page, '04-employee-location-explain');
 
   if (geolocation) {
     await phone.context.grantPermissions(['geolocation'], { origin: origin() });
@@ -386,6 +401,107 @@ test('7c. admin adds an HR person (personeelsdienst) without a school', async ()
   // An admin who is also manager of a school shows "Beheerder" only, not the school.
   await row(page, 'Beheerder Test').getByRole('button').click();
   await expect(panel.locator('header p')).toHaveText('Beheerder');
+});
+
+/**
+ * The employee page "returns to the foreground": the app asks for its unread messages again.
+ * Returns the texts of that answer, so the caller asserts on what the reload brought.
+ */
+async function returnToForeground(page: Page): Promise<string[]> {
+  // Earlier inbox loads (of the page itself, or of a clock action) must have finished, or one of
+  // their answers could be mistaken for the one the foreground triggers.
+  await page.waitForLoadState('networkidle');
+  const [response] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/messages/inbox')),
+    page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))),
+  ]);
+  const inbox = (await response.json()) as { body: string }[];
+  return inbox.map((m) => m.body);
+}
+
+/** Whether the URL query holds `view=berichten`, anywhere in it. */
+const MESSAGES_VIEW = /[?&]view=berichten(&|$)/;
+/** Whether the URL query holds a person to write to (`to=<uuid>`). */
+const PERSON_CHOSEN = /[?&]to=[0-9a-f-]{36}(&|$)/;
+
+test('7c2. internal messages: the admin writes to a school and to Fatima, she reads one, a withdrawn one never shows', async ({
+  browser,
+}) => {
+  const { page } = admin;
+  // Fatima's device was revoked in test 7: she links a new phone.
+  early.push(fatima);
+  fatima = await linkDeviceAndEnroll(browser, 'Fatima Test', AT_SCHOOL, false);
+  await expect(fatima.page.getByRole('button', { name: 'Start je dag' })).toBeVisible();
+
+  await openPeople(page);
+  await page.getByRole('link', { name: 'Berichten', exact: true }).click();
+  await expect(page).toHaveURL(MESSAGES_VIEW);
+  await expect(page.getByRole('heading', { name: 'Nieuw bericht' })).toBeVisible();
+  await expect(page.getByText('Je hebt nog geen berichten verstuurd.')).toBeVisible();
+  // The admin may write to everyone; a manager never gets that choice.
+  await expect(page.locator('label.st-seg', { hasText: 'Iedereen' })).toBeVisible();
+
+  // Sending nothing shows everything that is missing.
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByText('Kies een persoon.')).toBeVisible();
+  await expect(page.getByText('Schrijf een bericht.')).toBeVisible();
+
+  // To the whole school.
+  await page.locator('label.st-seg', { hasText: 'Een school' }).click();
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByText('Kies een school.')).toBeVisible();
+  await page.getByLabel('School', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
+  const body = 'Morgen is de speelpleinwerking om 9 uur.';
+  await page.getByLabel('Bericht', { exact: true }).fill(body);
+  await expect(page.getByText(`${body.length} / 1000`)).toBeVisible();
+  await shot(page, '31-admin-messages-compose');
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Verstuurd.' })).toBeVisible();
+  await expect(page.getByLabel('Bericht', { exact: true })).toHaveValue('');
+  const school = page.locator('li.st-sent').filter({ hasText: 'Aan Basisschool Voorbeeld' });
+  await expect(school).toContainText('Beheerder Test, ');
+  await expect(school).toContainText(/0 van \d+ gelezen/);
+
+  // Fatima comes back to the app: that reload brings the card, and "Gelezen" removes it for good.
+  expect(await returnToForeground(fatima.page)).toContain(body);
+  const card = fatima.page.getByRole('note').filter({ hasText: body });
+  await expect(card).toContainText('Beheerder, ');
+  await shot(fatima.page, '32-employee-message');
+  await card.getByRole('button', { name: /Gelezen/ }).click();
+  await expect(card).toHaveCount(0);
+  expect(await returnToForeground(fatima.page)).not.toContain(body);
+  await expect(card).toHaveCount(0);
+
+  await openPeople(page);
+  await page.getByRole('link', { name: 'Berichten', exact: true }).click();
+  await expect(school).toContainText(/1 van \d+ gelezen/);
+
+  // From the person panel: "Bericht sturen" opens this view with Fatima chosen.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await page.getByRole('link', { name: 'Bericht sturen', exact: true }).click();
+  await expect(page).toHaveURL(MESSAGES_VIEW);
+  await expect(page).toHaveURL(PERSON_CHOSEN);
+  await expect(page.locator('label.st-seg.st-seg-on')).toHaveText('Eén persoon');
+  await expect(page.getByText('Fatima Test', { exact: true })).toBeVisible();
+  const second = 'Vergeet je badge niet.';
+  await page.getByLabel('Bericht', { exact: true }).fill(second);
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Verstuurd.' })).toBeVisible();
+  const toFatima = page.locator('li.st-sent').filter({ hasText: 'Aan Fatima Test' });
+  await expect(toFatima).toContainText('0 van 1 gelezen');
+
+  // Withdrawn before she looks: it never shows for her, not even in her inbox.
+  await toFatima.getByRole('button', { name: 'Intrekken', exact: true }).click();
+  await toFatima.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(toFatima).toContainText('Ingetrokken op ');
+  await expect(toFatima.getByRole('button', { name: 'Intrekken', exact: true })).toHaveCount(0);
+  await shot(page, '33-admin-messages-sent');
+  expect(await returnToForeground(fatima.page)).not.toContain(second);
+  await expect(fatima.page.getByText(second)).toHaveCount(0);
+  const inbox = await fatima.page.request.get(origin() + '/api/messages/inbox');
+  expect(((await inbox.json()) as { body: string }[]).map((m) => m.body)).not.toContain(second);
+  expect(cspViolations(fatima)).toEqual([]);
 });
 
 test('7d. admin links a second device in Mijn toestellen, both sign in, then one is revoked', async ({

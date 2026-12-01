@@ -538,6 +538,8 @@ fn Problems(
                                             navigator()
                                                 .push(Route::StaffPeoplePage {
                                                     open: person_id.to_string(),
+                                                    view: None,
+                                                    to: None,
                                                 });
                                         },
                                         "{name}"
@@ -560,6 +562,8 @@ fn Problems(
                                             navigator()
                                                 .push(Route::StaffPeoplePage {
                                                     open: person_id.to_string(),
+                                                    view: None,
+                                                    to: None,
                                                 });
                                         },
                                         "{name}"

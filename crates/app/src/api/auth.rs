@@ -28,6 +28,9 @@ pub struct Me {
     pub is_staff: bool,
     pub is_admin: bool,
     pub employee_site_ids: Vec<Uuid>,
+    /// IANA name of the organisation time zone: the employee screens show their times in it,
+    /// whatever the zone of the browser.
+    pub timezone: String,
 }
 
 /// Whether an enrollment token can still be used. Never reveals more than that.

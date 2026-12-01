@@ -7,6 +7,7 @@ pub mod export;
 pub mod geocode;
 pub mod hours;
 pub mod integrations;
+pub mod messages;
 pub mod setup;
 pub mod staff;
 

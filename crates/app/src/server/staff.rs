@@ -1009,9 +1009,9 @@ async fn set_person_role_gap(
             };
             role::revoke(&mut *tx, person_id, Role::Admin, None).await?;
             role::revoke(&mut *tx, person_id, Role::Hr, None).await?;
+            // In place, so the person keeps the moment they joined each site.
             for site in &sites {
-                role::revoke(&mut *tx, person_id, drop, Some(*site)).await?;
-                role::assign(&mut *tx, person_id, keep, Some(*site), by).await?;
+                role::swap_role_at_site(&mut tx, person_id, *site, drop, keep, by).await?;
             }
         }
     }
