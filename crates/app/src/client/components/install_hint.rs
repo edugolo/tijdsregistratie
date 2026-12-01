@@ -4,7 +4,7 @@
 
 use dioxus::prelude::*;
 
-use super::{Icon, PrimaryButton};
+use super::{Icon, SecondaryButton};
 use crate::client::employee::InstallHint;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -44,8 +44,9 @@ pub fn store_dismissed(at: i64) {
     let _ = (STORAGE_KEY, at);
 }
 
-/// Tonal card: icon and title, one line why, one primary button and "Niet nu" as a text button.
-/// The label of the button depends on the hint; the screens decide what it does.
+/// Tonal card: icon and title, one line why, one outlined button and "Niet nu" as a text button.
+/// The button is not primary: START stays the only primary action on the screen. The label of
+/// the button depends on the hint; the screens decide what it does.
 #[component]
 pub fn InstallHintCard(
     hint: InstallHint,
@@ -63,7 +64,7 @@ pub fn InstallHintCard(
                 {fl!(LANGUAGE_LOADER, "install-hint-title")}
             }
             p { {fl!(LANGUAGE_LOADER, "install-hint-body")} }
-            PrimaryButton { label, onclick: move |_| on_install.call(()) }
+            SecondaryButton { label, onclick: move |_| on_install.call(()) }
             button {
                 class: "btn-text",
                 r#type: "button",
