@@ -392,8 +392,10 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
                     class: "st-btn",
                     r#type: "submit",
                     // Not `disabled`, which would drop the focus: it says so, and the form
-                    // ignores a submit meanwhile.
+                    // ignores a submit meanwhile. `aria-busy` while the message is on its way,
+                    // like the "Gelezen" of a card.
                     "aria-disabled": "{busy()}",
+                    "aria-busy": "{busy()}",
                     {fl!(LANGUAGE_LOADER, "msg-send")}
                 }
             }
