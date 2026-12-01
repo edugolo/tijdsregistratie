@@ -573,11 +573,14 @@ export-download-no-rows = Er zijn geen gevalideerde uren in deze periode.
 location-purge-last = Laatst opgeruimd op { $date } om { $time }: { $count ->
     [one] 1 locatie
     *[other] { $count } locaties
-} en { $notes ->
+}, { $notes ->
     [one] 1 toelichting
     *[other] { $notes } toelichtingen
+} en { $messages ->
+    [one] 1 bericht
+    *[other] { $messages } berichten
 }.
-location-purge-never = Locaties en toelichtingen zijn nog niet opgeruimd.
+location-purge-never = Locaties, toelichtingen en berichten zijn nog niet opgeruimd.
 
 # --- clock note ---
 clock-note-label = Wil je dit uitleggen? Dat hoeft niet.
