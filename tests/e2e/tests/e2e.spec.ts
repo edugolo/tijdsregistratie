@@ -693,7 +693,7 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
 
   const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
   expect(file.suggestedFilename()).toMatch(/^[^/\\]+\.(csv|xlsx)$/);
-  await expect(page.getByText(/Bestand gemaakt · controlegetal [0-9a-f]{12}$/)).toBeVisible();
+  await expect(page.getByText(/gedownload · \d+ rij(en)? · controlegetal [0-9a-f]{12}$/)).toBeVisible();
   await shot(page, '26-admin-export-done');
 
   // The history lists the export; checking it again gives the same checksum.
