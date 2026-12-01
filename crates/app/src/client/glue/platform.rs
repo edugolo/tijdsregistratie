@@ -112,6 +112,10 @@ thread_local! {
     /// The deferred `beforeinstallprompt` event, once captured.
     static INSTALL_EVENT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
     static LISTENING: RefCell<bool> = const { RefCell::new(false) };
+    /// The `(display-mode: standalone)` query, kept alive for its change listener.
+    static STANDALONE_QUERY: RefCell<Option<web_sys::MediaQueryList>> = const { RefCell::new(None) };
+    /// The one listener of [`on_install_change`].
+    static INSTALL_CHANGE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -120,6 +124,21 @@ pub enum InstallError {
     Unavailable,
     #[error("install prompt failed: {0}")]
     Failed(String),
+}
+
+/// Runs `on_change` whenever the install state may have changed while the page is open: a prompt
+/// was captured, the app was installed, or the display mode changed. One listener at a time; the
+/// screen that registers it reads the state again on every call.
+pub fn on_install_change(on_change: impl Fn() + 'static) {
+    INSTALL_CHANGE.with(|listener| *listener.borrow_mut() = Some(Box::new(on_change)));
+}
+
+fn install_changed() {
+    INSTALL_CHANGE.with(|listener| {
+        if let Some(on_change) = &*listener.borrow() {
+            on_change();
+        }
+    });
 }
 
 /// Starts capturing `beforeinstallprompt`. Call once, early at startup; repeated calls are no-ops.
@@ -133,6 +152,7 @@ pub fn init_install_prompt() {
     let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
         event.prevent_default();
         INSTALL_EVENT.with(|e| *e.borrow_mut() = Some(event.into()));
+        install_changed();
     });
     let _ = window
         .add_event_listener_with_callback("beforeinstallprompt", on_event.as_ref().unchecked_ref());
@@ -140,10 +160,33 @@ pub fn init_install_prompt() {
     on_event.forget();
     let on_installed = Closure::<dyn FnMut()>::new(|| {
         INSTALL_EVENT.with(|e| *e.borrow_mut() = None);
+        install_changed();
     });
     let _ = window
         .add_event_listener_with_callback("appinstalled", on_installed.as_ref().unchecked_ref());
     on_installed.forget();
+    // Installing can also switch the display mode without an `appinstalled` event.
+    if let Ok(Some(query)) = window.match_media("(display-mode: standalone)") {
+        let on_mode = Closure::<dyn FnMut()>::new(install_changed);
+        query.set_onchange(Some(on_mode.as_ref().unchecked_ref()));
+        on_mode.forget();
+        STANDALONE_QUERY.with(|slot| *slot.borrow_mut() = Some(query));
+    }
+}
+
+/// Moves the keyboard and screen reader focus to the first element that matches `selector`.
+/// Does nothing when there is none, or when it cannot be focused.
+pub fn focus(selector: &str) {
+    let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(selector).ok().flatten())
+    else {
+        return;
+    };
+    let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let _ = element.focus();
 }
 
 /// True when a captured install prompt is available (Android Chrome and similar).

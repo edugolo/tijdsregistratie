@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 
 use super::components::{StatusChip, Tone};
+use super::employee::InstallHint;
 use super::screens::employee::{
     CreateKey, Home, IosInstall, LocationExplain, Login, Message, OutOfZone, Stopped, Welcome,
     Working,
@@ -27,8 +28,19 @@ fn person() -> String {
 }
 
 /// Screen ids accepted by `/preview/:screen`.
-const SCREENS: [&str; 10] = [
-    "e1", "e1b", "e2", "e3", "e4", "e4busy", "e5", "e6", "e7", "e8",
+const SCREENS: [&str; 12] = [
+    "e1",
+    "e1b",
+    "e2",
+    "e3",
+    "e4",
+    "e4busy",
+    "e4install",
+    "e5",
+    "e6",
+    "e7",
+    "e7install",
+    "e8",
 ];
 
 /// A validated screen id. A fallible type is needed as route parameter: the router derive emits
@@ -65,7 +77,7 @@ fn screen(id: &str) -> Element {
             rsx! { CreateKey { org_name: org(), busy: false, error: None, on_create_key: noop() } }
         }
         "e3" => rsx! { LocationExplain { org_name: org(), on_continue: noop() } },
-        "e4" | "e4busy" => rsx! {
+        "e4" | "e4busy" | "e4install" => rsx! {
             Home {
                 org_name: org(),
                 person_name: person(),
@@ -74,6 +86,9 @@ fn screen(id: &str) -> Element {
                 failed: false,
                 message: Some(Message { from: "Els".to_string(), text: "morgen start om 8u.".to_string() }),
                 busy: id == "e4busy",
+                install_hint: (id == "e4install").then_some(InstallHint::Prompt),
+                on_install: noop(),
+                on_install_later: noop(),
                 on_start: noop(),
             }
         },
@@ -83,9 +98,19 @@ fn screen(id: &str) -> Element {
         "e6" => {
             rsx! { OutOfZone { org_name: org(), person_name: person(), saved_time: started, on_note: Some(EventHandler::new(|_: String| {})), on_ok: noop() } }
         }
-        "e7" => {
-            rsx! { Stopped { org_name: org(), person_name: person(), started, stopped: format_time(15, 30), break_minutes: 30, worked_minutes: 438 } }
-        }
+        "e7" | "e7install" => rsx! {
+            Stopped {
+                org_name: org(),
+                person_name: person(),
+                started,
+                stopped: format_time(15, 30),
+                break_minutes: 30,
+                worked_minutes: 438,
+                install_hint: (id == "e7install").then_some(InstallHint::IosSteps),
+                on_install: noop(),
+                on_install_later: noop(),
+            }
+        },
         "e8" => rsx! { Login { org_name: org(), busy: false, error: None, on_login: noop() } },
         _ => rsx! { p { "Unknown screen" } },
     }
