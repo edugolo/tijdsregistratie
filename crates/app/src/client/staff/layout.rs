@@ -111,12 +111,18 @@ pub fn StaffLayout() -> Element {
                             to: item.path(),
                             class: if Some(item) == active { "st-tab st-tab-active" } else { "st-tab" },
                             "aria-current": if Some(item) == active { "page" } else { "false" },
+                            // A label on the link itself: hidden text inside it gets a stray
+                            // space before its comma in the accessible name ("Vandaag , 1").
+                            "aria-label": (item == StaffNav::Today && signals > 0).then(|| {
+                                format!(
+                                    "{}{}",
+                                    item.label(),
+                                    fl!(LANGUAGE_LOADER, "signal-badge", count = signals)
+                                )
+                            }),
                             {item.label()}
                             if item == StaffNav::Today && signals > 0 {
                                 span { class: "st-tab-badge", aria_hidden: "true", "{signals}" }
-                                span { class: "st-visually-hidden",
-                                    {fl!(LANGUAGE_LOADER, "signal-badge", count = signals)}
-                                }
                             }
                         }
                     }
