@@ -209,7 +209,10 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
     let mut person = use_signal(|| None::<PersonRowDto>);
     let mut query = use_signal(String::new);
     // One school in scope needs no choice.
-    let mut site = use_signal(|| ctx.sites.first().map(|s| s.id));
+    let mut site = use_signal(|| match ctx.sites.as_slice() {
+        [only] => Some(only.id),
+        _ => None,
+    });
     let mut body = use_signal(String::new);
     // Each half has its own problem and clears it when its own field changes, so everything
     // that is wrong shows at once.
