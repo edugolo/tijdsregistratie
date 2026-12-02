@@ -200,6 +200,8 @@
 }
 .st-input[aria-invalid="true"] { border-color: var(--st-error); }
 .st-search { flex: 1 1 240px; max-width: 360px; border-radius: 999px; background: var(--st-container); border-color: transparent; }
+/* In a field (a column) the search box keeps its own height; its flex basis is meant for a row. */
+.st-field > .st-search { flex: none; }
 .st-error { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 600; color: var(--st-error); }
 .st-form, .st-form-inline { display: flex; flex-direction: column; gap: 12px; }
 /* A status region stays in the page (so its text is announced when it appears); empty, it takes no room. */
