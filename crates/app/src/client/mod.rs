@@ -3,6 +3,7 @@
 mod address_search;
 mod components;
 mod employee;
+mod fmt;
 #[cfg(feature = "web")]
 pub mod glue;
 pub mod i18n;
@@ -15,7 +16,7 @@ pub mod staff;
 use dioxus::prelude::*;
 
 use crate::api::setup::setup_required;
-use employee::{EnrollPage, HomePage, LegacyCode, LegacyEnrollPage, LoginPage};
+use employee::{EnrollPage, HomePage, LegacyCode, LegacyEnrollPage, LoginPage, MyHoursPage};
 use preview::{PreviewAll, PreviewOne, ScreenId};
 use setup::SetupPage;
 use staff::{StaffHoursPage, StaffLayout, StaffPeoplePage, StaffSettingsPage, StaffTodayPage};
@@ -32,11 +33,17 @@ enum Route {
         LegacyEnrollPage { code: LegacyCode },
         #[route("/aanmelden")]
         LoginPage {},
+        #[route("/mijn-uren")]
+        MyHoursPage {},
         #[layout(StaffLayout)]
             #[route("/beheer")]
             StaffTodayPage {},
-            #[route("/beheer/mensen?:open")]
-            StaffPeoplePage { open: String },
+            #[route("/beheer/mensen?:open&:view&:to")]
+            StaffPeoplePage {
+                open: String,
+                view: Option<String>,
+                to: Option<String>,
+            },
             #[route("/beheer/uren")]
             StaffHoursPage {},
             #[route("/beheer/instellingen")]
@@ -44,7 +51,14 @@ enum Route {
         #[end_layout]
         #[redirect("/beheer/scholen", || Route::StaffSettingsPage {})]
         #[redirect("/beheer/organisatie", || Route::StaffSettingsPage {})]
-        #[redirect("/beheer/personen", || Route::StaffPeoplePage { open: String::new() })]
+        #[redirect(
+            "/beheer/personen",
+            || Route::StaffPeoplePage {
+                open: String::new(),
+                view: None,
+                to: None,
+            }
+        )]
         #[route("/setup")]
         SetupPage {},
         #[route("/preview")]
@@ -60,6 +74,7 @@ const THEME_CSS: &str = "/theme.css";
 #[component]
 pub fn App() -> Element {
     use_hook(employee::init_install_prompt);
+    use_hook(employee::init_foreground_listener);
     employee::provide_branding();
     use_hook(components::apply_stored_appearance);
     rsx! {

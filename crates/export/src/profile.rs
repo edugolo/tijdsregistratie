@@ -80,6 +80,8 @@ pub enum Field {
     PersonKey,
     #[serde(rename = "person_name")]
     PersonName,
+    #[serde(rename = "contract_type")]
+    ContractType,
     #[serde(rename = "site_code")]
     SiteCode,
     #[serde(rename = "date")]
@@ -113,6 +115,7 @@ impl Field {
         match self {
             Field::PersonKey => "person_key",
             Field::PersonName => "person_name",
+            Field::ContractType => "contract_type",
             Field::SiteCode => "site_code",
             Field::Date => "date",
             Field::Start => "start",

@@ -4,11 +4,13 @@ pub mod api_key;
 pub mod audit;
 pub mod clock_note;
 pub mod contract;
+pub mod contract_type;
 pub mod correction;
 pub mod enrollment;
 pub mod export_batch;
 pub mod export_profile;
 pub mod location_purge;
+pub mod message;
 pub mod passkey;
 pub mod person;
 pub mod role;
@@ -29,8 +31,16 @@ pub enum RepoError {
     Crypto(#[from] crypto::CryptoError),
     #[error("not found")]
     NotFound,
+    /// Another row already has this value (a unique index was violated). The transaction of the
+    /// failed statement is aborted: the caller rolls back and answers with a conflict.
+    #[error("duplicate {0}")]
+    Taken(&'static str),
+    /// A stored value is not one this code knows (a kind, a policy, ...).
     #[error("invalid stored value for {0}")]
     InvalidValue(&'static str),
+    /// A caller asked for something the function never does: a programming error above it.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, RepoError>;

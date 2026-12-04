@@ -1,9 +1,12 @@
-//! Pure helpers of the "Uren" screens: period presets, durations, clock input and the status of a
-//! validated period. No browser calls, so everything here is unit tested.
+//! Pure helpers of the "Uren" screens: period presets, clock input and the status of a validated
+//! period. No browser calls, so everything here is unit tested. Day labels, the Monday of a week,
+//! durations and differences are shared with the employee screens and live in `crate::client::fmt`.
 
 use chrono::{Datelike, Duration, NaiveDate};
+use dioxus::prelude::ServerFnError;
 
 use crate::api::hours::PersonHoursDto;
+use crate::client::fmt::monday_of;
 
 /// Longest range the overview shows, in days (the server refuses more).
 pub const MAX_RANGE_DAYS: i64 = 62;
@@ -26,10 +29,6 @@ impl Preset {
         Self::LastMonth,
         Self::Custom,
     ];
-}
-
-fn monday_of(date: NaiveDate) -> NaiveDate {
-    date - Duration::days(i64::from(date.weekday().num_days_from_monday()))
 }
 
 fn month_range(year: i32, month: u32) -> Option<(NaiveDate, NaiveDate)> {
@@ -87,36 +86,6 @@ pub fn validation_range(
     (from <= to).then_some((from, to))
 }
 
-/// `7 u 18`.
-pub fn format_duration(minutes: u32) -> String {
-    format!("{} u {:02}", minutes / 60, minutes % 60)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sign {
-    Plus,
-    Minus,
-    Zero,
-}
-
-pub fn sign_of(minutes: i32) -> Sign {
-    match minutes {
-        0 => Sign::Zero,
-        m if m > 0 => Sign::Plus,
-        _ => Sign::Minus,
-    }
-}
-
-/// `+0 u 42`, `-1 u 05`; a difference of zero has no sign.
-pub fn format_deviation(minutes: i32) -> String {
-    let text = format_duration(minutes.unsigned_abs());
-    match sign_of(minutes) {
-        Sign::Plus => format!("+{text}"),
-        Sign::Minus => format!("-{text}"),
-        Sign::Zero => text,
-    }
-}
-
 /// Contract input: `7:18`, `07:30`, `24:00` or whole hours (`7`). At most 24 hours.
 pub fn parse_hhmm(text: &str) -> Option<u32> {
     let text = text.trim();
@@ -153,20 +122,18 @@ pub fn clock_label(hour: u32, minute: u32) -> String {
     format!("{hour:02}:{minute:02}")
 }
 
-/// `di 19 nov`.
-pub fn day_label(date: NaiveDate) -> String {
-    const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
-    ];
-    let weekday = DAYS[date.weekday().num_days_from_monday() as usize];
-    let month = MONTHS[date.month0() as usize];
-    format!("{weekday} {} {month}", date.day())
-}
-
 /// Why a correction reason would be refused, by the same rule as the server.
 pub fn reason_error(reason: &str) -> Option<domain::FreeTextError> {
     domain::check_free_text(reason).err()
+}
+
+/// Message of the server error for a replacement to the time the event already has.
+const SAME_TIME: &str = "same-time";
+
+/// Whether the server refused a correction because it changes no time: a replacement in the
+/// minute the event already has (400 `same-time`). The form opens with that minute filled in.
+pub fn is_same_time(error: &ServerFnError) -> bool {
+    matches!(error, ServerFnError::ServerError { message, code: 400, .. } if message == SAME_TIME)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -199,6 +166,7 @@ pub fn coverage(validated: &[(NaiveDate, NaiveDate)], from: NaiveDate, to: Naive
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Issues {
     pub missing_stop: u32,
+    pub missing_start: u32,
     pub out_of_zone: u32,
 }
 
@@ -206,6 +174,7 @@ pub fn open_issues(people: &[PersonHoursDto]) -> Issues {
     let mut issues = Issues::default();
     for day in people.iter().flat_map(|p| &p.days) {
         issues.missing_stop += u32::from(day.flags.missing_stop);
+        issues.missing_start += u32::from(day.flags.missing_start);
         issues.out_of_zone += u32::from(day.flags.out_of_zone);
     }
     issues
@@ -345,25 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn durations_read_as_hours_and_minutes() {
-        assert_eq!(format_duration(438), "7 u 18");
-        assert_eq!(format_duration(0), "0 u 00");
-        assert_eq!(format_duration(65), "1 u 05");
-        assert_eq!(format_duration(1440), "24 u 00");
-    }
-
-    #[test]
-    fn a_deviation_always_has_its_sign() {
-        assert_eq!(format_deviation(42), "+0 u 42");
-        assert_eq!(format_deviation(-65), "-1 u 05");
-        assert_eq!(format_deviation(0), "0 u 00");
-        assert_eq!(format_deviation(i32::MIN), "-35791394 u 08");
-        assert_eq!(sign_of(1), Sign::Plus);
-        assert_eq!(sign_of(-1), Sign::Minus);
-        assert_eq!(sign_of(0), Sign::Zero);
-    }
-
-    #[test]
     fn contract_time_is_read_as_hours_and_minutes() {
         assert_eq!(parse_hhmm("7:18"), Some(438));
         assert_eq!(parse_hhmm("07:30"), Some(450));
@@ -393,14 +343,6 @@ mod tests {
         assert_eq!(parse_clock("07:60"), None);
         assert_eq!(parse_clock(""), None);
         assert_eq!(clock_label(7, 5), "07:05");
-    }
-
-    #[test]
-    fn days_are_labelled_like_the_design_says() {
-        assert_eq!(day_label(d(2026, 11, 19)), "do 19 nov");
-        assert_eq!(day_label(d(2026, 11, 24)), "di 24 nov");
-        assert_eq!(day_label(d(2026, 3, 1)), "zo 1 mrt");
-        assert_eq!(day_label(d(2026, 5, 4)), "ma 4 mei");
     }
 
     #[test]
@@ -448,7 +390,7 @@ mod tests {
 
     #[test]
     fn open_issues_count_days_over_all_people() {
-        let day = |missing_stop, out_of_zone| DayHoursDto {
+        let day = |missing_stop, missing_start, out_of_zone| DayHoursDto {
             date: d(2026, 11, 24),
             start: None,
             stop: None,
@@ -458,6 +400,7 @@ mod tests {
             deviation_minutes: 0,
             flags: DayFlagsDto {
                 missing_stop,
+                missing_start,
                 out_of_zone,
                 ..DayFlagsDto::default()
             },
@@ -472,16 +415,34 @@ mod tests {
             deviation_minutes: 0,
         };
         let people = [
-            person(vec![day(true, false), day(false, true)]),
-            person(vec![day(true, true), day(false, false)]),
+            person(vec![day(true, false, false), day(false, true, true)]),
+            person(vec![day(true, false, true), day(false, false, false)]),
         ];
         assert_eq!(
             open_issues(&people),
             Issues {
                 missing_stop: 2,
+                missing_start: 1,
                 out_of_zone: 2
             }
         );
         assert_eq!(open_issues(&[]), Issues::default());
+    }
+
+    fn server_error(code: u16, message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.into(),
+            code,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn only_the_same_time_refusal_is_told_apart_from_other_invalid_times() {
+        assert!(is_same_time(&server_error(400, "same-time")));
+        // Any other refused input keeps the general message, also with this text on another code.
+        assert!(!is_same_time(&server_error(400, "invalid input")));
+        assert!(!is_same_time(&server_error(409, "same-time")));
+        assert!(!is_same_time(&ServerFnError::new("same-time")));
     }
 }

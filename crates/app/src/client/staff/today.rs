@@ -5,12 +5,11 @@ use uuid::Uuid;
 
 use super::free_text::{FreeText, note_label};
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::started_at;
 use super::timing::today_label;
-use crate::api::staff::{
-    StaffContext, TodayOverviewDto, TodayRowDto, TodayStatusDto, today_overview,
-};
+use crate::api::staff::{TodayOverviewDto, TodayRowDto, TodayStatusDto, today_overview};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -45,13 +44,22 @@ fn status_chip(status: &TodayStatusDto) -> (&'static str, IconKind, String) {
             IconKind::Alert,
             fl!(LANGUAGE_LOADER, "chip-missing-stop", since = since.as_str()),
         ),
+        TodayStatusDto::MissingStart { since } => (
+            "st-chip-error",
+            IconKind::Alert,
+            fl!(
+                LANGUAGE_LOADER,
+                "signal-missing-start",
+                time = since.as_str()
+            ),
+        ),
     }
 }
 
 /// `/beheer`: today's overview for one school or all schools in scope.
 #[component]
 pub fn StaffTodayPage() -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let mut selected = use_signal(|| None::<Uuid>);
     let overview = use_loaded(move || today_overview(selected()));
     let mut date = use_signal(String::new);
@@ -208,5 +216,10 @@ mod tests {
         let (class, _, label) = status_chip(&TodayStatusDto::NotStarted);
         assert_eq!(class, "st-chip-neutral");
         assert_eq!(label, "Nog niet gestart");
+        let (class, _, label) = status_chip(&TodayStatusDto::MissingStart {
+            since: "10:00".into(),
+        });
+        assert_eq!(class, "st-chip-error");
+        assert_eq!(label, "Geen start sinds 10:00");
     }
 }

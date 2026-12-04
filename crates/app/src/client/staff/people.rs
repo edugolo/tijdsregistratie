@@ -1,4 +1,5 @@
-//! "Mensen": one list for everyone in scope, with a detail panel per person.
+//! "Mensen": one list for everyone in scope, with a detail panel per person, and next to it the
+//! "Berichten" view (`?view=berichten`).
 
 use dioxus::prelude::*;
 use uuid::Uuid;
@@ -10,22 +11,26 @@ use super::flow::{
     EnrollFlow, ErrorNotice, ReauthGate, ask_reauth, is_reauth_required, report_error,
 };
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::{
     grantable_roles, highest_role, is_organisation_role, matches_query, person_sites, role_label,
     shown_schools, toggle_site,
 };
+use super::messages::{LIST_VIEW, MESSAGES_VIEW, MessagesView, is_messages_view};
 use crate::api::staff::{
-    PersonRowDto, RoleDto, SiteOption, StaffContext, add_member, people as fetch_people,
-    revoke_devices, set_person_active, set_person_role, set_person_sites,
+    PersonRowDto, RoleDto, SiteOption, add_member, people as fetch_people, revoke_devices,
+    set_person_active, set_person_role, set_person_sites,
 };
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
-/// `/beheer/mensen`: `open` is the id of a person to open at once (from "Bekijk" on Vandaag).
+/// `/beheer/mensen`: `open` is the id of a person to open at once (from "Bekijk" op Vandaag),
+/// `view=berichten` shows the messages view instead of the list, and `to` the person that a
+/// "Bericht sturen" button chose there.
 #[component]
-pub fn StaffPeoplePage(open: String) -> Element {
-    let ctx = use_context::<StaffContext>();
+pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -> Element {
+    let ctx = use_staff_context();
     let grantable = grantable_roles(ctx.is_admin, ctx.is_hr);
     let mut site_filter = use_signal(|| None::<Uuid>);
     let mut query = use_signal(String::new);
@@ -44,6 +49,64 @@ pub fn StaffPeoplePage(open: String) -> Element {
         .and_then(|id| rows.iter().flatten().find(|p| p.id == id))
         .cloned();
     let panel_open = open_person.is_some();
+
+    // The two views of the page, in the URL so that they can be linked to and reloaded.
+    let messages_view = is_messages_view(view.as_deref());
+    let tabs = rsx! {
+        nav { class: "st-subnav", aria_label: fl!(LANGUAGE_LOADER, "people-tabs-label"),
+            Link {
+                class: if messages_view { "st-filter" } else { "st-filter st-filter-active" },
+                to: LIST_VIEW,
+                "aria-current": if messages_view { "false" } else { "page" },
+                {fl!(LANGUAGE_LOADER, "people-tab-overview")}
+            }
+            Link {
+                class: if messages_view { "st-filter st-filter-active" } else { "st-filter" },
+                to: MESSAGES_VIEW,
+                "aria-current": if messages_view { "page" } else { "false" },
+                {fl!(LANGUAGE_LOADER, "msg-view")}
+            }
+        }
+    };
+    // The school filter of the page: the list and the sent messages follow it.
+    let filter = rsx! {
+        if ctx.sites.len() > 1 {
+            div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "people-filter"),
+                FilterChip {
+                    label: fl!(LANGUAGE_LOADER, "people-all-sites"),
+                    active: site_filter().is_none(),
+                    on_click: move |_| site_filter.set(None),
+                }
+                for site in ctx.sites.iter() {
+                    FilterChip {
+                        key: "{site.id}",
+                        label: site.name.clone(),
+                        active: site_filter() == Some(site.id),
+                        on_click: {
+                            let id = site.id;
+                            move |_| site_filter.set(Some(id))
+                        },
+                    }
+                }
+            }
+        }
+    };
+    if messages_view {
+        return rsx! {
+            section { class: "st-page",
+                div { class: "st-page-head",
+                    h1 { {fl!(LANGUAGE_LOADER, "people-title")} }
+                }
+                {tabs}
+                MessagesView {
+                    filter,
+                    site_filter,
+                    preselected: to.as_deref().and_then(|id| Uuid::parse_str(id).ok()),
+                }
+            }
+        };
+    }
+
     rsx! {
         section { class: "st-page",
             div { class: "st-page-head",
@@ -58,6 +121,7 @@ pub fn StaffPeoplePage(open: String) -> Element {
                     }
                 }
             }
+            {tabs}
             if adding() {
                 AddPerson {
                     sites: ctx.sites.clone(),
@@ -83,26 +147,7 @@ pub fn StaffPeoplePage(open: String) -> Element {
                     value: "{query}",
                     oninput: move |e| query.set(e.value()),
                 }
-                if ctx.sites.len() > 1 {
-                    div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "people-filter"),
-                        FilterChip {
-                            label: fl!(LANGUAGE_LOADER, "people-all-sites"),
-                            active: site_filter().is_none(),
-                            on_click: move |_| site_filter.set(None),
-                        }
-                        for site in ctx.sites.iter() {
-                            FilterChip {
-                                key: "{site.id}",
-                                label: site.name.clone(),
-                                active: site_filter() == Some(site.id),
-                                on_click: {
-                                    let id = site.id;
-                                    move |_| site_filter.set(Some(id))
-                                },
-                            }
-                        }
-                    }
-                }
+                {filter}
             }
             div { class: if panel_open { "st-split st-split-open" } else { "st-split" },
                 div { class: "st-split-main",
@@ -132,7 +177,7 @@ pub fn StaffPeoplePage(open: String) -> Element {
 }
 
 #[component]
-fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Element {
+pub(super) fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Element {
     rsx! {
         button {
             class: if active { "st-filter st-filter-active" } else { "st-filter" },
@@ -440,6 +485,17 @@ fn PersonPanel(
             if !manageable {
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-read-only")} }
             }
+            // Nobody writes to themselves or to someone who is deactivated (the server refuses).
+            if person.active && !is_self {
+                section { class: "st-panel-section",
+                    Link {
+                        class: "st-btn st-btn-tonal",
+                        to: format!("{MESSAGES_VIEW}&to={id}"),
+                        Icon { kind: IconKind::Message, size: 18 }
+                        {fl!(LANGUAGE_LOADER, "msg-send-person")}
+                    }
+                }
+            }
 
             section { class: "st-panel-section",
                 h3 { {fl!(LANGUAGE_LOADER, "panel-device")} }
@@ -551,7 +607,7 @@ fn PersonPanel(
             }
 
             if can_view_all {
-                ContractSection { key: "{id}", person_id: id }
+                ContractSection { key: "{id}", person_id: id, can_manage: manageable }
             }
 
             if manageable && !is_self {

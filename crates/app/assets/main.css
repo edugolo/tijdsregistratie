@@ -46,7 +46,7 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 .btn { width: 100%; min-height: 48px; padding: 12px 16px; border-radius: var(--radius); font: inherit; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .btn-primary { background: var(--md-primary); color: var(--md-on-primary); border: 2px solid var(--md-primary); }
 .btn-secondary { background: transparent; color: var(--md-primary); border: 2px solid var(--md-outline); }
-.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
 
 /* Focus visibility. */
 :focus-visible { outline: 3px solid var(--md-primary); outline-offset: 3px; }
@@ -61,6 +61,24 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 /* Notice card. */
 .notice-card { width: 100%; display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant); border-radius: var(--radius); text-align: left; font-size: 0.875rem; color: var(--md-on-surface-variant); }
 .notice-card .icon { color: var(--md-primary); }
+
+/* Install hint card (E4, E7): tonal, one outlined button and "Niet nu" as a text button, so START stays the only primary action. */
+.install-hint { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px; background: var(--md-secondary-container); color: var(--md-on-secondary-container); border-radius: var(--radius); }
+.install-hint-title { margin: 0; font-size: 1rem; line-height: 1.3; display: inline-flex; align-items: center; gap: 8px; }
+.install-hint .btn { margin-top: 6px; }
+.btn-text { min-height: 48px; padding: 0 16px; border: 0; border-radius: var(--radius); background: transparent; color: var(--md-primary); font: inherit; font-weight: 600; cursor: pointer; }
+
+/* Unread messages on the day screens (E4, E5, E7): notice cards with the text at body size and a
+   "Gelezen" button next to who wrote it. The text keeps its line breaks and is never HTML. */
+.messages { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+.message { align-items: flex-start; }
+.message-content { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.message-head { display: flex; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.message-text { margin: 0; font-size: 1rem; color: var(--md-on-surface); white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.message-error { margin: 4px 0 0; display: flex; align-items: center; gap: 6px; color: var(--md-error); }
+.btn-read { flex: none; min-height: 48px; padding: 0 12px; border: 0; border-radius: var(--radius); background: transparent; color: var(--md-primary); font: inherit; font-weight: 600; cursor: pointer; }
+.btn-read:hover { background: var(--md-surface-container-high); }
+.btn-read[aria-disabled="true"] { opacity: .6; cursor: progress; }
 
 /* Day summary card. */
 .summary-card { width: 100%; background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant); border-radius: var(--radius); padding: 4px 14px; margin: 0; }
@@ -115,6 +133,20 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 .note-field label { color: var(--md-on-surface); font-weight: 600; }
 .note-input { width: 100%; box-sizing: border-box; min-height: 48px; padding: 12px 14px; border: 1px solid var(--md-outline); border-radius: var(--radius); background: var(--md-surface-container-low); color: var(--md-on-surface); font: inherit; resize: vertical; }
 .note-input:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 1px; }
+
+/* Quiet text link below everything else (the way in to "Mijn uren"). */
+.quiet-link { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 16px; margin-top: 8px; border-radius: var(--radius); color: var(--md-primary); font-weight: 400; text-decoration: none; }
+.quiet-link:hover { text-decoration: underline; }
+
+/* Own hours of one week (E9). */
+.week-title { margin: 0; font-size: 1.125rem; }
+.week-nav { width: 100%; display: flex; gap: 8px; }
+.week-nav .btn { flex: 1 1 auto; min-width: 0; padding: 12px 4px; gap: 6px; }
+.hours-list { list-style: none; margin: 0; padding: 0; width: 100%; display: flex; flex-direction: column; gap: 8px; }
+.hours-list li { padding: 10px 14px; background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant); border-radius: var(--radius); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; text-align: left; }
+.nowrap { white-space: nowrap; }
+.hours-marks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.week-total { font-variant-numeric: tabular-nums; }
 
 /* Typed enrollment code on /koppel. */
 .code-field { width: 100%; display: flex; flex-direction: column; gap: 6px; text-align: left; }

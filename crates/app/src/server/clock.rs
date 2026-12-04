@@ -1038,17 +1038,48 @@ mod tests {
         dump
     }
 
+    const MESSAGE: &str = "Vergeet de oudercontacten van morgen niet";
+
     #[sqlx::test(migrations = "../../migrations")]
-    async fn no_table_holds_the_note_or_the_name_in_plaintext(pool: PgPool) {
+    async fn no_table_holds_the_note_the_name_or_a_message_in_plaintext(pool: PgPool) {
+        use crate::api::messages::AudienceDto;
+        use crate::server::{messages, staff::StaffEnv};
+        use store::repo::role;
+
         let k = keys();
         let p = seed(&pool, &k, ZonePolicy::Flag).await;
         let r = tap(&pool, &k, p, EventKind::Start, far(), T0()).await;
         add_note_for(&pool, &k, p, r.event_id.unwrap(), NOTE, T0())
             .await
             .unwrap();
+        // HR sends a message of every audience: the body is free text too.
+        let b = BlindIndexKey::parse(&generate_key_line(1)).unwrap();
+        let hr = person::create_person(&pool, &k, &b, "Hanna Hr", None)
+            .await
+            .unwrap()
+            .id;
+        role::assign(&pool, hr, Role::Hr, None, None).await.unwrap();
+        let scope = role::scope_from_roles(hr, &role::roles_of(&pool, hr).await.unwrap()).unwrap();
+        let site_id = role::employee_sites(&pool, p).await.unwrap()[0];
+        let env = StaffEnv {
+            pool: &pool,
+            keys: &k,
+            blind: &b,
+            app_origin: "https://tijd.example.org",
+        };
+        for audience in [
+            AudienceDto::Person { person_id: p },
+            AudienceDto::Site { site_id },
+            AudienceDto::Organisation,
+        ] {
+            messages::send(&env, &scope, audience, MESSAGE)
+                .await
+                .unwrap();
+        }
         let dump = dump_all_tables(&pool).await.to_lowercase();
         assert!(dump.contains("out_of_zone"), "the dump covers time_event");
-        for needle in ["uitstap", "klas", "peeters"] {
+        assert!(dump.contains("message.sent"), "the dump covers audit_log");
+        for needle in ["uitstap", "klas", "peeters", "oudercontacten", "vergeet"] {
             assert!(!dump.contains(needle), "plaintext {needle} in the database");
         }
     }

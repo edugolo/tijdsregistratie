@@ -1,13 +1,14 @@
 //! Persistent shell of the manager, HR and admin pages: app bar with the four destinations and the
 //! signed-in person. It is the layout route of the staff pages, so it stays mounted while the
-//! content below it changes, and it loads the [`StaffContext`] once for all of them.
+//! content below it changes, and it loads the [`StaffContext`] for all of them and reloads it on
+//! request.
 
 use dioxus::prelude::*;
 
 use super::flow::SIGN_IN;
-use super::load::{Skeleton, use_loaded};
+use super::load::{Loaded, Skeleton, use_loaded, use_loaded_quiet};
 use crate::api::auth::logout;
-use crate::api::staff::{StaffContext, staff_context};
+use crate::api::staff::{StaffContext, staff_context, today_signal_count};
 use crate::client::Route;
 use crate::client::employee::use_org_name;
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -68,6 +69,7 @@ pub fn nav_items() -> Vec<StaffNav> {
 #[component]
 pub fn StaffLayout() -> Element {
     let context = use_loaded(staff_context);
+    use_context_provider(|| StaffReload(context));
     let ctx = context.get();
     let active = StaffNav::of(&use_route::<Route>());
     let items = nav_items();
@@ -86,6 +88,14 @@ pub fn StaffLayout() -> Element {
         .next()
         .map(String::from)
         .unwrap_or_default();
+    // The badge on "Vandaag" counts the signals of the whole scope; reading the route makes it
+    // refresh on every navigation. A failing call shows no badge and never leaves the page.
+    let router = router();
+    let count = use_loaded_quiet(move || {
+        let _ = router.full_route_string();
+        today_signal_count()
+    });
+    let signals = count.get().unwrap_or(0);
     rsx! {
         document::Stylesheet { href: STAFF_CSS }
         div { class: "st-shell",
@@ -101,7 +111,19 @@ pub fn StaffLayout() -> Element {
                             to: item.path(),
                             class: if Some(item) == active { "st-tab st-tab-active" } else { "st-tab" },
                             "aria-current": if Some(item) == active { "page" } else { "false" },
+                            // A label on the link itself: hidden text inside it gets a stray
+                            // space before its comma in the accessible name ("Vandaag , 1").
+                            "aria-label": (item == StaffNav::Today && signals > 0).then(|| {
+                                format!(
+                                    "{}{}",
+                                    item.label(),
+                                    fl!(LANGUAGE_LOADER, "signal-badge", count = signals)
+                                )
+                            }),
                             {item.label()}
+                            if item == StaffNav::Today && signals > 0 {
+                                span { class: "st-tab-badge", aria_hidden: "true", "{signals}" }
+                            }
                         }
                     }
                 }
@@ -136,7 +158,31 @@ pub fn StaffLayout() -> Element {
     }
 }
 
-/// Provides the loaded staff context to the pages below.
+/// Handle for pages to ask the layout to fetch the [`StaffContext`] again, for example after
+/// the list of sites changed.
+#[derive(Clone, Copy)]
+pub struct StaffReload(Loaded<StaffContext>);
+
+impl StaffReload {
+    pub fn request(self) {
+        self.0.reload();
+    }
+}
+
+/// The current staff context. Reading it subscribes the page, so pages that are already mounted
+/// re-render when it is reloaded.
+pub fn use_staff_context() -> StaffContext {
+    let first = use_context::<StaffContext>();
+    use_context::<StaffReload>().0.get().unwrap_or(first)
+}
+
+/// The handle to reload the staff context.
+pub fn use_staff_reload() -> StaffReload {
+    use_context::<StaffReload>()
+}
+
+/// Provides the first loaded staff context to the pages below; later reloads reach them through
+/// [`use_staff_context`].
 #[component]
 fn ContextScope(ctx: StaffContext, children: Element) -> Element {
     super::timing::set_org_timezone(&ctx.timezone);

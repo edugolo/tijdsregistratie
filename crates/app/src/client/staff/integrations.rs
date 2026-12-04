@@ -9,13 +9,14 @@ use super::export_fmt::{Expiry, KeyFormError, KeyStatus, check_key_form, key_sta
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::people::Confirmable;
 use super::timing::{date_label, now_ms};
 use crate::api::integrations::{
     ApiKeyDto, CreatedKeyDto, api_keys, create_api_key, revoke_api_key,
 };
-use crate::api::staff::{SiteOption, StaffContext};
+use crate::api::staff::SiteOption;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -55,7 +56,7 @@ fn expiry_label(expiry: Expiry) -> String {
 
 #[component]
 pub fn IntegrationsSection() -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let keys = use_loaded(api_keys);
     let mut creating = use_signal(|| false);
     let mut created = use_signal(|| None::<CreatedKeyDto>);

@@ -2,6 +2,8 @@
 //! and the deviation from the contract. Raw events are never changed; corrections are layered on
 //! top, and the latest correction per target wins.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use uuid::Uuid;
 
@@ -81,6 +83,54 @@ pub fn apply_corrections(
         .collect();
     effective.sort_by_key(|e| (e.event.at, e.event.kind == EventKind::Stop, e.key));
     effective
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CorrectionHistory {
+    /// Per replacement: the time its target had just before it (as recorded, set by an earlier
+    /// replacement, or added with). Additions, voids and unknown targets are left out.
+    pub previous_at: HashMap<Uuid, DateTime<Utc>>,
+    /// Per recorded event that a replacement targeted: the time it was recorded with.
+    pub original_at: HashMap<Uuid, DateTime<Utc>>,
+}
+
+/// Says what `corrections` replaced, for the history of a day and next to its effective times.
+/// Walks the corrections in the order [`apply_corrections`] lets them win (`created_at`, then
+/// position): per replacement the time its target had just before, and per recorded event its
+/// recorded time once a replacement targets it. Corrections of an unknown target are ignored,
+/// as in [`apply_corrections`].
+pub fn correction_history(
+    events: &[(Uuid, Event)],
+    corrections: &[Correction],
+) -> CorrectionHistory {
+    let mut ordered: Vec<&Correction> = corrections.iter().collect();
+    ordered.sort_by_key(|c| c.created_at);
+    let recorded: HashMap<Uuid, DateTime<Utc>> = events.iter().map(|(id, e)| (*id, e.at)).collect();
+    let mut current = recorded.clone();
+    let mut history = CorrectionHistory::default();
+    for c in ordered {
+        match c.target {
+            None => {
+                current.insert(c.id, c.at);
+            }
+            Some(target) => {
+                let Some(before) = current.get(&target).copied() else {
+                    continue;
+                };
+                // A void keeps the time: brought back by a later replacement, the event shows
+                // the time it was voided with.
+                if c.voids {
+                    continue;
+                }
+                history.previous_at.insert(c.id, before);
+                if let Some(at) = recorded.get(&target) {
+                    history.original_at.insert(target, *at);
+                }
+                current.insert(target, c.at);
+            }
+        }
+    }
+    history
 }
 
 /// Worked minus contract minutes: positive is overtime, negative is under contract.
@@ -277,6 +327,141 @@ mod tests {
         ];
         let out = apply_corrections(&ev, &[]);
         assert_eq!(out[0].event.kind, EventKind::Start);
+    }
+
+    // --- what each correction replaced ---
+
+    fn history(events: &[(Uuid, Event)], c: &[Correction]) -> CorrectionHistory {
+        correction_history(events, c)
+    }
+
+    fn previous(h: &CorrectionHistory, n: u128) -> Option<DateTime<Utc>> {
+        h.previous_at.get(&id(n)).copied()
+    }
+
+    fn original(h: &CorrectionHistory, n: u128) -> Option<DateTime<Utc>> {
+        h.original_at.get(&id(n)).copied()
+    }
+
+    #[test]
+    fn history_single_replacement_shows_the_recorded_time() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        let c = [corr(10, Some(1), EventKind::Start, t(8, 0), false, 0)];
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), Some(t(8, 12)));
+        assert_eq!(original(&h, 1), Some(t(8, 12)));
+    }
+
+    #[test]
+    fn history_second_replacement_shows_the_time_of_the_first() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        let c = [
+            corr(10, Some(1), EventKind::Start, t(8, 20), false, 0),
+            corr(11, Some(1), EventKind::Start, t(8, 0), false, 1),
+        ];
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), Some(t(8, 12)));
+        assert_eq!(previous(&h, 11), Some(t(8, 20)));
+        // The recorded time stays the original, whatever came in between.
+        assert_eq!(original(&h, 1), Some(t(8, 12)));
+        assert_eq!(apply_corrections(&ev, &c)[0].event.at, t(8, 0));
+    }
+
+    #[test]
+    fn history_follows_created_at_not_slice_order() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        let c = [
+            corr(11, Some(1), EventKind::Start, t(8, 0), false, 5),
+            corr(10, Some(1), EventKind::Start, t(8, 20), false, 1),
+        ];
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), Some(t(8, 12)));
+        assert_eq!(previous(&h, 11), Some(t(8, 20)));
+    }
+
+    #[test]
+    fn history_agrees_with_apply_corrections_on_equal_created_at() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        // Equal `created_at`: the last position wins, so 11 replaced what 10 set.
+        let c = [
+            corr(10, Some(1), EventKind::Start, t(7, 0), false, 1),
+            corr(11, Some(1), EventKind::Start, t(9, 0), false, 1),
+        ];
+        assert_eq!(apply_corrections(&ev, &c)[0].event.at, t(9, 0));
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), Some(t(8, 12)));
+        assert_eq!(previous(&h, 11), Some(t(7, 0)));
+
+        // The other way round 10 wins and replaced what 11 set: same walk, other winner.
+        let c = [
+            corr(11, Some(1), EventKind::Start, t(9, 0), false, 1),
+            corr(10, Some(1), EventKind::Start, t(7, 0), false, 1),
+        ];
+        assert_eq!(apply_corrections(&ev, &c)[0].event.at, t(7, 0));
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 11), Some(t(8, 12)));
+        assert_eq!(previous(&h, 10), Some(t(9, 0)));
+    }
+
+    #[test]
+    fn history_replacement_of_an_addition_shows_the_time_of_the_addition() {
+        let c = [
+            corr(10, None, EventKind::Stop, t(16, 0), false, 0),
+            corr(11, Some(10), EventKind::Stop, t(16, 30), false, 1),
+        ];
+        let h = history(&[], &c);
+        assert_eq!(previous(&h, 10), None, "an addition replaces nothing");
+        assert_eq!(previous(&h, 11), Some(t(16, 0)));
+        // An addition has no recorded time to show.
+        assert_eq!(original(&h, 10), None);
+    }
+
+    #[test]
+    fn history_void_and_add_replace_nothing() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        let c = [
+            corr(10, Some(1), EventKind::Start, t(8, 12), true, 0),
+            corr(11, None, EventKind::Stop, t(16, 0), false, 1),
+        ];
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), None);
+        assert_eq!(previous(&h, 11), None);
+        assert_eq!(original(&h, 1), None);
+    }
+
+    #[test]
+    fn history_replacement_after_a_void_shows_the_voided_time() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        let c = [
+            corr(10, Some(1), EventKind::Start, t(8, 20), false, 0),
+            corr(11, Some(1), EventKind::Start, t(8, 20), true, 1),
+            corr(12, Some(1), EventKind::Start, t(8, 0), false, 2),
+        ];
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), Some(t(8, 12)));
+        assert_eq!(previous(&h, 11), None);
+        assert_eq!(previous(&h, 12), Some(t(8, 20)));
+        assert_eq!(original(&h, 1), Some(t(8, 12)));
+    }
+
+    #[test]
+    fn history_ignores_corrections_of_an_unknown_target() {
+        let ev = [raw(1, EventKind::Start, 8, 12)];
+        let c = [corr(10, Some(99), EventKind::Start, t(8, 0), false, 0)];
+        let h = history(&ev, &c);
+        assert_eq!(previous(&h, 10), None);
+        assert_eq!(original(&h, 1), None);
+        assert!(h.original_at.is_empty());
+    }
+
+    #[test]
+    fn history_leaves_untouched_events_out() {
+        let ev = [
+            raw(1, EventKind::Start, 8, 12),
+            raw(2, EventKind::Stop, 17, 0),
+        ];
+        let h = history(&ev, &[]);
+        assert_eq!(h, CorrectionHistory::default());
     }
 
     #[test]
