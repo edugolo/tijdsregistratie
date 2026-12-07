@@ -176,6 +176,11 @@ pub async fn of_person(
     for (id, endpoint_enc, keys_enc) in rows {
         match open_subscription(keys, id, &endpoint_enc, keys_enc) {
             Ok(subscription) => opened.push(subscription),
+            // A key version missing from the key file is an operator mistake, not a broken row:
+            // keep the row so restoring the key brings it back.
+            Err(e @ crypto::CryptoError::UnknownKeyVersion(_)) => {
+                tracing::error!(subscription_id = %id, error = %e, "push subscription sealed with a key that is not loaded; kept");
+            }
             Err(e) => {
                 tracing::warn!(subscription_id = %id, error = %e, "push subscription cannot be decrypted; deleted");
                 unreadable.push(id);

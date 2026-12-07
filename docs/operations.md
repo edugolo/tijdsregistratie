@@ -309,6 +309,9 @@ What is stored and sent:
   Subscriptions are deleted when the push service answers 404 or 410, when the person switches the
   notifications off, when the person is deactivated, and after 10 failed sends in a row. Rotating
   the data key (`admin rotate-key`) re-encrypts them; one that cannot be decrypted is skipped.
+  When sending, a subscription that fails to decrypt is deleted, except when its key version is
+  missing from the key file: that row is kept and an error is logged, so keep every key version
+  that rows still use until `rotate-key` reports nothing left to re-encrypt.
 - `push_notice_sent` holds person id, kind and local day of each notice, so a notice goes at most
   once per person per day, also with several instances. Rows older than 90 days are removed by the
   daily purge.
