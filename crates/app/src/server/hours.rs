@@ -1086,6 +1086,9 @@ async fn exports_of_reopened(
     to: NaiveDate,
 ) -> Result<Vec<BatchSummary>> {
     let validations = validation::active_between(&mut *conn, &[site_id], from, to).await?;
+    if validations.is_empty() {
+        return Err(HoursError::NotFound);
+    }
     let mut found: Vec<BatchSummary> = Vec::new();
     for v in validations {
         for batch in
@@ -3451,7 +3454,10 @@ mod tests {
             // Wait until the correction is blocked on the lock, then let the validation commit.
             for _ in 0..1000 {
                 let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
                 )
                 .fetch_one(&pool)
                 .await
@@ -4152,7 +4158,10 @@ mod tests {
         let exporting = async {
             for _ in 0..1000 {
                 let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
                 )
                 .fetch_one(&pool)
                 .await

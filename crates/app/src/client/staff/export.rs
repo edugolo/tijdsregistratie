@@ -663,7 +663,7 @@ fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element
                                                                     }
                                                                 },
                                                                 None => rsx! {
-                                                                    span { class: "st-reason", {superseded_label(&sup).trim_end_matches(':')} }
+                                                                    span { class: "st-reason", {superseded_label(&sup).trim_end_matches(':').to_string()} }
                                                                 },
                                                             }
                                                         }

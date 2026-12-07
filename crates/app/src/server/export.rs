@@ -2160,7 +2160,10 @@ mod tests {
         let releasing = async {
             for _ in 0..1000 {
                 let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
                 )
                 .fetch_one(&pool)
                 .await
