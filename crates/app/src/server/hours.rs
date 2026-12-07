@@ -4179,4 +4179,152 @@ mod tests {
         assert!(matches!(result, Err(HoursError::Exported { .. })));
         assert!(is_validated(&pool, s.site_a, 3).await);
     }
+
+    /// A manager of schools A and B, a second manager of school A only, and a third school C
+    /// with an employee who has one day of events like those of Eva and Bob.
+    struct Shared {
+        site_c: Uuid,
+        emp_c: Uuid,
+        both: Uuid,
+        second_a: Uuid,
+    }
+
+    async fn shared_managers(pool: &PgPool, k: &Keys, s: &Seed) -> Shared {
+        let site_c = site::create_site(pool, &k.0, &site_input("School C"))
+            .await
+            .unwrap()
+            .id;
+        let emp_c = mk_person(pool, k, "Cleo Employee", Role::Employee, Some(site_c)).await;
+        let both = mk_person(pool, k, "Bea Manager", Role::Manager, Some(s.site_a)).await;
+        role::assign(pool, both, Role::Manager, Some(s.site_b), None)
+            .await
+            .unwrap();
+        let second_a = mk_person(pool, k, "Sam Manager", Role::Manager, Some(s.site_a)).await;
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(pool)
+            .await
+            .unwrap();
+        for (person, site) in [(s.emp_a, s.site_a), (s.emp_b, s.site_b), (emp_c, site_c)] {
+            for (kind, t) in [
+                (EventKind::Start, at(2, 7, 0)),
+                (EventKind::Stop, at(2, 15, 30)),
+            ] {
+                clock(pool, k, person, site, kind, t, ZoneStatus::InZone).await;
+            }
+        }
+        Shared {
+            site_c,
+            emp_c,
+            both,
+            second_a,
+        }
+    }
+
+    async fn people_in_hours(e: &StaffEnv<'_>, who: &StaffScope) -> Vec<Uuid> {
+        let out = hours(e, who, d(2), d(3), None, None, now()).await.unwrap();
+        let mut ids: Vec<Uuid> = out.people.iter().map(|p| p.person_id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+        ids.sort();
+        ids
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_of_two_schools_works_on_both_and_not_on_a_third(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let m = shared_managers(&pool, &k, &s).await;
+        let e = env(&pool, &k);
+        let both = scope(&pool, m.both).await;
+        assert_eq!(
+            people_in_hours(&e, &both).await,
+            sorted(vec![s.emp_a, s.emp_b])
+        );
+        let only_c = hours(&e, &both, d(2), d(3), Some(m.site_c), None, now()).await;
+        assert_eq!(only_c.unwrap_err(), HoursError::Forbidden);
+        assert_eq!(
+            hours(&e, &both, d(2), d(3), None, Some(m.emp_c), now())
+                .await
+                .unwrap_err(),
+            HoursError::NotFound
+        );
+        validate_period(&e, &both, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        validate_period(&e, &both, s.site_b, d(1), d(7), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_period(&e, &both, m.site_c, d(1), d(7), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        assert!(is_validated(&pool, s.site_a, 3).await);
+        assert!(is_validated(&pool, s.site_b, 3).await);
+        assert!(!is_validated(&pool, m.site_c, 3).await);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn two_managers_of_one_school_see_the_same_people_and_each_others_validation(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let m = shared_managers(&pool, &k, &s).await;
+        let e = env(&pool, &k);
+        let second = scope(&pool, m.second_a).await;
+        for who in [&s.mgr_a, &second] {
+            assert_eq!(people_in_hours(&e, who).await, vec![s.emp_a]);
+        }
+        validate_period(&e, &second, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let seen = period_status(&e, &s.mgr_a, s.site_a, d(1), d(7))
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].validated_by_name, "Sam Manager");
+        assert_eq!(
+            validate_period(&e, &s.mgr_a, s.site_a, d(1), d(7), now())
+                .await
+                .unwrap_err(),
+            HoursError::Conflict("overlap")
+        );
+        let out = hours(&e, &s.mgr_a, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        assert!(out.people[0].days[0].flags.validated);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn removing_a_school_from_a_manager_ends_access_on_the_next_request(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let m = shared_managers(&pool, &k, &s).await;
+        let e = env(&pool, &k);
+        // Every request builds the scope from the roles in the database, as the server does.
+        assert_eq!(
+            people_in_hours(&e, &scope(&pool, m.both).await).await,
+            sorted(vec![s.emp_a, s.emp_b])
+        );
+        staff::set_person_sites(&e, &s.admin, m.both, vec![s.site_a])
+            .await
+            .unwrap();
+        let after = scope(&pool, m.both).await;
+        assert_eq!(after.site_ids, vec![s.site_a]);
+        assert_eq!(people_in_hours(&e, &after).await, vec![s.emp_a]);
+        assert_eq!(
+            validate_period(&e, &after, s.site_b, d(1), d(7), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        validate_period(&e, &after, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+    }
 }
