@@ -221,7 +221,17 @@ pub async fn start(
         .await
         .map_err(store::repo::RepoError::from)?;
     // One open row per admin: whatever an earlier session left open is closed first.
-    repo::close_open_of_admin(&mut *tx, scope.person_id, now, EndReason::Expired).await?;
+    for (closed_target, how) in repo::close_open_of_admin(&mut *tx, scope.person_id, now).await? {
+        audit::record(
+            &mut *tx,
+            Some(scope.person_id),
+            "impersonation.end",
+            "person",
+            Some(closed_target),
+            &[how.as_str()],
+        )
+        .await?;
+    }
     let id = match repo::start(
         &mut *tx,
         env.keys,
@@ -571,34 +581,64 @@ mod tests {
         assert!(!view_only_allows(&Method::DELETE, "/beheer"));
     }
 
+    /// The source of every `src/api` module and its name, from one list.
+    macro_rules! api_modules {
+        ($($name:literal),* $(,)?) => {
+            (
+                &[$(include_str!(concat!("../api/", $name, ".rs"))),*],
+                &[$($name),*],
+            )
+        };
+    }
+
+    const API_MODULES: (&[&str], &[&str]) = api_modules!(
+        "auth",
+        "clock",
+        "days_off",
+        "export",
+        "follow_up",
+        "geocode",
+        "hours",
+        "impersonation",
+        "integrations",
+        "messages",
+        "my_hours",
+        "push",
+        "setup",
+        "staff",
+    );
+
     /// Every server function route declared under `src/api`.
     fn declared_routes() -> Vec<String> {
-        [
-            include_str!("../api/auth.rs"),
-            include_str!("../api/clock.rs"),
-            include_str!("../api/days_off.rs"),
-            include_str!("../api/export.rs"),
-            include_str!("../api/follow_up.rs"),
-            include_str!("../api/geocode.rs"),
-            include_str!("../api/hours.rs"),
-            include_str!("../api/impersonation.rs"),
-            include_str!("../api/integrations.rs"),
-            include_str!("../api/messages.rs"),
-            include_str!("../api/mod.rs"),
-            include_str!("../api/my_hours.rs"),
-            include_str!("../api/push.rs"),
-            include_str!("../api/setup.rs"),
-            include_str!("../api/staff.rs"),
-        ]
-        .iter()
-        .flat_map(|source| source.lines())
-        .filter_map(|line| {
-            let rest = line
-                .strip_prefix("#[post(\"")
-                .or_else(|| line.strip_prefix("#[get(\""))?;
-            rest.split('"').next().map(str::to_string)
-        })
-        .collect()
+        API_MODULES
+            .0
+            .iter()
+            .chain([&include_str!("../api/mod.rs")])
+            .iter()
+            .flat_map(|source| source.lines())
+            .filter_map(|line| {
+                let rest = line
+                    .strip_prefix("#[post(\"")
+                    .or_else(|| line.strip_prefix("#[get(\""))?;
+                rest.split('"').next().map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_api_module_is_scanned_for_routes() {
+        let declared = include_str!("../api/mod.rs");
+        let modules: Vec<&str> = declared
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub mod ")?.strip_suffix(';'))
+            .collect();
+        assert!(modules.len() > 10);
+        for module in modules {
+            assert!(
+                API_MODULES.1.contains(&module),
+                "api/{module}.rs is not in declared_routes"
+            );
+        }
     }
 
     #[test]
@@ -1004,7 +1044,23 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(closed.as_deref(), Some("expired"));
+        // Closed before its time limit: replaced, and audited like every other end.
+        assert_eq!(closed.as_deref(), Some("replaced"));
+        let ends: Vec<(Option<Uuid>, Option<Uuid>, Vec<String>)> = sqlx::query_as(
+            "SELECT actor_id, entity_id, changed_fields FROM audit_log \
+             WHERE action = 'impersonation.end'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ends,
+            vec![(
+                Some(fx.admin),
+                Some(fx.employee),
+                vec!["replaced".to_string()]
+            )]
+        );
         // The database allows only one open row per admin.
         let again = sqlx::query(
             "INSERT INTO impersonation (id, admin_id, target_id, reason_enc, expires_at) \

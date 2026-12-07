@@ -12,7 +12,7 @@ CREATE TABLE impersonation (
     started_at  timestamptz NOT NULL DEFAULT now(),
     expires_at  timestamptz NOT NULL,
     ended_at    timestamptz,
-    end_reason  text CHECK (end_reason IN ('ended', 'expired', 'logout', 'revoked')),
+    end_reason  text CHECK (end_reason IN ('ended', 'expired', 'logout', 'revoked', 'replaced')),
     CHECK (admin_id <> target_id),
     CHECK (expires_at > started_at),
     CHECK ((ended_at IS NULL) = (end_reason IS NULL))

@@ -19,8 +19,10 @@ const REASON_COLUMN: &str = "reason";
 pub enum EndReason {
     /// The admin stopped it.
     Ended,
-    /// The time limit passed, or an open row was closed by a newer start.
+    /// The time limit passed.
     Expired,
+    /// A newer start of the same admin closed it before its time limit.
+    Replaced,
     /// The admin lost the admin role or the target stopped being eligible.
     Revoked,
     /// The admin signed out.
@@ -32,6 +34,7 @@ impl EndReason {
         match self {
             Self::Ended => "ended",
             Self::Expired => "expired",
+            Self::Replaced => "replaced",
             Self::Revoked => "revoked",
             Self::Logout => "logout",
         }
@@ -41,6 +44,7 @@ impl EndReason {
         match value {
             "ended" => Ok(Self::Ended),
             "expired" => Ok(Self::Expired),
+            "replaced" => Ok(Self::Replaced),
             "revoked" => Ok(Self::Revoked),
             "logout" => Ok(Self::Logout),
             _ => Err(RepoError::InvalidValue("end_reason")),
@@ -114,23 +118,26 @@ pub async fn start<'e>(
     Ok(id)
 }
 
-/// Closes every open impersonation of `admin_id` (a new start replaces them). Returns how many.
+/// Closes every open impersonation of `admin_id` at `at` (a new start replaces them): `expired`
+/// when its time limit had passed, else `replaced`. Returns the target and how each ended, so the
+/// caller can audit them.
 pub async fn close_open_of_admin<'e>(
     executor: impl PgExecutor<'e>,
     admin_id: Uuid,
     at: DateTime<Utc>,
-    reason: EndReason,
-) -> Result<u64> {
-    let done = sqlx::query(
-        "UPDATE impersonation SET ended_at = $2, end_reason = $3 \
-         WHERE admin_id = $1 AND ended_at IS NULL",
+) -> Result<Vec<(Uuid, EndReason)>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "UPDATE impersonation SET ended_at = $2, \
+         end_reason = CASE WHEN expires_at <= $2 THEN 'expired' ELSE 'replaced' END \
+         WHERE admin_id = $1 AND ended_at IS NULL RETURNING target_id, end_reason",
     )
     .bind(admin_id)
     .bind(at)
-    .bind(reason.as_str())
-    .execute(executor)
+    .fetch_all(executor)
     .await?;
-    Ok(done.rows_affected())
+    rows.into_iter()
+        .map(|(target, reason)| Ok((target, EndReason::parse(&reason)?)))
+        .collect()
 }
 
 /// Ends the impersonation. Returns false when it was already ended (the first end stays).

@@ -842,7 +842,7 @@ clocks, notes or changes anything as someone else.
   admin's again (not signed out). The `impersonation` row is the source of truth on every request (open, this admin, this target, not past `expires_at`); a mark in the session without such a row is dropped, so a session saved by a concurrent request cannot bring an ended one back. Losing the admin role or an ineligible target ends it as `revoked`. The banner polls `POST /api/impersonation/status` every 30 seconds
   and returns to Mensen when it ended. A session that lapses without a logout leaves a row without
   `ended_at` whose `expires_at` has passed; there is at most one open row per admin (partial unique
-  index) and the admin's next start closes it as `expired`. A deactivated admin's rows stay open
+  index) and the admin's next start closes it (`expired` once past its limit, else `replaced`, with an `impersonation.end` row). A deactivated admin's rows stay open
   but harmless (the session is gone).
 - **The guard** (fail closed, not per function): the session guard in `server/auth.rs`
   (`HttpGuard::view_only_refusal`) runs on every request. While the session is in impersonation mode
@@ -862,7 +862,7 @@ clocks, notes or changes anything as someone else.
   `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
   `/api/hours/period-status`.
 - **Audit**: table `impersonation` (id, admin_id, target_id, reason_enc, started_at, expires_at,
-  ended_at, end_reason `ended|expired|logout`); the only allowed update ends a row once (trigger),
+  ended_at, end_reason `ended|expired|logout|revoked|replaced`); the only allowed update ends a row once (trigger),
   no deletes. `audit_log` rows (actor = the admin, entity `person` = the target, ids only):
   `impersonation.start` (field `reason`), `impersonation.end` (field = how it ended),
   `impersonation.request` for every request to `/api/` made meanwhile and `impersonation.refused`

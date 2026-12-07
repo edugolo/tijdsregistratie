@@ -361,7 +361,8 @@ looking along is a row in `impersonation`; the reason is encrypted, so it is onl
 the application's key. Review with SQL (ids and times only):
 
 ```sql
--- who looked along as whom, when and how it ended (open rows past expires_at: the session lapsed)
+-- who looked along as whom, when and how it ended (end_reason: ended, expired, logout, revoked,
+-- replaced; open rows past expires_at: the session lapsed)
 SELECT admin_id, target_id, started_at, expires_at, ended_at, end_reason
 FROM impersonation ORDER BY started_at DESC;
 
