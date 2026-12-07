@@ -16,6 +16,61 @@ const CHECKSUM_SHOWN: usize = 12;
 const FALLBACK_FILENAME: &str = "export";
 const KEY_NAME_MAX_CHARS: usize = 100;
 
+/// Largest profile TOML the server accepts, in bytes; the file picker refuses bigger files.
+pub const PROFILE_TOML_MAX_BYTES: usize = 65_536;
+
+/// Why a chosen profile file cannot be used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProfileFileError {
+    TooLarge,
+    NotUtf8,
+}
+
+/// Whether a file of `size` bytes is small enough to be read at all.
+pub fn profile_file_size_ok(size: u64) -> bool {
+    usize::try_from(size).is_ok_and(|size| size <= PROFILE_TOML_MAX_BYTES)
+}
+
+/// The text of a chosen profile file: at most [`PROFILE_TOML_MAX_BYTES`], valid UTF-8, without a
+/// leading byte order mark.
+pub fn decode_profile_file(bytes: &[u8]) -> Result<String, ProfileFileError> {
+    if bytes.len() > PROFILE_TOML_MAX_BYTES {
+        return Err(ProfileFileError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ProfileFileError::NotUtf8)?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string())
+}
+
+/// The top-level `name = "..."` of a profile TOML (before the first table header), if any.
+pub fn profile_name_from_toml(toml: &str) -> Option<String> {
+    let value = toml
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| {
+            let rest = line.strip_prefix("name")?.trim_start().strip_prefix('=')?;
+            Some(rest.trim_start())
+        })?;
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut name = String::new();
+    let mut chars = value[1..].chars();
+    loop {
+        match chars.next()? {
+            c if c == quote => break,
+            '\\' if quote == '"' => name.push(chars.next()?),
+            c => name.push(c),
+        }
+    }
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// A file name without its extension, as a fallback profile name.
+pub fn profile_name_from_file_name(file: &str) -> Option<String> {
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem).trim();
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
 /// `from` is not after `to` and the period is at most [`MAX_EXPORT_DAYS`] days.
 pub fn export_range_valid(from: NaiveDate, to: NaiveDate) -> bool {
     (0..MAX_EXPORT_DAYS).contains(&(to - from).num_days())
@@ -240,6 +295,87 @@ mod tests {
     use super::*;
     use crate::api::export::{MissingPayrollDto, UnencodablePersonDto, UnvalidatedPeriodDto};
     use serde_json::json;
+
+    #[test]
+    fn profile_file_size_limit_is_the_server_limit() {
+        assert!(profile_file_size_ok(65_536));
+        assert!(!profile_file_size_ok(65_537));
+    }
+
+    #[test]
+    fn decode_accepts_text_up_to_the_limit() {
+        assert_eq!(
+            decode_profile_file(b"name = \"x\"\n").as_deref(),
+            Ok("name = \"x\"\n")
+        );
+        assert_eq!(
+            decode_profile_file(&vec![b'a'; 65_536]).map(|t| t.len()),
+            Ok(65_536)
+        );
+        assert_eq!(
+            decode_profile_file(&vec![b'a'; 65_537]),
+            Err(ProfileFileError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn decode_strips_a_byte_order_mark() {
+        assert_eq!(
+            decode_profile_file(b"\xEF\xBB\xBFa = 1").as_deref(),
+            Ok("a = 1")
+        );
+    }
+
+    #[test]
+    fn decode_refuses_other_encodings() {
+        assert_eq!(
+            decode_profile_file(&[0x6e, 0xff, 0xfe]),
+            Err(ProfileFileError::NotUtf8)
+        );
+    }
+
+    #[test]
+    fn name_is_read_from_the_top_level_line() {
+        let toml = "profile_version = 1\nname = \"Loon CSV\"\nformat = \"csv\"\n";
+        assert_eq!(profile_name_from_toml(toml).as_deref(), Some("Loon CSV"));
+        assert_eq!(
+            profile_name_from_toml("  name=\"A\"  # c").as_deref(),
+            Some("A")
+        );
+        assert_eq!(profile_name_from_toml("name = 'B'").as_deref(), Some("B"));
+        assert_eq!(
+            profile_name_from_toml("name = \"Zeg \\\"hoi\\\"\"").as_deref(),
+            Some("Zeg \"hoi\"")
+        );
+    }
+
+    #[test]
+    fn name_ignores_other_keys_tables_and_blanks() {
+        assert_eq!(profile_name_from_toml(""), None);
+        assert_eq!(profile_name_from_toml("names = \"x\""), None);
+        assert_eq!(
+            profile_name_from_toml("description = \"name = \\\"x\\\"\""),
+            None
+        );
+        assert_eq!(profile_name_from_toml("[[columns]]\nname = \"x\""), None);
+        assert_eq!(profile_name_from_toml("name = \"  \""), None);
+        assert_eq!(profile_name_from_toml("name = 5"), None);
+    }
+
+    #[test]
+    fn name_from_file_name_drops_the_extension() {
+        assert_eq!(
+            profile_name_from_file_name("loon.toml").as_deref(),
+            Some("loon")
+        );
+        assert_eq!(
+            profile_name_from_file_name("a.b.toml").as_deref(),
+            Some("a.b")
+        );
+        assert_eq!(profile_name_from_file_name("loon").as_deref(), Some("loon"));
+        assert_eq!(profile_name_from_file_name(".toml"), None);
+        assert_eq!(profile_name_from_file_name(""), None);
+    }
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()

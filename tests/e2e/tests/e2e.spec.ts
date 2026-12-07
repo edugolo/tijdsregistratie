@@ -1,4 +1,6 @@
 import { expect, test, Browser, Page, Request } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Client } from 'pg';
 import {
   AT_SCHOOL,
@@ -954,6 +956,35 @@ test('7h. admin copies a profile, sees the errors of a wrong one and deactivates
   await copy.getByRole('button', { name: 'Uitschakelen' }).click();
   await copy.getByRole('button', { name: 'Ja', exact: true }).click();
   await expect(copy).toContainText('Uitgeschakeld');
+});
+
+test('7h2. admin starts a new profile from a file and deactivates it', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Export', exact: true }).click();
+  await page.getByRole('button', { name: 'Nieuw profiel', exact: true }).click();
+  const toml = page.getByLabel('Instellingen van het profiel');
+  await expect(toml).toHaveValue('');
+  await page.getByRole('button', { name: 'Bewaren' }).click();
+  await expect(page.getByText('Geef een naam van 1 tot 100 tekens.')).toBeVisible();
+
+  const source = readFileSync(resolve(__dirname, '../../../config/export-profiles/generic-csv.toml'), 'utf8');
+  const loaded = source.replace('name = "Generic CSV"', 'name = "Bestandsprofiel e2e"');
+  await page.getByLabel('Bestand kiezen').setInputFiles({
+    name: 'bestandsprofiel.toml',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(loaded, 'utf8'),
+  });
+  await expect(page.getByText('Bestand geladen: bestandsprofiel.toml')).toBeVisible();
+  await expect(toml).toHaveValue(loaded);
+  await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('Bestandsprofiel e2e');
+
+  await page.getByRole('button', { name: 'Bewaren' }).click();
+  const row = page.getByRole('listitem').filter({ hasText: 'Bestandsprofiel e2e' });
+  await expect(row).toContainText('Eigen profiel');
+  await row.getByRole('button', { name: 'Uitschakelen' }).click();
+  await row.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(row).toContainText('Uitgeschakeld');
 });
 
 test('7i. admin makes an API key, sees it once, uses it and revokes it', async ({ request }) => {

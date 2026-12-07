@@ -1,10 +1,13 @@
 //! "Export" under Instellingen (admins): the shipped and custom export profiles, a TOML editor
-//! for copies of them and deactivating custom profiles.
+//! for new profiles, loaded files and copies of the shipped ones, and deactivating custom profiles.
 
 use dioxus::prelude::*;
 use uuid::Uuid;
 
-use super::export_fmt::profile_messages;
+use super::export_fmt::{
+    ProfileFileError, decode_profile_file, profile_file_size_ok, profile_messages,
+    profile_name_from_file_name, profile_name_from_toml,
+};
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
@@ -41,6 +44,25 @@ pub fn ProfilesSection() -> Element {
         h2 { {fl!(LANGUAGE_LOADER, "profiles-title")} }
         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "profiles-intro")} }
         ErrorNotice { message }
+        if draft().is_none() {
+            div { class: "st-inline",
+                button {
+                    class: "st-btn st-btn-tonal",
+                    r#type: "button",
+                    onclick: move |_| {
+                        draft
+                            .set(
+                                Some(Draft {
+                                    id: None,
+                                    name: String::new(),
+                                    toml: String::new(),
+                                }),
+                            );
+                    },
+                    {fl!(LANGUAGE_LOADER, "profiles-new-title")}
+                }
+            }
+        }
         if let Some(current) = draft() {
             ProfileEditor {
                 key: "{current.id:?}-{current.name}",
@@ -154,6 +176,8 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
     let mut name_problem = use_signal(|| false);
     let mut problems = use_signal(Vec::<String>::new);
     let mut busy = use_signal(|| false);
+    let mut loaded_file = use_signal(|| None::<String>);
+    let mut file_problem = use_signal(|| None::<ProfileFileError>);
     let message = use_signal(|| None::<String>);
     let title = if id.is_some() {
         fl!(LANGUAGE_LOADER, "profiles-edit-title")
@@ -218,10 +242,72 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
                     oninput: move |e| name.set(e.value()),
                 }
             }
+            div { class: "st-field",
+                label { class: "st-btn st-btn-tonal st-file-pick",
+                    {fl!(LANGUAGE_LOADER, "profiles-file-pick")}
+                    input {
+                        id: "profile-file",
+                        class: "st-visually-hidden",
+                        r#type: "file",
+                        accept: ".toml,text/plain",
+                        aria_describedby: file_problem().map(|_| error_id("profile-file")),
+                        onchange: move |e| {
+                            let Some(file) = e.files().into_iter().next() else {
+                                return;
+                            };
+                            spawn(async move {
+                                loaded_file.set(None);
+                                file_problem.set(None);
+                                let read = if profile_file_size_ok(file.size()) {
+                                    match file.read_bytes().await {
+                                        Ok(bytes) => decode_profile_file(&bytes),
+                                        Err(_) => Err(ProfileFileError::NotUtf8),
+                                    }
+                                } else {
+                                    Err(ProfileFileError::TooLarge)
+                                };
+                                match read {
+                                    Ok(text) => {
+                                        let file_name = file.name();
+                                        if name.read().trim().is_empty() {
+                                            let found = profile_name_from_toml(&text)
+                                                .or_else(|| profile_name_from_file_name(&file_name));
+                                            if let Some(found) = found {
+                                                name.set(found);
+                                                name_problem.set(false);
+                                            }
+                                        }
+                                        toml.set(text);
+                                        loaded_file.set(Some(file_name));
+                                    }
+                                    Err(problem) => file_problem.set(Some(problem)),
+                                }
+                            });
+                        },
+                    }
+                }
+                if let Some(problem) = file_problem() {
+                    span { class: "st-error", id: error_id("profile-file"), role: "alert",
+                        Icon { kind: IconKind::Alert, size: 14 }
+                        {
+                            match problem {
+                                ProfileFileError::TooLarge => fl!(LANGUAGE_LOADER, "profiles-err-file-large"),
+                                ProfileFileError::NotUtf8 => fl!(LANGUAGE_LOADER, "profiles-err-file-read"),
+                            }
+                        }
+                    }
+                }
+                if let Some(file_name) = loaded_file() {
+                    p { class: "st-sub", role: "status",
+                        {fl!(LANGUAGE_LOADER, "profiles-file-loaded", file = file_name)}
+                    }
+                }
+            }
             Field {
                 control_id: "profile-toml",
                 label: fl!(LANGUAGE_LOADER, "profiles-toml"),
                 textarea {
+                    placeholder: fl!(LANGUAGE_LOADER, "profiles-toml-placeholder"),
                     id: "profile-toml",
                     class: "st-input st-textarea st-code",
                     rows: "18",

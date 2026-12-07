@@ -150,7 +150,8 @@ and `skip_zero`.
 
 ## Custom profiles and batches in the app
 
-Admins can copy a shipped profile, edit its TOML (validated with the same rules before saving, all
+Admins can start a new profile, load its TOML from a `.toml` file (up to 64 KiB, UTF-8; the name is
+taken from the file when left empty) or copy a shipped profile, and edit the TOML (validated with the same rules before saving, all
 problems listed) and deactivate it; HR and admins use profiles for exports. Custom profiles live in
 the `export_profile` table; deactivating one keeps its history. Every export is recorded as a batch
 (profile, period, sites, time basis, row count, SHA-256, who or which API key) without the file or
