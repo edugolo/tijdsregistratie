@@ -244,7 +244,7 @@ fn PersonRow(person: PersonRowDto, selected: bool, on_select: EventHandler<Uuid>
                 onclick: move |_| on_select.call(id),
                 span { class: "st-row-name", "{person.name}" }
                 span { class: "st-row-school", "{schools}" }
-                span { class: "st-row-chips",
+                span { class: "st-row-chips st-person-chips",
                     span { class: "{role_class}", {role_label(role)} }
                     if !person.active {
                         span { class: "st-chip st-chip-neutral", {fl!(LANGUAGE_LOADER, "chip-inactive")} }
