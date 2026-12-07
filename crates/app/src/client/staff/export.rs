@@ -654,10 +654,17 @@ fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element
                                                                 Icon { kind: IconKind::Alert, size: 14 }
                                                                 {fl!(LANGUAGE_LOADER, "export-history-superseded")}
                                                             }
-                                                            FreeText {
-                                                                class: "st-reason",
-                                                                label: Some(superseded_label(&sup)),
-                                                                text: sup.reason.clone(),
+                                                            match sup.reason.clone() {
+                                                                Some(reason) => rsx! {
+                                                                    FreeText {
+                                                                        class: "st-reason",
+                                                                        label: Some(superseded_label(&sup)),
+                                                                        text: reason,
+                                                                    }
+                                                                },
+                                                                None => rsx! {
+                                                                    span { class: "st-reason", {superseded_label(&sup).trim_end_matches(':')} }
+                                                                },
                                                             }
                                                         }
                                                     }

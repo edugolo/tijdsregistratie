@@ -24,3 +24,10 @@ CREATE TRIGGER export_batch_supersession_append_only
 CREATE TRIGGER export_batch_supersession_no_truncate
     BEFORE TRUNCATE ON export_batch_supersession
     FOR EACH STATEMENT EXECUTE FUNCTION forbid_truncate();
+
+-- The sites whose validations an export relied on: the selected sites plus the sites outside the
+-- selection where someone worked on an exported day. A reopen of any of them has to supersede the
+-- export. NULL for batches made before this column existed (append-only: no backfill); those fall
+-- back to `site_ids`.
+ALTER TABLE export_batch ADD COLUMN validated_site_ids uuid[]
+    CHECK (validated_site_ids IS NULL OR cardinality(validated_site_ids) > 0);

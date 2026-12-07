@@ -301,7 +301,8 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             }
             if let (Some(site_id), Some(site_name), Some((from, to))) = (site(), site_name, range_now) {
                 ValidationBar {
-                    key: "{site_id}",
+                    // A new site or range starts without the warning, the form and the reason.
+                    key: "{site_id}-{from}-{to}",
                     site_id,
                     site_name,
                     from,

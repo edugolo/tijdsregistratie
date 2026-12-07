@@ -186,8 +186,9 @@ pub struct ExportBatchDto {
 pub struct SupersededDto {
     pub at_ms: i64,
     pub by_name: Option<String>,
-    /// Free text an admin typed. Show it apart from the text around it.
-    pub reason: String,
+    /// Free text an admin typed. Show it apart from the text around it. `None` when it cannot
+    /// be read any more (an old key version was removed).
+    pub reason: Option<String>,
 }
 
 /// Shipped profiles and custom ones. HR sees active custom profiles only; admins all.

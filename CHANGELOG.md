@@ -23,8 +23,10 @@ All notable changes to this project are documented in this file. The format is b
 
 - Reopening an exported period through `POST /api/hours/reopen` now answers `409 period exported`
   (details: the exports); `POST /api/hours/reopen-exported` is the admin-only way.
-- An export now waits for a reopen of the same site that is running, and the other way round, so a
-  batch never records a period that was reopened a moment before.
+- An export now takes the validation lock of every site while it renders, so a batch never records
+  a period that was reopened a moment before; validating or reopening hours waits for a running
+  export. A reopen also checks the exports of the whole validation it reopens, and of the sites
+  outside an export's selection whose days it used.
 - Settings, Export and the export screen show the shipped export profiles, and the problems found
   in a profile, in Flemish.
 - The UI says "vestiging" instead of "school", so organisations other than schools can use the app.

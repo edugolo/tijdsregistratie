@@ -18,6 +18,9 @@ pub struct NewBatch<'a> {
     pub period_from: NaiveDate,
     pub period_to: NaiveDate,
     pub site_ids: &'a [Uuid],
+    /// The sites whose validations the export relied on: `site_ids` and the sites outside them
+    /// where someone worked on an exported day.
+    pub validated_site_ids: &'a [Uuid],
     /// `registered` or `contract`.
     pub time_basis: &'a str,
     pub row_count: i32,
@@ -34,6 +37,8 @@ pub struct Batch {
     pub period_from: NaiveDate,
     pub period_to: NaiveDate,
     pub site_ids: Vec<Uuid>,
+    /// `None` for batches made before the column existed: `site_ids` then.
+    pub validated_site_ids: Option<Vec<Uuid>>,
     pub time_basis: String,
     pub row_count: i32,
     pub sha256: String,
@@ -44,16 +49,16 @@ pub struct Batch {
 
 macro_rules! columns {
     () => {
-        "id, profile, profile_sha256, period_from, period_to, site_ids, time_basis, row_count, \
-         sha256, created_by, api_key_id, created_at"
+        "id, profile, profile_sha256, period_from, period_to, site_ids, validated_site_ids, \
+         time_basis, row_count, sha256, created_by, api_key_id, created_at"
     };
 }
 
 pub async fn insert<'e>(db: impl PgExecutor<'e>, batch: &NewBatch<'_>) -> Result<Batch> {
     Ok(sqlx::query_as(concat!(
         "INSERT INTO export_batch (profile, profile_sha256, period_from, period_to, site_ids, \
-         time_basis, row_count, sha256, created_by, api_key_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
+         validated_site_ids, time_basis, row_count, sha256, created_by, api_key_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ",
         columns!()
     ))
     .bind(batch.profile)
@@ -61,6 +66,7 @@ pub async fn insert<'e>(db: impl PgExecutor<'e>, batch: &NewBatch<'_>) -> Result
     .bind(batch.period_from)
     .bind(batch.period_to)
     .bind(batch.site_ids)
+    .bind(batch.validated_site_ids)
     .bind(batch.time_basis)
     .bind(batch.row_count)
     .bind(batch.sha256)
@@ -102,7 +108,8 @@ pub struct BatchSummary {
     pub created_at: DateTime<Utc>,
 }
 
-/// The batches that cover part of `[from, to]` for the site and are not superseded yet: the
+/// The batches that relied on the site's validations (`validated_site_ids`, or `site_ids` for
+/// older batches) and cover part of `[from, to]` and are not superseded yet: the
 /// exports a reopen of that period would change the hours of. Oldest first. Call
 /// `validation::lock_site` first in the same transaction, so no export of the site runs between
 /// this check and the reopen.
@@ -114,7 +121,7 @@ pub async fn overlapping<'e>(
 ) -> Result<Vec<BatchSummary>> {
     Ok(sqlx::query_as(
         "SELECT b.id, b.period_from, b.period_to, b.created_at FROM export_batch b \
-         WHERE $1 = ANY(b.site_ids) AND b.period_from <= $3 AND b.period_to >= $2 \
+         WHERE $1 = ANY(COALESCE(b.validated_site_ids, b.site_ids)) AND b.period_from <= $3 AND b.period_to >= $2 \
          AND NOT EXISTS (SELECT 1 FROM export_batch_supersession s WHERE s.batch_id = b.id) \
          ORDER BY b.created_at, b.id",
     )
@@ -131,7 +138,8 @@ pub struct Supersession {
     pub batch_id: Uuid,
     pub superseded_at: DateTime<Utc>,
     pub superseded_by: Uuid,
-    pub reason: String,
+    /// `None` when the reason cannot be decrypted (an old key version was removed).
+    pub reason: Option<String>,
 }
 
 /// Marks a batch as superseded, with an encrypted reason. Returns the id of the new row, or
@@ -157,31 +165,58 @@ pub async fn supersede<'e>(
     .await?)
 }
 
-/// The supersessions of the given batches, reasons decrypted.
+/// The supersessions of the given batches, reasons decrypted. A reason that cannot be decrypted
+/// is skipped (logged with the ids only): the supersession itself still counts.
 pub async fn supersessions<'e>(
     db: impl PgExecutor<'e>,
     keys: &DataKeys,
     batch_ids: &[Uuid],
 ) -> Result<Vec<Supersession>> {
-    let rows: Vec<(Uuid, Uuid, DateTime<Utc>, Uuid, Vec<u8>)> = sqlx::query_as(
+    let rows: Vec<SupersessionRow> = sqlx::query_as(
         "SELECT id, batch_id, superseded_at, superseded_by, reason_enc \
          FROM export_batch_supersession WHERE batch_id = ANY($1)",
     )
     .bind(batch_ids)
     .fetch_all(db)
     .await?;
-    rows.into_iter()
-        .map(
-            |(id, batch_id, superseded_at, superseded_by, blob)| -> Result<Supersession> {
-                Ok(Supersession {
-                    batch_id,
-                    superseded_at,
-                    superseded_by,
-                    reason: open_str(keys, SUPERSESSION_TABLE, REASON_COLUMN, id, &blob)?,
-                })
-            },
-        )
-        .collect()
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let reason = match open_str(
+                keys,
+                SUPERSESSION_TABLE,
+                REASON_COLUMN,
+                row.id,
+                &row.reason_enc,
+            ) {
+                Ok(reason) => Some(reason),
+                Err(e) => {
+                    tracing::warn!(
+                        supersession_id = %row.id,
+                        batch_id = %row.batch_id,
+                        error = %e,
+                        "supersession reason cannot be decrypted; skipped"
+                    );
+                    None
+                }
+            };
+            Supersession {
+                batch_id: row.batch_id,
+                superseded_at: row.superseded_at,
+                superseded_by: row.superseded_by,
+                reason,
+            }
+        })
+        .collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct SupersessionRow {
+    id: Uuid,
+    batch_id: Uuid,
+    superseded_at: DateTime<Utc>,
+    superseded_by: Uuid,
+    reason_enc: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -214,6 +249,7 @@ mod tests {
                 period_from: day(from),
                 period_to: day(to),
                 site_ids: sites,
+                validated_site_ids: sites,
                 time_basis: "registered",
                 row_count: 1,
                 sha256: &"b".repeat(64),
@@ -296,7 +332,7 @@ mod tests {
         );
         let found = supersessions(&pool, &keys, &[batch.id]).await.unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].reason, REASON);
+        assert_eq!(found[0].reason.as_deref(), Some(REASON));
         assert_eq!(found[0].superseded_by, admin);
 
         let blob: Vec<u8> =

@@ -1085,6 +1085,7 @@ mod tests {
                 period_from: chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
                 period_to: chrono::NaiveDate::from_ymd_opt(2026, 3, 6).unwrap(),
                 site_ids: &[site_id],
+                validated_site_ids: &[site_id],
                 time_basis: "registered",
                 row_count: 1,
                 sha256: &"b".repeat(64),
