@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use domain::{
-    EffectiveEvent, SignalOverrides, SignalSettings, most_lenient, parse_hhmm, settings_at,
+    EffectiveEvent, MAX_DIFFERENCE_MARGIN_MINUTES, SignalOverrides, SignalSettings, most_lenient,
+    parse_hhmm, settings_at,
 };
 use store::repo::audit;
 use store::repo::role::StaffScope;
@@ -19,7 +20,8 @@ use super::staff::{Result, StaffEnv, StaffError, begin, commit, require_admin};
 use crate::api::setup::SignalSettingsInput;
 use crate::api::staff::SiteFormDto;
 
-/// Checks the input the same way the form does: `HH:MM` or `None`, 1 to 1440 minutes.
+/// Checks the input the same way the form does: `HH:MM` or `None`, 1 to 1440 minutes, a difference
+/// margin of 0 to 60 minutes.
 pub fn validate(input: &SignalSettingsInput) -> Result<SignalSettings> {
     let missing_start_after = input
         .missing_start_after
@@ -29,9 +31,13 @@ pub fn validate(input: &SignalSettingsInput) -> Result<SignalSettings> {
     if !(1..=1440).contains(&input.missing_stop_after_minutes) {
         return Err(StaffError::Invalid("missing_stop_after_minutes"));
     }
+    if input.difference_margin_minutes > MAX_DIFFERENCE_MARGIN_MINUTES {
+        return Err(StaffError::Invalid("difference_margin_minutes"));
+    }
     Ok(SignalSettings {
         missing_start_after,
         missing_stop_after_minutes: input.missing_stop_after_minutes,
+        difference_margin_minutes: input.difference_margin_minutes,
     })
 }
 
@@ -50,10 +56,17 @@ pub fn validate_school(form: &SiteFormDto) -> Result<SignalOverrides> {
     if missing_stop_after_minutes.is_some_and(|m| !(1..=1440).contains(&m)) {
         return Err(StaffError::Invalid("missing_stop_after_minutes"));
     }
+    if form
+        .difference_margin_minutes
+        .is_some_and(|m| m > MAX_DIFFERENCE_MARGIN_MINUTES)
+    {
+        return Err(StaffError::Invalid("difference_margin_minutes"));
+    }
     Ok(SignalOverrides {
         missing_start_off: form.missing_start_off,
         missing_start_after,
         missing_stop_after_minutes,
+        difference_margin_minutes: form.difference_margin_minutes,
     })
 }
 
@@ -64,10 +77,11 @@ pub async fn settings(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<SignalSe
     Ok(SignalSettingsInput {
         missing_start_after: s.missing_start_after.map(|t| t.format("%H:%M").to_string()),
         missing_stop_after_minutes: s.missing_stop_after_minutes,
+        difference_margin_minutes: s.difference_margin_minutes,
     })
 }
 
-/// Saves the signal settings and audits which of the two changed (names only, no values) in one
+/// Saves the signal settings and audits which of the fields changed (names only, no values) in one
 /// transaction. An unchanged save writes nothing and no audit row. Admin only.
 pub async fn save(
     env: &StaffEnv<'_>,
@@ -83,6 +97,9 @@ pub async fn save(
     }
     if old.missing_stop_after_minutes != wanted.missing_stop_after_minutes {
         changed.push("missing_stop_after_minutes");
+    }
+    if old.difference_margin_minutes != wanted.difference_margin_minutes {
+        changed.push("difference_margin_minutes");
     }
     if changed.is_empty() {
         return Ok(());
@@ -179,6 +196,14 @@ mod tests {
         SignalSettingsInput {
             missing_start_after: start.map(str::to_string),
             missing_stop_after_minutes: minutes,
+            difference_margin_minutes: 0,
+        }
+    }
+
+    fn with_margin(margin: u32) -> SignalSettingsInput {
+        SignalSettingsInput {
+            difference_margin_minutes: margin,
+            ..input(None, 720)
         }
     }
 
@@ -189,6 +214,7 @@ mod tests {
             SignalSettings {
                 missing_start_after: NaiveTime::from_hms_opt(9, 30, 0),
                 missing_stop_after_minutes: 600,
+                difference_margin_minutes: 0,
             }
         );
         assert_eq!(validate(&input(None, 1)).unwrap().missing_start_after, None);
@@ -254,6 +280,7 @@ mod tests {
             SignalSettings {
                 missing_start_after: NaiveTime::from_hms_opt(9, 15, 0),
                 missing_stop_after_minutes: 600,
+                difference_margin_minutes: 0,
             }
         );
         let rows: Vec<(String, Vec<String>)> =
@@ -320,7 +347,39 @@ mod tests {
             missing_start_after: start.map(str::to_string),
             missing_start_off: off,
             missing_stop_after_minutes: stop,
+            difference_margin_minutes: None,
         }
+    }
+
+    #[test]
+    fn the_difference_margin_is_zero_to_sixty_minutes() {
+        for ok in [0, 5, 60] {
+            assert_eq!(
+                validate(&with_margin(ok))
+                    .unwrap()
+                    .difference_margin_minutes,
+                ok
+            );
+        }
+        assert_eq!(
+            validate(&with_margin(61)).unwrap_err(),
+            StaffError::Invalid("difference_margin_minutes")
+        );
+        let mut form = site_form(None, false, None);
+        assert_eq!(
+            validate_school(&form).unwrap().difference_margin_minutes,
+            None
+        );
+        form.difference_margin_minutes = Some(0);
+        assert_eq!(
+            validate_school(&form).unwrap().difference_margin_minutes,
+            Some(0)
+        );
+        form.difference_margin_minutes = Some(61);
+        assert_eq!(
+            validate_school(&form).unwrap_err(),
+            StaffError::Invalid("difference_margin_minutes")
+        );
     }
 
     #[test]
@@ -335,6 +394,7 @@ mod tests {
                 missing_start_off: false,
                 missing_start_after: NaiveTime::from_hms_opt(8, 45, 0),
                 missing_stop_after_minutes: Some(600),
+                difference_margin_minutes: None,
             }
         );
         let off = validate_school(&site_form(None, true, None)).unwrap();

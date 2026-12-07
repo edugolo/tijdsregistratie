@@ -61,6 +61,8 @@ pub struct Site {
     pub missing_start_off: bool,
     pub missing_start_after: Option<NaiveTime>,
     pub missing_stop_after_minutes: Option<i32>,
+    /// The school's own margin on the daily difference; `None` follows the organisation.
+    pub difference_margin_minutes: Option<i32>,
 }
 
 impl Site {
@@ -71,6 +73,9 @@ impl Site {
             missing_start_after: self.missing_start_after,
             missing_stop_after_minutes: self
                 .missing_stop_after_minutes
+                .and_then(|m| u32::try_from(m).ok()),
+            difference_margin_minutes: self
+                .difference_margin_minutes
                 .and_then(|m| u32::try_from(m).ok()),
         }
     }
@@ -107,6 +112,7 @@ struct SiteRow {
     missing_start_after: Option<NaiveTime>,
     missing_start_off: bool,
     missing_stop_after_minutes: Option<i32>,
+    difference_margin_minutes: Option<i32>,
 }
 
 impl SiteRow {
@@ -132,13 +138,14 @@ impl SiteRow {
             missing_start_after: self.missing_start_after,
             missing_start_off: self.missing_start_off,
             missing_stop_after_minutes: self.missing_stop_after_minutes,
+            difference_margin_minutes: self.difference_margin_minutes,
         })
     }
 }
 
 macro_rules! site_columns {
     () => {
-        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre, missing_start_after, missing_start_off, missing_stop_after_minutes"
+        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre, missing_start_after, missing_start_off, missing_stop_after_minutes, difference_margin_minutes"
     };
 }
 
@@ -259,20 +266,34 @@ pub async fn list_sites(pool: &PgPool, keys: &DataKeys, active_only: bool) -> Re
 
 /// The signal overrides of every school, by id. A plain read: no address is decrypted.
 pub async fn signal_overrides(pool: &PgPool) -> Result<HashMap<Uuid, SignalOverrides>> {
-    let rows: Vec<(Uuid, Option<NaiveTime>, bool, Option<i32>)> = sqlx::query_as(
-        "SELECT id, missing_start_after, missing_start_off, missing_stop_after_minutes FROM site",
+    #[derive(sqlx::FromRow)]
+    struct OverrideRow {
+        id: Uuid,
+        missing_start_after: Option<NaiveTime>,
+        missing_start_off: bool,
+        missing_stop_after_minutes: Option<i32>,
+        difference_margin_minutes: Option<i32>,
+    }
+    let rows: Vec<OverrideRow> = sqlx::query_as(
+        "SELECT id, missing_start_after, missing_start_off, missing_stop_after_minutes, \
+         difference_margin_minutes FROM site",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, start, off, stop)| {
+        .map(|r| {
             (
-                id,
+                r.id,
                 SignalOverrides {
-                    missing_start_off: off,
-                    missing_start_after: start,
-                    missing_stop_after_minutes: stop.and_then(|m| u32::try_from(m).ok()),
+                    missing_start_off: r.missing_start_off,
+                    missing_start_after: r.missing_start_after,
+                    missing_stop_after_minutes: r
+                        .missing_stop_after_minutes
+                        .and_then(|m| u32::try_from(m).ok()),
+                    difference_margin_minutes: r
+                        .difference_margin_minutes
+                        .and_then(|m| u32::try_from(m).ok()),
                 },
             )
         })
@@ -298,7 +319,7 @@ pub async fn set_signals<'e>(
 ) -> Result<()> {
     let done = sqlx::query(
         "UPDATE site SET missing_start_after = $2, missing_start_off = $3, \
-         missing_stop_after_minutes = $4 WHERE id = $1",
+         missing_stop_after_minutes = $4, difference_margin_minutes = $5 WHERE id = $1",
     )
     .bind(id)
     .bind(overrides.missing_start_after)
@@ -309,6 +330,13 @@ pub async fn set_signals<'e>(
             .map(i32::try_from)
             .transpose()
             .map_err(|_| RepoError::InvalidValue("missing_stop_after_minutes"))?,
+    )
+    .bind(
+        overrides
+            .difference_margin_minutes
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| RepoError::InvalidValue("difference_margin_minutes"))?,
     )
     .execute(db)
     .await?;

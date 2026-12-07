@@ -1432,6 +1432,39 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn the_difference_margin_never_changes_the_exported_minutes(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        let minutes = |p: &Prepared| -> Vec<(String, u32, u32)> {
+            p.rows
+                .iter()
+                .map(|r| (r.person_key.clone(), r.worked_minutes, r.contract_minutes))
+                .collect()
+        };
+        let exact = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
+            .await
+            .unwrap();
+        // Eva worked 480 against 456: within a margin of 60 her difference counts as 0.
+        settings::update_signals(
+            &pool,
+            &domain::SignalSettings {
+                difference_margin_minutes: 60,
+                ..domain::SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+        let margined = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
+            .await
+            .unwrap();
+        assert!(minutes(&exact).contains(&("P001".to_string(), 480, 456)));
+        assert_eq!(minutes(&exact), minutes(&margined));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn rows_carry_the_contract_type_code(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;

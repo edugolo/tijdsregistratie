@@ -29,10 +29,8 @@ sensible defaults.
   triggers on `time_event`); a correction is a new row with a reason. The Uren day detail only says
   "tijd aangepast naar 08:00": it should say "08:12 aangepast naar 08:00", with the original visible
   next to the effective time and in the correction report. Small; may move into the core work.
-- **Margin on start and stop.** Is 08:01-17:00 one minute short, or on time? The organisation picks
-  a tolerance (for example 0, 1, 5 or 10 minutes), optionally per site, used for early/late signals
-  and for day and week totals.
-- **Reason for an early or late stop.** Outside the margin the employee gives a reason; the manager
+- **Reason for an early or late stop.** Outside the difference margin (shipped, see the changelog)
+  the employee gives a reason; the manager
   is told ("X left earlier/later, reason Y") in the app and through a second channel. Week and month
   totals must add up, and the manager can steer. Exceptions (school holidays, open days, individual
   agreements) are still to design.

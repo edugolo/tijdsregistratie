@@ -216,10 +216,12 @@ Encrypted columns marked 🔒.
 - `organisation_settings` — single row: display name, short name, brand colour, logo (bytea, nullable),
   time zone, retention days (`location_retention_days` for coordinates and clock notes,
   `message_retention_days` for message bodies), zone defaults, setup_completed_at, signal settings
-  (`missing_start_after` time of day, NULL = off; `missing_stop_after_minutes`)
+  (`missing_start_after` time of day, NULL = off; `missing_stop_after_minutes`), and
+  `difference_margin_minutes` (0 to 60, default 0)
 - `setup_code` — code_hash, created_at, used_at (only while in setup mode)
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text),
-  optional signal overrides `missing_start_after` and `missing_stop_after_minutes` (NULL = as the organisation)
+  optional signal overrides `missing_start_after` and `missing_stop_after_minutes`, and an optional
+  `difference_margin_minutes` (0 to 60); NULL = as the organisation
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
@@ -586,6 +588,24 @@ week (worked, contract, difference; the current week says "(tot vandaag)").
   totals of the running week, and a start on a past day without a stop counts minutes until now
   (marked "niet gestopt") until a manager corrects it. Every week (Monday to Sunday) of the period
   has its totals. The weeks on screen follow the organisation's today, not the date of the device.
+
+## Margin on the daily difference
+
+Is 08:01-17:00 one minute short, or on time? The organisation sets a tolerance in minutes
+(`organisation_settings.difference_margin_minutes`, 0 to 60, default 0); a school may override it
+(`site.difference_margin_minutes`, NULL = as the organisation). Both live next to the signal
+settings (Instellingen › Organisatie and › Vestigingen) and are audited like them (field names only).
+
+- **Semantics** (`domain::margined_deviation`, pure): the margin applies to the difference of one day
+  only. A day with contract minutes whose |worked - contract| is at most the margin counts as 0;
+  one minute over, the full difference counts (the margin is not subtracted). A day without
+  contract minutes is unaffected. The person, week and period totals of "Verschil" are the sums of
+  the days' margined differences (Uren and Mijn uren).
+- **Never margined**: worked minutes ("Gewerkt"), registered start and stop times, and the payroll
+  export, which keeps exact minutes.
+- **Which margin**: resolved with the signal settings (`domain::settings_at`, `most_lenient`): the
+  school of the day's first recorded effective event; without a recorded event, the largest margin
+  of the person's employee schools; without schools, the organisation's.
 
 ## v0.0.1: signals for missing registrations (lastenboek 6.1)
 

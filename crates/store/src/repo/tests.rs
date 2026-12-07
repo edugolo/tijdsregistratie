@@ -312,6 +312,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
             missing_start_off: false,
             missing_start_after: own_time,
             missing_stop_after_minutes: Some(600),
+            difference_margin_minutes: Some(5),
         },
     )
     .await
@@ -319,6 +320,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
     let own = site::get_site(&pool, &k, plain.id).await.unwrap().unwrap();
     assert_eq!(own.missing_start_after, own_time);
     assert_eq!(own.missing_stop_after_minutes, Some(600));
+    assert_eq!(own.difference_margin_minutes, Some(5));
     assert_eq!(
         site::signal_overrides(&pool).await.unwrap()[&plain.id],
         own.overrides()
@@ -379,6 +381,18 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         .await
         .is_err()
     );
+    assert!(
+        site::set_signals(
+            &pool,
+            plain.id,
+            SignalOverrides {
+                difference_margin_minutes: Some(61),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .is_err()
+    );
     // Clearing both overrides returns to the organisation's values.
     site::set_signals(&pool, plain.id, SignalOverrides::default())
         .await
@@ -417,6 +431,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         &SignalSettings {
             missing_start_after: None,
             missing_stop_after_minutes: 90,
+            difference_margin_minutes: 0,
         },
     )
     .await
@@ -427,6 +442,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         SignalSettings {
             missing_start_after: None,
             missing_stop_after_minutes: 90,
+            difference_margin_minutes: 0,
         }
     );
 }

@@ -198,14 +198,15 @@ pub fn week_totals(dto: &MyHoursDto, monday: NaiveDate) -> Option<String> {
             week.deviation_minutes,
         ),
         None => {
-            let (worked, contract) = days_of(dto, monday).fold((0, 0), |(w, c), day| {
-                (w + day.worked_minutes, c + day.contract_minutes)
-            });
-            (
-                worked,
-                contract,
-                domain::deviation_minutes(worked, contract),
-            )
+            let (worked, contract, difference) =
+                days_of(dto, monday).fold((0, 0, 0), |(w, c, d), day| {
+                    (
+                        w + day.worked_minutes,
+                        c + day.contract_minutes,
+                        d + day.deviation_minutes,
+                    )
+                });
+            (worked, contract, difference)
         }
     };
     if contract == 0 && days_of(dto, monday).next().is_none() {
@@ -260,6 +261,7 @@ mod tests {
             break_minutes: 30,
             worked_minutes: worked,
             contract_minutes: 456,
+            deviation_minutes: i32::try_from(worked).unwrap() - 456,
             corrected: false,
             missing_stop: false,
             out_of_zone: false,

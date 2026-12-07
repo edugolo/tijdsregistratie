@@ -47,6 +47,8 @@ pub struct OrgSettingsInput {
 pub struct SignalSettingsInput {
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: u32,
+    /// Tolerance on the daily difference with the contract, 0 to 60 minutes.
+    pub difference_margin_minutes: u32,
 }
 
 /// When coordinates, clock notes and message bodies were last purged. `None` while the purge

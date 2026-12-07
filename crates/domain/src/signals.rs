@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::day::{BreakRule, Event, summarize_day};
 
+/// The largest margin on the daily difference an organisation or school can set, in minutes.
+pub const MAX_DIFFERENCE_MARGIN_MINUTES: u32 = 60;
+
 /// From when a missing registration counts as a signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalSettings {
@@ -13,6 +16,9 @@ pub struct SignalSettings {
     pub missing_start_after: Option<NaiveTime>,
     /// Minutes after a start without a stop from which the missing stop counts.
     pub missing_stop_after_minutes: u32,
+    /// Tolerance in minutes on the daily difference with the contract: a day that deviates this
+    /// much or less counts as on time. See [`crate::margined_deviation`].
+    pub difference_margin_minutes: u32,
 }
 
 /// A local time of day written as `HH:MM` (two digits each), or `None`.
@@ -32,6 +38,8 @@ pub struct SignalOverrides {
     pub missing_start_after: Option<NaiveTime>,
     /// The school's own stop time; `None` follows the organisation.
     pub missing_stop_after_minutes: Option<u32>,
+    /// The school's own difference margin; `None` follows the organisation.
+    pub difference_margin_minutes: Option<u32>,
 }
 
 /// The settings that apply at one school: its off switch, else its own time, else the
@@ -52,12 +60,15 @@ pub fn settings_at(
         missing_stop_after_minutes: o
             .missing_stop_after_minutes
             .unwrap_or(organisation.missing_stop_after_minutes),
+        difference_margin_minutes: o
+            .difference_margin_minutes
+            .unwrap_or(organisation.difference_margin_minutes),
     }
 }
 
 /// The most lenient settings of several schools, for someone who works at more than one and has
 /// nothing recorded yet: the start signal is off as soon as one school has it off, otherwise the
-/// latest start time; the stop time is the largest. Without schools, the organisation's.
+/// latest start time; the stop time and the difference margin are the largest. Without schools, the organisation's.
 pub fn most_lenient(
     overrides: &[SignalOverrides],
     organisation: &SignalSettings,
@@ -80,6 +91,11 @@ pub fn most_lenient(
             .map(|s| s.missing_stop_after_minutes)
             .max()
             .unwrap_or(organisation.missing_stop_after_minutes),
+        difference_margin_minutes: each
+            .iter()
+            .map(|s| s.difference_margin_minutes)
+            .max()
+            .unwrap_or(organisation.difference_margin_minutes),
     }
 }
 
@@ -88,6 +104,7 @@ impl Default for SignalSettings {
         Self {
             missing_start_after: NaiveTime::from_hms_opt(10, 0, 0),
             missing_stop_after_minutes: 720,
+            difference_margin_minutes: 0,
         }
     }
 }
@@ -151,6 +168,7 @@ mod tests {
     const OFF: SignalSettings = SignalSettings {
         missing_start_after: None,
         missing_stop_after_minutes: 720,
+        difference_margin_minutes: 0,
     };
 
     fn at(h: u32, m: u32) -> DateTime<Utc> {
@@ -196,6 +214,7 @@ mod tests {
             missing_start_off: off,
             missing_start_after: start.map(|h| NaiveTime::from_hms_opt(h, 0, 0).unwrap()),
             missing_stop_after_minutes: stop,
+            difference_margin_minutes: None,
         }
     }
 
@@ -203,6 +222,7 @@ mod tests {
         SignalSettings {
             missing_start_after: start.map(|h| NaiveTime::from_hms_opt(h, 0, 0).unwrap()),
             missing_stop_after_minutes: stop,
+            difference_margin_minutes: 0,
         }
     }
 
@@ -263,12 +283,47 @@ mod tests {
     }
 
     #[test]
+    fn the_difference_margin_follows_the_school_else_the_organisation_else_the_largest() {
+        let org = SignalSettings {
+            difference_margin_minutes: 5,
+            ..settings(Some(10), 720)
+        };
+        let m = |margin: Option<u32>| SignalOverrides {
+            difference_margin_minutes: margin,
+            ..SignalOverrides::default()
+        };
+        assert_eq!(settings_at(None, &org).difference_margin_minutes, 5);
+        assert_eq!(
+            settings_at(Some(m(None)), &org).difference_margin_minutes,
+            5
+        );
+        assert_eq!(
+            settings_at(Some(m(Some(0))), &org).difference_margin_minutes,
+            0
+        );
+        assert_eq!(
+            settings_at(Some(m(Some(10))), &org).difference_margin_minutes,
+            10
+        );
+        assert_eq!(most_lenient(&[], &org).difference_margin_minutes, 5);
+        assert_eq!(
+            most_lenient(&[m(Some(0)), m(Some(10)), m(None)], &org).difference_margin_minutes,
+            10
+        );
+        assert_eq!(
+            most_lenient(&[m(Some(0))], &org).difference_margin_minutes,
+            0
+        );
+    }
+
+    #[test]
     fn defaults_are_ten_oclock_and_twelve_hours() {
         assert_eq!(
             default(),
             SignalSettings {
                 missing_start_after: Some(TEN),
-                missing_stop_after_minutes: 720
+                missing_stop_after_minutes: 720,
+                difference_margin_minutes: 0,
             }
         );
     }
@@ -364,6 +419,7 @@ mod tests {
         let s = SignalSettings {
             missing_start_after: Some(clock(8, 15)),
             missing_stop_after_minutes: 720,
+            difference_margin_minutes: 0,
         };
         assert_eq!(
             missing_signal(&[], 456, at(8, 0), clock(9, 0), &s, false),
@@ -432,6 +488,7 @@ mod tests {
         let s = SignalSettings {
             missing_start_after: Some(TEN),
             missing_stop_after_minutes: 720,
+            difference_margin_minutes: 0,
         };
         // Only 30 minutes after the start, but the day is over.
         assert_eq!(
@@ -473,6 +530,7 @@ mod tests {
         let s = SignalSettings {
             missing_start_after: Some(TEN),
             missing_stop_after_minutes: 1,
+            difference_margin_minutes: 0,
         };
         assert_eq!(
             missing_signal(&[start(7, 0)], 456, at(6, 0), clock(7, 0), &s, false),

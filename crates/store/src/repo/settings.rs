@@ -34,6 +34,7 @@ struct SettingsRow {
     timezone: String,
     missing_start_after: Option<NaiveTime>,
     missing_stop_after_minutes: i32,
+    difference_margin_minutes: i32,
 }
 
 /// Reads the settings. A plain read: the default row is inserted by the migrations.
@@ -41,7 +42,8 @@ pub async fn get_settings(pool: &PgPool) -> Result<OrgSettings> {
     let row: SettingsRow = sqlx::query_as(
         "SELECT display_name, short_name, logo IS NOT NULL AS has_logo, brand_color, \
          location_retention_days, max_accuracy_m, tolerance_m, timezone, missing_start_after, \
-         missing_stop_after_minutes FROM organisation_settings WHERE id = 1",
+         missing_stop_after_minutes, difference_margin_minutes FROM organisation_settings \
+         WHERE id = 1",
     )
     .fetch_one(pool)
     .await?;
@@ -64,21 +66,27 @@ pub async fn get_settings(pool: &PgPool) -> Result<OrgSettings> {
             missing_start_after: row.missing_start_after,
             missing_stop_after_minutes: u32::try_from(row.missing_stop_after_minutes)
                 .map_err(|_| RepoError::InvalidValue("missing_stop_after_minutes"))?,
+            difference_margin_minutes: u32::try_from(row.difference_margin_minutes)
+                .map_err(|_| RepoError::InvalidValue("difference_margin_minutes"))?,
         },
     })
 }
 
-/// Saves the signal settings. `None` for the start time switches that signal off. Callers write
+/// Saves the signal settings and the margin on the daily difference. `None` for the start time switches that signal off. Callers write
 /// the audit row, in the same transaction. Takes a pool or a transaction.
 pub async fn update_signals<'e>(db: impl PgExecutor<'e>, signals: &SignalSettings) -> Result<()> {
     sqlx::query(
         "UPDATE organisation_settings SET missing_start_after = $1, missing_stop_after_minutes = $2, \
-         updated_at = now() WHERE id = 1",
+         difference_margin_minutes = $3, updated_at = now() WHERE id = 1",
     )
     .bind(signals.missing_start_after)
     .bind(i32::try_from(signals.missing_stop_after_minutes).map_err(|_| {
         RepoError::InvalidValue("missing_stop_after_minutes")
     })?)
+    .bind(
+        i32::try_from(signals.difference_margin_minutes)
+            .map_err(|_| RepoError::InvalidValue("difference_margin_minutes"))?,
+    )
     .execute(db)
     .await?;
     Ok(())
@@ -123,6 +131,7 @@ mod tests {
             &SignalSettings {
                 missing_start_after: None,
                 missing_stop_after_minutes: 90,
+                difference_margin_minutes: 0,
             },
         )
         .await
@@ -132,6 +141,7 @@ mod tests {
             SignalSettings {
                 missing_start_after: None,
                 missing_stop_after_minutes: 90,
+                difference_margin_minutes: 0,
             }
         );
         // The database refuses a stop time outside 1 to 1440 minutes.
@@ -141,6 +151,20 @@ mod tests {
                 &SignalSettings {
                     missing_start_after: NaiveTime::from_hms_opt(9, 30, 0),
                     missing_stop_after_minutes: 0,
+                    difference_margin_minutes: 0,
+                }
+            )
+            .await
+            .unwrap_err(),
+            RepoError::Db(_)
+        ));
+        // The database refuses a margin above 60 minutes.
+        assert!(matches!(
+            update_signals(
+                &pool,
+                &SignalSettings {
+                    difference_margin_minutes: 61,
+                    ..SignalSettings::default()
                 }
             )
             .await

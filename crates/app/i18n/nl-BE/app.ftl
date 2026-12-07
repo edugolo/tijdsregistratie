@@ -757,9 +757,13 @@ signal-own = Zelf instellen
 signal-start-time-name = Geen start na, tijdstip
 signal-stop-after-name = Niet gestopt na, uren en minuten
 signal-stop-placeholder = 12:00
+signal-margin = Marge op het verschil (minuten)
+signal-margin-hint = Een dag die zoveel minuten of minder afwijkt van het contract telt als op tijd. Gewerkte uren en de export blijven exact.
+signal-margin-name = Marge op het verschil, minuten
 signal-site-hint = Zoals de organisatie: deze vestiging volgt de waarden bij Organisatie.
 signal-err-start-time = Kies een tijdstip, bijvoorbeeld 09:30.
 signal-err-stop-after = Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.
+signal-err-margin = Gebruik een geheel aantal minuten, van 0 tot 60.
 signal-flag-missing-start = Geen start
 signal-issue-missing-start = { $count ->
     [one] 1 dag zonder start
