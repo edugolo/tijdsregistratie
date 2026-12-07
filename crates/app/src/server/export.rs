@@ -17,7 +17,10 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, NaiveDate, NaiveTime, Timelike, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
-use export::{ExportKind, ExportOutput, ExportPeriod, ExportRow, Profile, SourceMode, TimeBasis};
+use export::{
+    ExportKind, ExportOutput, ExportPeriod, ExportRow, Profile, ProfileProblem, SourceMode,
+    TimeBasis,
+};
 use sqlx::PgPool;
 use store::repo::contract_type;
 use store::repo::export_batch::{self, Batch, NewBatch};
@@ -91,9 +94,9 @@ pub enum ExportError {
     /// All export slots are taken: try again in a moment.
     #[error("busy")]
     Busy,
-    /// The profile cannot be loaded or applied; the messages say what to fix.
+    /// The profile cannot be loaded or applied; the problems say what to fix.
     #[error("invalid profile")]
-    ProfileInvalid(Vec<String>),
+    ProfileInvalid(Vec<ProfileProblem>),
     #[error("internal error")]
     Internal,
 }
@@ -142,8 +145,9 @@ impl From<ExportError> for ServerFnError {
             ExportError::Blocked(problems) => {
                 (409, "export blocked", serde_json::to_value(problems).ok())
             }
-            ExportError::ProfileInvalid(messages) => {
-                (400, "invalid profile", serde_json::to_value(messages).ok())
+            // The details are `ProfileProblemDto`s: the wire format of `ProfileProblem`.
+            ExportError::ProfileInvalid(problems) => {
+                (400, "invalid profile", serde_json::to_value(problems).ok())
             }
             ExportError::TooLarge => (413, "export too large", None),
             ExportError::Busy => (429, "busy", None),
@@ -233,18 +237,29 @@ impl ResolvedProfile {
     }
 }
 
-/// Every validation problem as a message; a parse error is one message.
+/// Every validation problem; a parse error is one problem.
 fn parse_profile(toml: &str) -> Result<Profile> {
     Profile::from_toml(toml).map_err(render_error)
 }
 
 fn render_error(e: export::ExportError) -> ExportError {
     use export::ExportError as E;
-    match e {
-        E::ProfileInvalid(messages) => ExportError::ProfileInvalid(messages),
-        E::ProfileParse(_) | E::MissingCode { .. } | E::Unencodable { .. } | E::Format(_) => {
-            ExportError::ProfileInvalid(vec![e.to_string()])
+    match &e {
+        E::ProfileInvalid(problems) => ExportError::ProfileInvalid(problems.clone()),
+        E::ProfileParse(detail) => ExportError::ProfileInvalid(vec![ProfileProblem::Parse {
+            detail: detail.clone(),
+        }]),
+        E::MissingCode { kind } => {
+            ExportError::ProfileInvalid(vec![ProfileProblem::MissingCode { kind: kind.clone() }])
         }
+        E::Unencodable { encoding } => {
+            ExportError::ProfileInvalid(vec![ProfileProblem::Unencodable {
+                encoding: (*encoding).to_owned(),
+            }])
+        }
+        E::Format(detail) => ExportError::ProfileInvalid(vec![ProfileProblem::Format {
+            detail: detail.clone(),
+        }]),
         // The rows were checked for payroll numbers before rendering; `render_failure` turns
         // unencodable values into problems.
         E::MissingPersonKey { .. } | E::UnencodablePersons { .. } | E::Csv(_) | E::Xlsx(_) => {
@@ -1619,6 +1634,87 @@ mod tests {
         assert!(all.problems.is_empty() && all.row_count > 0);
     }
 
+    #[test]
+    fn profile_problems_reach_the_client_in_its_own_type() {
+        use crate::api::export::ProfileProblemDto;
+        let s = |v: &str| v.to_string();
+        let problems = vec![
+            ProfileProblem::UnsupportedVersion {
+                found: 2,
+                expected: 1,
+            },
+            ProfileProblem::EmptyName,
+            ProfileProblem::NoColumns,
+            ProfileProblem::BadSeparator { found: s("ab") },
+            ProfileProblem::BadDecimalSeparator { found: s(";") },
+            ProfileProblem::SeparatorsEqual,
+            ProfileProblem::EncodingOnlyCsv,
+            ProfileProblem::BomOnlyUtf8,
+            ProfileProblem::BadSheetName { found: s("a/b") },
+            ProfileProblem::FieldNotPerPeriod {
+                column: 2,
+                header: s("Dag"),
+                field: s("date"),
+            },
+            ProfileProblem::BadDatePattern {
+                field: s("date"),
+                pattern: s("%Q"),
+            },
+            ProfileProblem::BadTimePattern {
+                field: s("start"),
+                pattern: s("%Q"),
+            },
+            ProfileProblem::BadDurationFormat {
+                field: s("worked"),
+                format: s("hours"),
+            },
+            ProfileProblem::FormatNotAllowed {
+                field: s("person_key"),
+                format: s("%Y"),
+            },
+            ProfileProblem::CodeColumnNeedsWorked,
+            ProfileProblem::EmptyCodeMapping,
+            ProfileProblem::Parse {
+                detail: s("line 1"),
+            },
+            ProfileProblem::MissingCode { kind: s("sick") },
+            ProfileProblem::Unencodable {
+                encoding: s("windows-1252"),
+            },
+            ProfileProblem::Format { detail: s("x") },
+        ];
+        // No wildcard: a new variant fails to compile here until it is added to the list above
+        // and to `ProfileProblemDto`.
+        for problem in &problems {
+            match problem {
+                ProfileProblem::UnsupportedVersion { .. }
+                | ProfileProblem::EmptyName
+                | ProfileProblem::NoColumns
+                | ProfileProblem::BadSeparator { .. }
+                | ProfileProblem::BadDecimalSeparator { .. }
+                | ProfileProblem::SeparatorsEqual
+                | ProfileProblem::EncodingOnlyCsv
+                | ProfileProblem::BomOnlyUtf8
+                | ProfileProblem::BadSheetName { .. }
+                | ProfileProblem::FieldNotPerPeriod { .. }
+                | ProfileProblem::BadDatePattern { .. }
+                | ProfileProblem::BadTimePattern { .. }
+                | ProfileProblem::BadDurationFormat { .. }
+                | ProfileProblem::FormatNotAllowed { .. }
+                | ProfileProblem::CodeColumnNeedsWorked
+                | ProfileProblem::EmptyCodeMapping
+                | ProfileProblem::Parse { .. }
+                | ProfileProblem::MissingCode { .. }
+                | ProfileProblem::Unencodable { .. }
+                | ProfileProblem::Format { .. } => {}
+            }
+        }
+        let sent = serde_json::to_value(&problems).unwrap();
+        let received: Vec<ProfileProblemDto> = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(received.len(), problems.len());
+        assert_eq!(serde_json::to_value(&received).unwrap(), sent);
+    }
+
     const COPY: &str = include_str!("../../../../config/export-profiles/generic-csv.toml");
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1640,11 +1736,18 @@ mod tests {
         let err = save_profile(&pool, &s.admin, None, "Mijn profiel", &bad)
             .await
             .unwrap_err();
-        assert!(matches!(err, ExportError::ProfileInvalid(ref m) if !m.is_empty()));
+        assert!(matches!(
+            err,
+            ExportError::ProfileInvalid(ref m)
+                if m == &[ProfileProblem::BadSeparator { found: "ab".into() }]
+        ));
         let err = save_profile(&pool, &s.admin, None, "Mijn profiel", "not toml = = =")
             .await
             .unwrap_err();
-        assert!(matches!(err, ExportError::ProfileInvalid(_)));
+        assert!(matches!(
+            err,
+            ExportError::ProfileInvalid(ref m) if matches!(m.as_slice(), [ProfileProblem::Parse { .. }])
+        ));
         assert_eq!(
             save_profile(&pool, &s.admin, None, "  ", COPY)
                 .await

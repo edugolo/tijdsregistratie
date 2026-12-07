@@ -10,7 +10,8 @@ use uuid::Uuid;
 use super::download::save_file;
 use super::export_fmt::{
     DownloadHint, PreviewState, ProblemView, Refusal, basis_choice, blocked_problems,
-    download_gate, export_range_valid, problem_views, refusal, safe_filename, short_checksum,
+    download_gate, export_range_valid, problem_views, profile_name, refusal, safe_filename,
+    short_checksum,
 };
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
@@ -265,7 +266,7 @@ pub fn ExportTab(
                                     key: "{option.key}",
                                     value: "{option.key}",
                                     selected: chosen.as_deref() == Some(option.key.as_str()),
-                                    "{option.name}"
+                                    {profile_name(option)}
                                 }
                             }
                         }

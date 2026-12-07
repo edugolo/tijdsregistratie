@@ -5,8 +5,8 @@ use dioxus::prelude::*;
 use uuid::Uuid;
 
 use super::export_fmt::{
-    ProfileFileError, decode_profile_file, profile_file_size_ok, profile_messages,
-    profile_name_from_file_name, profile_name_from_toml,
+    ProfileFileError, decode_profile_file, profile_description, profile_file_size_ok,
+    profile_messages, profile_name, profile_name_from_file_name, profile_name_from_toml,
 };
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
@@ -81,15 +81,16 @@ pub fn ProfilesSection() -> Element {
                 {
                     let key = profile.key.clone();
                     let custom_id = Uuid::parse_str(&profile.key).ok().filter(|_| !profile.shipped);
-                    let name = profile.name.clone();
+                    let name = profile_name(&profile);
+                    let description = profile_description(&profile);
                     let source = profile.clone();
                     rsx! {
                         li {
                             key: "{profile.key}",
                             class: if profile.active { "st-row" } else { "st-row st-row-inactive" },
                             div { class: "st-row-name",
-                                "{profile.name}"
-                                span { class: "st-sub", "{profile.description}" }
+                                "{name}"
+                                span { class: "st-sub", "{description}" }
                             }
                             div { class: "st-row-chips",
                                 span { class: "st-chip st-chip-neutral", {profile.format.to_uppercase()} }
@@ -111,7 +112,7 @@ pub fn ProfilesSection() -> Element {
                                         onclick: move |_| {
                                             draft.set(Some(Draft {
                                                 id: None,
-                                                name: fl!(LANGUAGE_LOADER, "profiles-copy-name", name = source.name.as_str()),
+                                                name: fl!(LANGUAGE_LOADER, "profiles-copy-name", name = name.as_str()),
                                                 toml: source.toml.clone(),
                                             }));
                                         },

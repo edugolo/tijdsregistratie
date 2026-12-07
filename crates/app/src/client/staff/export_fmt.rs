@@ -4,10 +4,12 @@
 
 use chrono::NaiveDate;
 use dioxus::prelude::ServerFnError;
+use i18n_embed_fl::fl;
 use uuid::Uuid;
 
-use crate::api::export::{ExportProblemsDto, TimeBasisDto};
+use crate::api::export::{ExportProblemsDto, ExportProfileDto, ProfileProblemDto, TimeBasisDto};
 use crate::api::integrations::ApiKeyDto;
+use crate::client::i18n::LANGUAGE_LOADER;
 
 /// Longest export period in days (the server refuses more).
 pub const MAX_EXPORT_DAYS: i64 = 366;
@@ -166,8 +168,9 @@ pub fn blocked_problems(error: &ServerFnError) -> Option<ExportProblemsDto> {
     }
 }
 
-/// The messages of a refused profile (400, in the details of the answer).
-pub fn profile_messages(error: &ServerFnError) -> Vec<String> {
+/// The problems of a refused profile (400, in the details of the answer); empty when the answer
+/// has none or they cannot be read.
+pub fn profile_problems(error: &ServerFnError) -> Vec<ProfileProblemDto> {
     match error {
         ServerFnError::ServerError {
             code: 400,
@@ -176,6 +179,142 @@ pub fn profile_messages(error: &ServerFnError) -> Vec<String> {
         } => serde_json::from_value(details.clone()).unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// The problems of a refused profile (400) as Flemish sentences.
+pub fn profile_messages(error: &ServerFnError) -> Vec<String> {
+    profile_problems(error)
+        .iter()
+        .map(profile_problem_text)
+        .collect()
+}
+
+/// One profile problem as a Flemish sentence.
+pub fn profile_problem_text(problem: &ProfileProblemDto) -> String {
+    use ProfileProblemDto as P;
+    match problem {
+        P::UnsupportedVersion { found, expected } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-unsupported-version",
+            found = found.to_string(),
+            expected = expected.to_string()
+        ),
+        P::EmptyName => fl!(LANGUAGE_LOADER, "profile-problem-empty-name"),
+        P::NoColumns => fl!(LANGUAGE_LOADER, "profile-problem-no-columns"),
+        P::BadSeparator { found } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-bad-separator",
+            found = found.as_str()
+        ),
+        P::BadDecimalSeparator { found } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-bad-decimal-separator",
+            found = found.as_str()
+        ),
+        P::SeparatorsEqual => fl!(LANGUAGE_LOADER, "profile-problem-separators-equal"),
+        P::EncodingOnlyCsv => fl!(LANGUAGE_LOADER, "profile-problem-encoding-only-csv"),
+        P::BomOnlyUtf8 => fl!(LANGUAGE_LOADER, "profile-problem-bom-only-utf8"),
+        P::BadSheetName { found } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-bad-sheet-name",
+            found = found.as_str()
+        ),
+        P::FieldNotPerPeriod {
+            column,
+            header,
+            field,
+        } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-field-not-per-period",
+            column = column.to_string(),
+            header = header.as_str(),
+            field = field.as_str()
+        ),
+        P::BadDatePattern { field, pattern } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-bad-date-pattern",
+            field = field.as_str(),
+            pattern = pattern.as_str()
+        ),
+        P::BadTimePattern { field, pattern } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-bad-time-pattern",
+            field = field.as_str(),
+            pattern = pattern.as_str()
+        ),
+        P::BadDurationFormat { field, format } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-bad-duration-format",
+            field = field.as_str(),
+            format = format.as_str()
+        ),
+        P::FormatNotAllowed { field, format } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-format-not-allowed",
+            field = field.as_str(),
+            format = format.as_str()
+        ),
+        P::CodeColumnNeedsWorked => {
+            fl!(LANGUAGE_LOADER, "profile-problem-code-column-needs-worked")
+        }
+        P::EmptyCodeMapping => fl!(LANGUAGE_LOADER, "profile-problem-empty-code-mapping"),
+        P::Parse { detail } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-parse",
+            detail = detail.as_str()
+        ),
+        P::MissingCode { kind } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-missing-code",
+            kind = kind.as_str()
+        ),
+        P::Unencodable { encoding } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-unencodable",
+            encoding = encoding.as_str()
+        ),
+        P::Format { detail } => fl!(
+            LANGUAGE_LOADER,
+            "profile-problem-format",
+            detail = detail.as_str()
+        ),
+    }
+}
+
+/// The Flemish name and description of a shipped profile, by its key.
+fn shipped_profile_texts(key: &str) -> Option<(String, String)> {
+    match key {
+        "generic-csv" => Some((
+            fl!(LANGUAGE_LOADER, "profile-shipped-generic-csv-name"),
+            fl!(LANGUAGE_LOADER, "profile-shipped-generic-csv-description"),
+        )),
+        "generic-xlsx" => Some((
+            fl!(LANGUAGE_LOADER, "profile-shipped-generic-xlsx-name"),
+            fl!(LANGUAGE_LOADER, "profile-shipped-generic-xlsx-description"),
+        )),
+        _ => None,
+    }
+}
+
+/// The Flemish texts of a shipped profile; `None` for custom profiles and unknown keys.
+fn shipped_texts(profile: &ExportProfileDto) -> Option<(String, String)> {
+    profile
+        .shipped
+        .then(|| shipped_profile_texts(&profile.key))
+        .flatten()
+}
+
+/// The name to show for a profile: Flemish for a shipped one, otherwise the stored name.
+pub fn profile_name(profile: &ExportProfileDto) -> String {
+    shipped_texts(profile).map_or_else(|| profile.name.clone(), |(name, _)| name)
+}
+
+/// The description to show for a profile: Flemish for a shipped one, otherwise the stored one.
+pub fn profile_description(profile: &ExportProfileDto) -> String {
+    shipped_texts(profile).map_or_else(
+        || profile.description.clone(),
+        |(_, description)| description,
+    )
 }
 
 /// The basis the person chose, for the server.
@@ -573,14 +712,112 @@ mod tests {
     }
 
     #[test]
-    fn a_400_carries_the_profile_messages() {
-        let error = server_error(400, Some(json!(["line 1: bad key", "missing name"])));
+    fn a_400_carries_the_profile_problems() {
+        let error = server_error(
+            400,
+            Some(json!([
+                {"code": "bad_separator", "found": "ab"},
+                {"code": "empty_name"}
+            ])),
+        );
+        assert_eq!(
+            profile_problems(&error),
+            [
+                ProfileProblemDto::BadSeparator { found: "ab".into() },
+                ProfileProblemDto::EmptyName
+            ]
+        );
         assert_eq!(
             profile_messages(&error),
-            ["line 1: bad key", "missing name"]
+            [
+                "De separator moet één ASCII-teken zijn, geen aanhalingsteken en geen nieuwe regel. Nu: “ab”.",
+                "Geef het profiel een naam (name)."
+            ]
         );
-        assert!(profile_messages(&server_error(400, None)).is_empty());
-        assert!(profile_messages(&server_error(400, Some(json!({"a": 1})))).is_empty());
+    }
+
+    #[test]
+    fn unreadable_profile_details_give_no_problems() {
+        assert!(profile_problems(&server_error(400, None)).is_empty());
+        assert!(profile_problems(&server_error(400, Some(json!({"a": 1})))).is_empty());
+        assert!(profile_problems(&server_error(400, Some(json!(["plain text"])))).is_empty());
+        assert!(
+            profile_problems(&server_error(
+                400,
+                Some(json!([{"code": "from_the_future"}]))
+            ))
+            .is_empty()
+        );
+        assert!(
+            profile_messages(&server_error(500, Some(json!([{"code": "empty_name"}])))).is_empty()
+        );
+    }
+
+    #[test]
+    fn problems_are_phrased_with_their_values() {
+        assert_eq!(
+            profile_problem_text(&ProfileProblemDto::FieldNotPerPeriod {
+                column: 2,
+                header: "Dag".into(),
+                field: "date".into(),
+            }),
+            "Kolom 2 “Dag”: het veld “date” kan niet bij granularity per_period."
+        );
+        assert_eq!(
+            profile_problem_text(&ProfileProblemDto::UnsupportedVersion {
+                found: 2,
+                expected: 1
+            }),
+            "Deze versie van het profiel (profile_version 2) wordt niet ondersteund. Gebruik 1."
+        );
+        assert_eq!(
+            profile_problem_text(&ProfileProblemDto::BadDatePattern {
+                field: "date".into(),
+                pattern: "%Q".into()
+            }),
+            "Kolom “date”: “%Q” is geen geldig datumpatroon."
+        );
+        assert_eq!(
+            profile_problem_text(&ProfileProblemDto::Parse {
+                detail: "line 1".into()
+            }),
+            "De tekst van het profiel kan niet gelezen worden. line 1"
+        );
+    }
+
+    fn profile_dto(key: &str, shipped: bool) -> ExportProfileDto {
+        ExportProfileDto {
+            key: key.into(),
+            name: "Stored name".into(),
+            description: "Stored description".into(),
+            format: "csv".into(),
+            shipped,
+            active: true,
+            toml: String::new(),
+        }
+    }
+
+    #[test]
+    fn shipped_profiles_show_flemish_texts() {
+        let csv = profile_dto("generic-csv", true);
+        assert_eq!(profile_name(&csv), "Algemeen CSV-bestand");
+        assert!(profile_description(&csv).starts_with("Alle velden, één rij per persoon per dag."));
+        assert_eq!(
+            profile_name(&profile_dto("generic-xlsx", true)),
+            "Algemeen Excel-bestand"
+        );
+    }
+
+    #[test]
+    fn other_profiles_keep_their_stored_texts() {
+        // An unknown shipped key, and a custom profile that happens to use a shipped key.
+        for profile in [
+            profile_dto("future-profile", true),
+            profile_dto("generic-csv", false),
+        ] {
+            assert_eq!(profile_name(&profile), "Stored name");
+            assert_eq!(profile_description(&profile), "Stored description");
+        }
     }
 
     #[test]
