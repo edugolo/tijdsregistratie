@@ -13,8 +13,8 @@ use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
     SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
-    contract_minutes_on, correction_history, free_text, margined_deviation, missing_signal,
-    single_line_allowed, summarize_day,
+    bearing_and_distance, contract_minutes_on, correction_history, free_text, margined_deviation,
+    missing_signal, single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
@@ -35,7 +35,7 @@ use super::staff::{self, StaffEnv};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
     DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, ExportedBatchDto, HoursDto,
-    PersonHoursDto, RawEventDto, ValidationDto,
+    LocationHintDto, PersonHoursDto, RawEventDto, ValidationDto,
 };
 use crate::api::my_hours::{MyDayDto, MyHoursDto, MyWeekDto};
 
@@ -878,6 +878,55 @@ async fn day_stop_deviation(
     ))
 }
 
+/// Where a flagged registration happened, seen from its site: the site recorded at clock time, or
+/// else the nearest linked site. Coordinates are decrypted here and never leave the server; the
+/// result is `(hint, purged)`. Not flagged, or without a usable site: `(None, false)`.
+async fn location_hint(
+    env: &StaffEnv<'_>,
+    event: &EventRow,
+    linked_sites: &[Site],
+) -> Result<(Option<LocationHintDto>, bool)> {
+    if !matches!(
+        event.zone_status,
+        ZoneStatus::OutOfZone | ZoneStatus::Uncertain
+    ) {
+        return Ok((None, false));
+    }
+    let Some(fix) = time_event::event_location(env.pool, env.keys, event.id).await? else {
+        return Ok((None, true));
+    };
+    let recorded = event
+        .site_id
+        .and_then(|id| linked_sites.iter().find(|s| s.id == id));
+    let nearest = || {
+        linked_sites
+            .iter()
+            .filter_map(|s| Some((s, site::to_zone(s)?)))
+            .min_by(|a, b| {
+                domain::haversine_m(fix.point, a.1.center)
+                    .total_cmp(&domain::haversine_m(fix.point, b.1.center))
+            })
+            .map(|(s, _)| s)
+    };
+    let Some(site) = recorded.or_else(nearest) else {
+        return Ok((None, false));
+    };
+    let Some(zone) = site::to_zone(site) else {
+        return Ok((None, false));
+    };
+    let (metres, direction) = bearing_and_distance(zone.center, fix.point);
+    Ok((
+        Some(LocationHintDto {
+            site_name: site.name.clone(),
+            metres,
+            direction,
+            accuracy_m: fix.accuracy_m.max(0.0).round() as u32,
+            radius_m: site.radius_m.max(0.0).round() as u32,
+        }),
+        false,
+    ))
+}
+
 async fn detail(
     conn: &mut PgConnection,
     env: &StaffEnv<'_>,
@@ -924,25 +973,38 @@ async fn detail(
     let event_ids: Vec<Uuid> = data.raw.iter().map(|e| e.id).collect();
     let mut notes = clock_note::notes_for_events(&mut *conn, env.keys, &event_ids).await?;
     let stop_deviation = day_stop_deviation(env, person_id, sites, date, &data).await?;
+    let mut linked_sites = Vec::new();
+    for id in sites {
+        linked_sites.extend(site::get_site(&mut *conn, env.keys, *id).await?);
+    }
+    let mut events = Vec::with_capacity(data.raw.len());
+    for e in &data.raw {
+        let (location, location_purged) = location_hint(env, e, &linked_sites).await?;
+        events.push(RawEventDto {
+            id: e.id,
+            kind: e.kind,
+            at: ms(e.server_ts),
+            site_id: e.site_id,
+            zone_status: e.zone_status,
+            note: notes.remove(&e.id),
+            location,
+            location_purged,
+        });
+    }
+    let location_retention_days = settings::get_settings(env.pool)
+        .await?
+        .retention_days
+        .try_into()
+        .unwrap_or_default();
     Ok(DayDetailDto {
+        location_retention_days,
         stop_deviation,
         person_id,
         name,
         date,
         validated: validation::is_validated(&mut *conn, &relevant_sites(&data.raw, sites), date)
             .await?,
-        events: data
-            .raw
-            .iter()
-            .map(|e| RawEventDto {
-                id: e.id,
-                kind: e.kind,
-                at: ms(e.server_ts),
-                site_id: e.site_id,
-                zone_status: e.zone_status,
-                note: notes.remove(&e.id),
-            })
-            .collect(),
+        events,
         corrections,
         effective: data
             .effective
@@ -5110,6 +5172,91 @@ mod tests {
                 .await
                 .unwrap_err(),
             HoursError::Invalid("back")
+        );
+    }
+
+    /// An event at `north_m` metres north of the seeded sites (51.0, 4.0) with a location.
+    async fn clock_at(
+        pool: &PgPool,
+        k: &Keys,
+        s: &Seed,
+        north_m: f64,
+        zone: ZoneStatus,
+        t: DateTime<Utc>,
+    ) -> Uuid {
+        time_event::append(
+            pool,
+            &k.0,
+            time_event::NewEvent {
+                person_id: s.emp_a,
+                kind: EventKind::Start,
+                server_ts: t,
+                client_ts: None,
+                site_id: Some(s.site_a),
+                location: Some(domain::Fix {
+                    point: domain::GeoPoint {
+                        lat: 51.0 + north_m / 111_195.0,
+                        lng: 4.0,
+                    },
+                    accuracy_m: 25.0,
+                }),
+                zone_status: zone,
+                source: "personal",
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_flagged_registration_shows_where_it_happened(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let out = clock_at(&pool, &k, &s, 340.0, ZoneStatus::OutOfZone, at(2, 7, 0)).await;
+        let inside = clock_at(&pool, &k, &s, 10.0, ZoneStatus::InZone, at(3, 7, 0)).await;
+
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let hint = det
+            .events
+            .iter()
+            .find(|ev| ev.id == out)
+            .and_then(|ev| ev.location.clone())
+            .unwrap();
+        assert_eq!(hint.site_name, "School A");
+        assert_eq!(hint.metres, 340);
+        assert_eq!(hint.direction, Some(domain::Compass8::N));
+        assert_eq!((hint.accuracy_m, hint.radius_m), (25, 120));
+
+        let det = day_detail(&e, &s.admin, s.emp_a, d(3)).await.unwrap();
+        let ev = det.events.iter().find(|ev| ev.id == inside).unwrap();
+        assert!(ev.location.is_none() && !ev.location_purged);
+
+        // The DTO carries no coordinates.
+        let det = day_detail(&e, &s.hr, s.emp_a, d(2)).await.unwrap();
+        let json = serde_json::to_string(&det).unwrap().to_lowercase();
+        assert!(!json.contains("\"lat\"") && !json.contains("\"lng\""));
+        assert!(!json.contains("51.00"));
+
+        // Another site's manager gets nothing.
+        assert_eq!(
+            day_detail(&e, &s.mgr_b, s.emp_a, d(2)).await.unwrap_err(),
+            HoursError::Forbidden
+        );
+
+        // After the purge: no hint, but flagged as purged.
+        sqlx::query("UPDATE time_event SET location_enc = NULL WHERE id = $1")
+            .bind(out)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let ev = det.events.iter().find(|ev| ev.id == out).unwrap();
+        assert!(ev.location.is_none() && ev.location_purged);
+        assert_eq!(
+            det.location_retention_days,
+            u32::try_from(settings::get_settings(&pool).await.unwrap().retention_days).unwrap()
         );
     }
 }

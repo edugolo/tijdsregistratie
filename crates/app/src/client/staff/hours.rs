@@ -19,6 +19,7 @@ use super::hours_fmt::{
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
+use super::location_hint::LocationHint;
 use super::map::matches_query;
 use super::people::Confirmable;
 use super::timing::{date_label, local_ms, time_label, today_date};
@@ -1121,6 +1122,11 @@ fn DayBody(
                                         label: note_label(),
                                         text: note.clone(),
                                     }
+                                }
+                                LocationHint {
+                                    location: event.location.clone(),
+                                    purged: event.location_purged,
+                                    days: day.location_retention_days,
                                 }
                             }
                         }
