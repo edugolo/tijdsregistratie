@@ -2916,12 +2916,14 @@ mod tests {
         .await;
         let o = today_overview(&e, &s.admin, None, ts(13, 0)).await.unwrap();
         // Without the corrections both would be "Geen start sinds 10:00" at 14:00. Eva's day is
-        // stopped, so she is in no list; Bob's day is started.
+        // stopped: she is not working, and if she needs attention it is only for the length of
+        // her day against her contract, never for a missing start; Bob's day is started.
+        assert!(o.working_rows.iter().all(|r| r.id != s.emp_a));
         assert!(
             o.attention
                 .iter()
-                .chain(&o.working_rows)
-                .all(|r| r.id != s.emp_a)
+                .filter(|r| r.id == s.emp_a)
+                .all(|r| r.stop_deviation.is_some())
         );
         assert_eq!(
             o.working_rows
