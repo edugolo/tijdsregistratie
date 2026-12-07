@@ -412,15 +412,19 @@ pub fn SitesPage(
             }
             div { class: if open_target.is_some() { "st-split st-split-open" } else { "st-split" },
                 div { class: "st-split-main",
-                    div { class: "st-card",
-                        ul { class: "st-list",
-                            for site in sites {
-                                SiteListRow {
-                                    key: "{site.id}",
-                                    editing: open_target == Some(Target::Edit(site.id)),
-                                    site,
-                                    on_edit: move |id| request.call(Target::Edit(id)),
-                                    on_toggle_active,
+                    if sites.is_empty() {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "sites-empty")} }
+                    } else {
+                        div { class: "st-card",
+                            ul { class: "st-list",
+                                for site in sites {
+                                    SiteListRow {
+                                        key: "{site.id}",
+                                        editing: open_target == Some(Target::Edit(site.id)),
+                                        site,
+                                        on_edit: move |id| request.call(Target::Edit(id)),
+                                        on_toggle_active,
+                                    }
                                 }
                             }
                         }
