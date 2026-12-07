@@ -3,6 +3,7 @@
 //! The logic lives in `crate::server::setup`. Nothing here returns personal data.
 
 use dioxus::prelude::*;
+use domain::FollowUpPeriod;
 use serde::{Deserialize, Serialize};
 
 /// Organisation branding for the app header, theme colour and manifest.
@@ -49,6 +50,8 @@ pub struct SignalSettingsInput {
     pub missing_stop_after_minutes: u32,
     /// Tolerance on the daily difference with the contract, 0 to 60 minutes.
     pub difference_margin_minutes: u32,
+    /// How often a follow-up period closes (week, two weeks, month).
+    pub follow_up_period: FollowUpPeriod,
 }
 
 /// When coordinates, clock notes and message bodies were last purged. `None` while the purge

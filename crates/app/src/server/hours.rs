@@ -147,7 +147,7 @@ pub fn day_bounds(tz: Tz, date: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Ut
     Ok(today_bounds(tz, local_noon(tz, date)?))
 }
 
-fn local_date(tz: Tz, t: DateTime<Utc>) -> NaiveDate {
+pub(super) fn local_date(tz: Tz, t: DateTime<Utc>) -> NaiveDate {
     t.with_timezone(&tz).date_naive()
 }
 
@@ -171,7 +171,7 @@ fn require_admin(scope: &StaffScope) -> Result<()> {
         .ok_or(HoursError::Forbidden)
 }
 
-fn check_site(scope: &StaffScope, site_id: Uuid) -> Result<()> {
+pub(super) fn check_site(scope: &StaffScope, site_id: Uuid) -> Result<()> {
     (scope.can_view_all_sites() || scope.site_ids.contains(&site_id))
         .then_some(())
         .ok_or(HoursError::Forbidden)
@@ -1676,6 +1676,10 @@ mod tests {
     use crypto::{BlindIndexKey, DataKeys, generate_key_line};
     use domain::EventKind;
     use store::repo::site::{SiteInput, ZonePolicy};
+
+    use crate::api::follow_up::{FollowUpRowDto, MAX_PERIODS_BACK};
+    use crate::server::follow_up::follow_up;
+    use domain::FollowUpPeriod;
 
     use super::*;
 
@@ -4881,5 +4885,214 @@ mod tests {
         validate_period(&e, &after, s.site_a, d(1), d(7), now())
             .await
             .unwrap();
+    }
+
+    // --- follow-up ---
+
+    /// Monday 2 March 2026: Bob (site B) works 08:01-16:06 local, 455 worked minutes.
+    async fn bob_one_minute_short(pool: &PgPool, k: &Keys, s: &Seed, day: u32) {
+        for (kind, h, m) in [(EventKind::Start, 7, 1), (EventKind::Stop, 15, 6)] {
+            clock(
+                pool,
+                k,
+                s.emp_b,
+                s.site_b,
+                kind,
+                at(day, h, m),
+                ZoneStatus::InZone,
+            )
+            .await;
+        }
+    }
+
+    /// Eva (contract on Mondays, 456 minutes) worked 480 minutes on Monday 2 March; Bob has a
+    /// contract on Monday and Tuesday and was one minute short on Monday only.
+    async fn follow_up_seed(pool: &PgPool, k: &Keys, s: &Seed) {
+        let e = env(pool, k);
+        set_contract(&e, &s.hr, s.emp_a, [456, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        set_contract(&e, &s.hr, s.emp_b, [456, 456, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        eva_monday(pool, k, s).await;
+        bob_one_minute_short(pool, k, s, 2).await;
+    }
+
+    fn row_of(rows: &[FollowUpRowDto], id: Uuid) -> Option<(u32, u32, i32)> {
+        rows.iter()
+            .find(|r| r.person_id == id)
+            .map(|r| (r.worked_minutes, r.contract_minutes, r.deviation_minutes))
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_splits_too_many_and_too_few_hours_over_the_last_closed_week(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        // Today is Tuesday 10 March: the last closed week is 2 to 8 March.
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(
+            (out.period, out.back, out.from, out.to),
+            (FollowUpPeriod::Week, 0, d(2), d(8))
+        );
+        // Eva: 480 against 456. Bob: 455 against 912 (Tuesday without a start counts in full).
+        assert_eq!(row_of(&out.over, s.emp_a), Some((480, 456, 24)));
+        assert_eq!(row_of(&out.under, s.emp_b), Some((455, 912, -457)));
+        assert!(row_of(&out.under, s.emp_a).is_none() && row_of(&out.over, s.emp_b).is_none());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_applies_the_margin_per_day(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        // Bob is one minute short on Tuesday as well: -2 over the week.
+        bob_one_minute_short(&pool, &k, &s, 3).await;
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(row_of(&out.under, s.emp_b), Some((910, 912, -2)));
+        // With a margin of one minute each day is on time: nothing is left to follow up, although
+        // the two days together are two minutes short. Eva's 24 minutes stay.
+        set_org_margin(&pool, 1).await;
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert!(out.under.iter().all(|r| r.person_id != s.emp_b));
+        assert_eq!(row_of(&out.over, s.emp_a), Some((480, 456, 24)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_counts_as_no_contract_in_the_follow_up(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        set_contract(&e, &s.hr, s.emp_a, [456, 456, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(row_of(&out.under, s.emp_a), Some((480, 912, -432)));
+        // Monday and Tuesday are off for Eva's school: nothing was expected, her 480 minutes
+        // are all extra and the free Tuesday is not a missing day.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(3), "Studiedag")
+            .await
+            .unwrap();
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(row_of(&out.over, s.emp_a), Some((480, 0, 480)));
+        assert!(row_of(&out.under, s.emp_a).is_none());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_school_period_switches_its_view_to_months(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        // Eva also worked on Monday 2 February; the other three Mondays of February are empty.
+        for (kind, h, m) in [(EventKind::Start, 7, 0), (EventKind::Stop, 15, 30)] {
+            clock(
+                &pool,
+                &k,
+                s.emp_a,
+                s.site_a,
+                kind,
+                Utc.with_ymd_and_hms(2026, 2, 2, h, m, 0).unwrap(),
+                ZoneStatus::InZone,
+            )
+            .await;
+        }
+        site::set_follow_up_period(&pool, s.site_a, Some(FollowUpPeriod::Month))
+            .await
+            .unwrap();
+        let first = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let last = NaiveDate::from_ymd_opt(2026, 2, 28).unwrap();
+        let out = follow_up(&e, &s.admin, Some(s.site_a), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.period, out.from, out.to),
+            (FollowUpPeriod::Month, first, last)
+        );
+        // 480 minutes worked against four Mondays of 456 minutes.
+        assert_eq!(row_of(&out.under, s.emp_a), Some((480, 1824, -1344)));
+        // Without a school the organisation's weekly period applies, and the other school keeps
+        // following the organisation.
+        let all = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(
+            (all.period, all.from, all.to),
+            (FollowUpPeriod::Week, d(2), d(8))
+        );
+        let other = follow_up(&e, &s.admin, Some(s.site_b), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(other.period, FollowUpPeriod::Week);
+        // When the organisation goes monthly, a school without its own value follows it.
+        settings::update_follow_up_period(&pool, FollowUpPeriod::Month)
+            .await
+            .unwrap();
+        let other = follow_up(&e, &s.admin, Some(s.site_b), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(
+            (other.period, other.from, other.to),
+            (FollowUpPeriod::Month, first, last)
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_only_follows_up_the_people_of_their_own_sites(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        let out = follow_up(&e, &s.mgr_a, None, 0, now()).await.unwrap();
+        assert!(row_of(&out.over, s.emp_a).is_some());
+        assert!(row_of(&out.under, s.emp_b).is_none() && row_of(&out.over, s.emp_b).is_none());
+        let own = follow_up(&e, &s.mgr_a, Some(s.site_a), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(own.over, out.over);
+        assert_eq!(
+            follow_up(&e, &s.mgr_a, Some(s.site_b), 0, now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        // HR sees both schools; an unknown school is not found.
+        let all = follow_up(&e, &s.hr, None, 0, now()).await.unwrap();
+        assert!(row_of(&all.over, s.emp_a).is_some() && row_of(&all.under, s.emp_b).is_some());
+        assert_eq!(
+            follow_up(&e, &s.hr, Some(Uuid::new_v4()), 0, now())
+                .await
+                .unwrap_err(),
+            HoursError::NotFound
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_navigates_to_earlier_periods(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        let before = NaiveDate::from_ymd_opt(2026, 2, 23).unwrap();
+        let out = follow_up(&e, &s.admin, None, 1, now()).await.unwrap();
+        assert_eq!(
+            (out.back, out.from, out.to),
+            (1, before, NaiveDate::from_ymd_opt(2026, 3, 1).unwrap())
+        );
+        // Nobody worked then: Eva missed her Monday contract.
+        assert_eq!(row_of(&out.under, s.emp_a), Some((0, 456, -456)));
+        assert!(out.over.is_empty());
+        assert_eq!(
+            follow_up(&e, &s.admin, None, MAX_PERIODS_BACK + 1, now())
+                .await
+                .unwrap_err(),
+            HoursError::Invalid("back")
+        );
     }
 }

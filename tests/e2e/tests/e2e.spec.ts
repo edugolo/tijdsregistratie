@@ -1315,6 +1315,49 @@ test('7m. admin adds a day off for a school: no early stop and no contract for t
   }
 });
 
+test('7n. admin follows up the last closed period and sets how often it closes', async () => {
+  const { page } = admin;
+  const openFollowUp = async () => {
+    await page.goto('/beheer/uren');
+    await page.getByRole('button', { name: 'Opvolging', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
+  };
+
+  // The week is the default; the last period is closed, so there is no next one.
+  await openFollowUp();
+  await expect(page.getByRole('heading', { level: 2, name: /^Week van (ma|di|wo|do|vr|za|zo) \d+ \w+ tot / })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Volgende periode' })).toBeDisabled();
+  await shot(page, '44-admin-follow-up');
+  // One period back: the next one is allowed again.
+  await page.getByRole('button', { name: 'Vorige periode' }).click();
+  await expect(page.getByRole('button', { name: 'Volgende periode' })).toBeEnabled();
+
+  const openSignals = async () => {
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Organisatie', exact: true }).click();
+    return page.locator('section.st-signals');
+  };
+  let signals = await openSignals();
+  try {
+    await expect(signals.getByLabel('Opvolging', { exact: true })).toHaveValue('week');
+    await signals.getByLabel('Opvolging', { exact: true }).selectOption({ label: 'Elke maand' });
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+    signals = await openSignals();
+    await expect(signals.getByLabel('Opvolging', { exact: true })).toHaveValue('month');
+    await shot(page, '45-admin-settings-follow-up');
+
+    await openFollowUp();
+    await expect(page.getByRole('heading', { level: 2, name: /^Maand [a-z]+$/ })).toBeVisible();
+  } finally {
+    // Back to weekly, so the other scenarios keep their setup.
+    signals = await openSignals();
+    await signals.getByLabel('Opvolging', { exact: true }).selectOption({ label: 'Elke week' });
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

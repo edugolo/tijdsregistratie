@@ -37,8 +37,8 @@ sensible defaults.
 - **Forgot to stop.** Notify the employee (and later the manager) when a day runs past the contract
   minutes (`work_schedule`) plus the margin. Web Push works for installed PWAs (Android; iOS 16.4+
   only when installed), otherwise e-mail.
-- **Periodic follow-up.** An overview of too many and too few hours per person, weekly by default;
-  frequency configurable per organisation, overridable per site.
+- **Notify when a follow-up period closes.** The in-app follow-up exists (Uren, Opvolging); send the
+  manager a Web Push when the period of their site closes and people have too many or too few hours.
 - **Campuses.** A campus is a site with its own coordinates and radius, and a person can be linked
   to several sites; the clock check uses all of them. Missing: grouping sites under one unit for
   overviews and cost centres.

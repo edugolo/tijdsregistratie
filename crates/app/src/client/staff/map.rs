@@ -119,6 +119,7 @@ pub fn site_from_dto(dto: SiteRowDto) -> SiteRow {
         missing_start_after: dto.missing_start_after,
         missing_stop_after_minutes: dto.missing_stop_after_minutes,
         difference_margin_minutes: dto.difference_margin_minutes,
+        follow_up_period: dto.follow_up_period,
     }
 }
 
@@ -136,6 +137,7 @@ pub fn site_form_to_dto(form: SiteForm) -> SiteFormDto {
         missing_start_after: form.missing_start_after,
         missing_stop_after_minutes: form.missing_stop_after_minutes,
         difference_margin_minutes: form.difference_margin_minutes,
+        follow_up_period: form.follow_up_period,
     }
 }
 
@@ -168,6 +170,7 @@ pub fn is_auth_error(error: &ServerFnError) -> bool {
 mod tests {
     use super::*;
     use crate::api::staff::RoleRowDto;
+    use domain::FollowUpPeriod;
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -304,8 +307,10 @@ mod tests {
             missing_start_after: None,
             missing_stop_after_minutes: Some(600),
             difference_margin_minutes: Some(5),
+            follow_up_period: Some(FollowUpPeriod::TwoWeeks),
         });
         assert_eq!(dto.difference_margin_minutes, Some(5));
+        assert_eq!(dto.follow_up_period, Some(FollowUpPeriod::TwoWeeks));
         assert_eq!(dto.id, Some(id(3)));
         assert_eq!(dto.radius_m, 150);
         assert_eq!(dto.break_after_minutes, 360);
@@ -331,8 +336,10 @@ mod tests {
             missing_start_after: None,
             missing_stop_after_minutes: Some(480),
             difference_margin_minutes: None,
+            follow_up_period: Some(FollowUpPeriod::Month),
         });
         assert!(!row.active);
+        assert_eq!(row.follow_up_period, Some(FollowUpPeriod::Month));
         assert_eq!(row.radius_m, 100);
         assert_eq!(row.cost_centre, "KP-7");
         assert!(row.missing_start_off);

@@ -217,11 +217,12 @@ Encrypted columns marked 🔒.
   time zone, retention days (`location_retention_days` for coordinates and clock notes,
   `message_retention_days` for message bodies), zone defaults, setup_completed_at, signal settings
   (`missing_start_after` time of day, NULL = off; `missing_stop_after_minutes`), and
-  `difference_margin_minutes` (0 to 60, default 0)
+  `difference_margin_minutes` (0 to 60, default 0), and `follow_up_period` (`week` default,
+  `two_weeks`, `month`)
 - `setup_code` — code_hash, created_at, used_at (only while in setup mode)
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text),
   optional signal overrides `missing_start_after` and `missing_stop_after_minutes`, and an optional
-  `difference_margin_minutes` (0 to 60); NULL = as the organisation
+  `difference_margin_minutes` (0 to 60) and `follow_up_period`; NULL = as the organisation
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
@@ -632,6 +633,26 @@ day off simply counts as a positive difference.
 - **Staff views**: `DayHoursDto.day_off` and `MyDayDto.day_off` carry the label (Uren chip "Vrije
   dag" with the label as title, contract "-"; Mijn uren mark "vrije dag"); `TodayStatusDto::DayOff`
   keeps the person out of "Aandacht nodig" and the counters.
+
+## Periodic follow-up
+
+An overview for managers, HR and admins of too many and too few hours per person over the last
+closed period: tab "Opvolging" in Uren. In-app only; notifying through Web Push is in the ROADMAP.
+
+- **Frequency**: `organisation_settings.follow_up_period` (`week` default, `two_weeks`, `month`) and a
+  nullable override `site.follow_up_period` (NULL = as the organisation), set in the Signals card and
+  the school form, audited by field name. With a school selected that school's effective frequency
+  applies; with "Alle vestigingen" the organisation's frequency applies to everyone in scope (a
+  school's own frequency shows only in the view of that school).
+- **Periods** (`domain::follow_up`, pure): `period_containing` and `previous_period`. Weeks run Monday to
+  Sunday; a month is a calendar month; two-week periods are two ISO weeks counted from the anchor
+  Monday 2024-01-01 (also before it), so they never shift.
+- **Server** (`server::follow_up::follow_up(site, back)`, `api::follow_up`): `back` 0 is the last
+  closed period (the one before the period that contains today), 1 the one before it, up to 520.
+  The totals are those of the Uren overview itself (`hours::hours`: day totals, days off as 0 contract,
+  the margin per day), so nothing is computed twice. Only people with a contract whose difference is
+  not 0 are listed, split into "Te veel" and "Te weinig", largest absolute difference first. Scope as
+  Uren: managers their own sites (another school is forbidden), HR and admins everyone.
 
 ## Reason for an early or late stop
 
