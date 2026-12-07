@@ -1402,12 +1402,14 @@ test('7o. employee switches on notifications: the card is offered and reports wh
 test('7p. staff see the notifications card in Mijn toestellen, but an admin without notices does not', async ({
   browser,
 }) => {
-  // The admin has no manager or HR role: no notices, so no card.
+  // The admin of these scenarios is also manager of a school, so the card offers the notices for
+  // managers. (An admin without a manager or HR role gets no card: covered by the server test of
+  // the notice audience.)
   const { page } = admin;
   await page.goto('/beheer/instellingen');
   await page.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Mijn toestellen' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Meldingen', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
 
   // A manager links a phone and sees the card with the text for managers.
   await addManager(page, 'Nina Notitie', 'Basisschool Voorbeeld');

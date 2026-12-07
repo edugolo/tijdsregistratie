@@ -1801,9 +1801,12 @@ mod tests {
         assert_eq!(ctx.sites.len(), 1);
         assert_eq!(ctx.sites[0].id, s.site_a);
         assert_eq!(ctx.timezone, "Europe/Brussels");
+        assert_eq!(ctx.notices, NoticeAudience::Manager);
         let ctx = staff_context(&e, &s.admin).await.unwrap();
         assert!(ctx.is_admin);
         assert_eq!(ctx.sites.len(), 2);
+        // An admin without a manager or HR role gets no notices, so no card.
+        assert_eq!(ctx.notices, NoticeAudience::None);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -4154,6 +4157,7 @@ mod tests {
         let e = env(&pool, &k);
         let ctx = staff_context(&e, &w.hr).await.unwrap();
         assert!(ctx.is_hr && !ctx.is_admin && ctx.can_view_all_sites());
+        assert_eq!(ctx.notices, NoticeAudience::Hr);
         assert_eq!(ctx.sites.len(), 2);
         let today = today_overview(&e, &w.hr, None, Utc::now()).await.unwrap();
         assert_eq!(today.not_started, 2, "both schools' employees are counted");
