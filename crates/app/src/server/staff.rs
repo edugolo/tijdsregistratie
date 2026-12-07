@@ -427,6 +427,9 @@ fn site_row(site: &Site) -> SiteRowDto {
         missing_stop_after_minutes: site
             .missing_stop_after_minutes
             .and_then(|m| u32::try_from(m).ok()),
+        difference_margin_minutes: site
+            .difference_margin_minutes
+            .and_then(|m| u32::try_from(m).ok()),
     }
 }
 
@@ -1075,6 +1078,13 @@ pub async fn save_site(
                     existing.missing_stop_after_minutes != stop,
                     "missing_stop_after_minutes",
                 ),
+                (
+                    existing.difference_margin_minutes
+                        != overrides
+                            .difference_margin_minutes
+                            .and_then(|m| i32::try_from(m).ok()),
+                    "difference_margin_minutes",
+                ),
             ];
             for (changed, field) in signals_changed {
                 if changed {
@@ -1108,6 +1118,9 @@ pub async fn save_site(
             }
             if overrides.missing_stop_after_minutes.is_some() {
                 fields.push("missing_stop_after_minutes");
+            }
+            if overrides.difference_margin_minutes.is_some() {
+                fields.push("difference_margin_minutes");
             }
             site::set_signals(&mut *tx, saved.id, overrides).await?;
             audit(&mut *tx, scope, "site.created", "site", saved.id, &fields).await?;
@@ -1426,6 +1439,7 @@ mod tests {
             missing_start_off: false,
             missing_start_after: None,
             missing_stop_after_minutes: None,
+            difference_margin_minutes: None,
         }
     }
 
@@ -1918,6 +1932,7 @@ mod tests {
             &SignalSettings {
                 missing_start_after: None,
                 missing_stop_after_minutes: 720,
+                difference_margin_minutes: 0,
             },
         )
         .await

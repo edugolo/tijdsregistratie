@@ -118,6 +118,7 @@ pub fn site_from_dto(dto: SiteRowDto) -> SiteRow {
         missing_start_off: dto.missing_start_off,
         missing_start_after: dto.missing_start_after,
         missing_stop_after_minutes: dto.missing_stop_after_minutes,
+        difference_margin_minutes: dto.difference_margin_minutes,
     }
 }
 
@@ -134,6 +135,7 @@ pub fn site_form_to_dto(form: SiteForm) -> SiteFormDto {
         missing_start_off: form.missing_start_off,
         missing_start_after: form.missing_start_after,
         missing_stop_after_minutes: form.missing_stop_after_minutes,
+        difference_margin_minutes: form.difference_margin_minutes,
     }
 }
 
@@ -301,7 +303,9 @@ mod tests {
             missing_start_off: true,
             missing_start_after: None,
             missing_stop_after_minutes: Some(600),
+            difference_margin_minutes: Some(5),
         });
+        assert_eq!(dto.difference_margin_minutes, Some(5));
         assert_eq!(dto.id, Some(id(3)));
         assert_eq!(dto.radius_m, 150);
         assert_eq!(dto.break_after_minutes, 360);
@@ -326,6 +330,7 @@ mod tests {
             missing_start_off: true,
             missing_start_after: None,
             missing_stop_after_minutes: Some(480),
+            difference_margin_minutes: None,
         });
         assert!(!row.active);
         assert_eq!(row.radius_m, 100);

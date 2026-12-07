@@ -1126,6 +1126,18 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
     await signals.getByRole('button', { name: 'Bewaren' }).click();
     await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
 
+    // The margin on the difference: 0 by default, 0 to 60 whole minutes.
+    await expect(signals.getByLabel('Marge op het verschil (minuten)', { exact: true })).toHaveValue('0');
+    await signals.getByLabel('Marge op het verschil (minuten)', { exact: true }).fill('61');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.locator('#signal-margin-error')).toHaveText('Gebruik een geheel aantal minuten, van 0 tot 60.');
+    await signals.getByLabel('Marge op het verschil (minuten)', { exact: true }).fill('5');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+    signals = await openSignals();
+    await expect(signals.getByLabel('Marge op het verschil (minuten)', { exact: true })).toHaveValue('5');
+    await shot(page, '31a-admin-settings-margin');
+
     await openToday(page);
     await expect(row(page, 'Noor Test').getByText('Geen start sinds 00:00')).toBeVisible();
     // The tab of "Vandaag" carries the number of signals, also for screen readers.
@@ -1135,6 +1147,7 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
     // Back to the default, so nothing else is affected.
     signals = await openSignals();
     await signals.getByLabel('Geen start na', { exact: true }).fill('10:00');
+    await signals.getByLabel('Marge op het verschil (minuten)', { exact: true }).fill('0');
     await signals.getByRole('button', { name: 'Bewaren' }).click();
     await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
   }

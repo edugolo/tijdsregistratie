@@ -123,6 +123,7 @@ fn hours_preview() -> MyHoursDto {
             break_minutes: 30,
             worked_minutes: worked,
             contract_minutes: 456,
+            deviation_minutes: i32::try_from(worked).unwrap_or(i32::MAX) - 456,
             corrected,
             missing_stop: false,
             out_of_zone,

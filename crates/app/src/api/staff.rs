@@ -140,6 +140,8 @@ pub struct SiteRowDto {
     /// Overrides of the signal settings; `None` means "as the organisation".
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    /// The school's own margin on the daily difference (0 to 60); `None` as the organisation.
+    pub difference_margin_minutes: Option<u32>,
 }
 
 /// Validated on the server again. `id` is `None` for a new site.
@@ -158,6 +160,8 @@ pub struct SiteFormDto {
     pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    /// The school's own margin on the daily difference (0 to 60); `None` as the organisation.
+    pub difference_margin_minutes: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

@@ -9,6 +9,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Margin on the daily difference: the organisation sets a tolerance in minutes (0 to 60, default
+  0) under Instellingen, Organisatie, and a school may override it ("Zoals de organisatie" when
+  empty). A day that deviates from the contract by that many minutes or fewer counts as on time in
+  the "Verschil" of Uren and Mijn uren, including the person, week and period totals. Gewerkte
+  uren, registered times and the payroll export stay exact. For a person at several schools the
+  school of the day's first registration applies, otherwise the largest margin of their schools.
+  New migration `difference_margin`.
 - Lock after export: a period that was exported can no longer be reopened by HR. An admin can still
   do it ("Toch heropenen" in Uren), with a mandatory reason. The overlapping exports are marked as
   superseded, shown as "Vervangen" with the time and the reason in the export history. The reason

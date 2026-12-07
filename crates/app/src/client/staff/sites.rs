@@ -6,7 +6,8 @@ use uuid::Uuid;
 use super::field::{Field, error_id};
 use super::icons::{Icon, IconKind};
 use super::signals::{
-    INHERIT, OFF, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput, validate_school,
+    INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput,
+    validate_school,
 };
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
@@ -40,6 +41,7 @@ pub struct SiteRow {
     /// Signal overrides: `missing_start_after` as `HH:MM`; `None` means "as the organisation".
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    pub difference_margin_minutes: Option<u32>,
 }
 
 /// Validated form output. `id` is `None` for a new site.
@@ -60,6 +62,7 @@ pub struct SiteForm {
     pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    pub difference_margin_minutes: Option<u32>,
 }
 
 /// Raw text of the form fields, as typed.
@@ -115,6 +118,7 @@ impl RawSiteForm {
                 row.missing_start_off,
                 row.missing_start_after.as_deref(),
                 row.missing_stop_after_minutes,
+                row.difference_margin_minutes,
             ),
         }
     }
@@ -133,6 +137,8 @@ pub enum SiteField {
     SignalStart,
     /// The school's own stop time of the signal is not 1 minute to 24 hours.
     SignalStop,
+    /// The school's own margin on the difference is not 0 to 60 minutes.
+    SignalMargin,
 }
 
 impl SiteField {
@@ -147,6 +153,7 @@ impl SiteField {
             Self::CostCentre => fl!(LANGUAGE_LOADER, "sites-err-cost-centre"),
             Self::SignalStart => fl!(LANGUAGE_LOADER, "signal-err-start-time"),
             Self::SignalStop => fl!(LANGUAGE_LOADER, "signal-err-stop-after"),
+            Self::SignalMargin => fl!(LANGUAGE_LOADER, "signal-err-margin"),
         }
     }
 }
@@ -155,6 +162,7 @@ fn site_field(field: SignalField) -> SiteField {
     match field {
         SignalField::StartTime => SiteField::SignalStart,
         SignalField::StopAfter => SiteField::SignalStop,
+        SignalField::Margin => SiteField::SignalMargin,
     }
 }
 
@@ -227,6 +235,7 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
             missing_start_off: signals.missing_start_off,
             missing_start_after: signals.missing_start_after,
             missing_stop_after_minutes: signals.missing_stop_after_minutes,
+            difference_margin_minutes: signals.difference_margin_minutes,
         }),
         _ => Err(errors),
     }
@@ -832,6 +841,39 @@ fn SiteEditorPanel(
                             }
                         }
                     }
+                    Field {
+                        control_id: "site-signal-margin",
+                        label: fl!(LANGUAGE_LOADER, "signal-margin"),
+                        error: has_error(SiteField::SignalMargin).then(|| SiteField::SignalMargin.error()),
+                        error_control: Some("site-signal-margin-minutes".to_string()),
+                        div { class: "st-signal-row",
+                            select {
+                                id: "site-signal-margin",
+                                class: "st-input",
+                                value: raw.signals.margin.clone(),
+                                onchange: move |e| {
+                                    if let Some(form) = editor.write().form_mut() {
+                                        form.signals.margin = e.value();
+                                    }
+                                },
+                                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                                option { value: OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                            }
+                            if raw.signals.margin == OWN {
+                                MarginInput {
+                                    id: "site-signal-margin-minutes",
+                                    value: raw.signals.margin_minutes.clone(),
+                                    invalid: has_error(SiteField::SignalMargin),
+                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-margin-name")),
+                                    on_input: move |text: String| {
+                                        if let Some(form) = editor.write().form_mut() {
+                                            form.signals.margin_minutes = text;
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
                     if raw.signals.follows_partly() {
                         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-site-hint")} }
                     }
@@ -910,6 +952,8 @@ mod tests {
             start_time: "08:30".into(),
             stop: OWN.to_string(),
             stop_after: "11:00".into(),
+            margin: OWN.to_string(),
+            margin_minutes: "5".into(),
         };
         let form = validate_site_form(&raw).unwrap();
         assert_eq!(
@@ -920,6 +964,10 @@ mod tests {
             ),
             (false, Some("08:30".to_string()), Some(660))
         );
+        assert_eq!(form.difference_margin_minutes, Some(5));
+        raw.signals.margin_minutes = "61".into();
+        assert_eq!(validate_site_form(&raw), Err(vec![SiteField::SignalMargin]));
+        raw.signals.margin_minutes = "5".into();
         raw.signals.start = OFF.to_string();
         let form = validate_site_form(&raw).unwrap();
         assert!(form.missing_start_off && form.missing_start_after.is_none());
@@ -1018,6 +1066,7 @@ mod tests {
                 missing_start_off: false,
                 missing_start_after: None,
                 missing_stop_after_minutes: None,
+                difference_margin_minutes: None,
             })
             .collect()
     }

@@ -139,6 +139,19 @@ pub fn deviation_minutes(worked: u32, contract: u32) -> i32 {
     i32::try_from(diff).unwrap_or(if diff < 0 { i32::MIN } else { i32::MAX })
 }
 
+/// The difference of one day within the organisation's tolerance: a day with contract time whose
+/// deviation is at most `margin_minutes` away from the contract counts as on time (0); a larger
+/// deviation counts in full, not reduced by the margin. A day without contract time is unaffected.
+/// Only the difference is margined: worked minutes and registered times never change.
+pub fn margined_deviation(worked: u32, contract: u32, margin_minutes: u32) -> i32 {
+    let diff = deviation_minutes(worked, contract);
+    if contract > 0 && diff.unsigned_abs() <= margin_minutes {
+        0
+    } else {
+        diff
+    }
+}
+
 /// Contract minutes of `date`; `schedule` is Monday first.
 pub fn contract_minutes_on(schedule: &[u32; 7], date: NaiveDate) -> u32 {
     schedule[date.weekday().num_days_from_monday() as usize]
@@ -478,6 +491,23 @@ mod tests {
         let s = summarize_day(&events, &rule, t(20, 0), true);
         assert_eq!((s.gross_minutes, s.net_minutes), (510, 480));
         assert!(s.anomalies.is_empty());
+    }
+
+    #[test]
+    fn the_margin_zeroes_a_small_difference_and_never_reduces_a_large_one() {
+        // Margin 0 changes nothing.
+        assert_eq!(margined_deviation(479, 480, 0), -1);
+        assert_eq!(margined_deviation(480, 480, 0), 0);
+        // Within the margin, either side, and exactly at it.
+        assert_eq!(margined_deviation(479, 480, 5), 0);
+        assert_eq!(margined_deviation(485, 480, 5), 0);
+        assert_eq!(margined_deviation(475, 480, 5), 0);
+        // One over the margin: the full difference.
+        assert_eq!(margined_deviation(474, 480, 5), -6);
+        assert_eq!(margined_deviation(486, 480, 5), 6);
+        // No contract: unaffected.
+        assert_eq!(margined_deviation(3, 0, 5), 3);
+        assert_eq!(margined_deviation(0, 0, 5), 0);
     }
 
     #[test]

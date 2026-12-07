@@ -13,7 +13,7 @@ use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
     SignalOverrides, SignalSettings, ZoneStatus, apply_corrections, contract_minutes_on,
-    correction_history, deviation_minutes, free_text, missing_signal, single_line_allowed,
+    correction_history, free_text, margined_deviation, missing_signal, single_line_allowed,
     summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -349,6 +349,15 @@ struct Computed {
     /// A start or stop that still stands was recorded strictly outside the zone; the flags above
     /// also count an uncertain location as out of zone, for the staff overview.
     outside: bool,
+    /// Worked minus contract minutes, within the margin of the school that applies (see
+    /// [`margined_deviation`]); the worked minutes in `summary` stay exact.
+    deviation_minutes: i32,
+}
+
+/// The sum of day differences, saturating at the `i32` range.
+fn total_deviation(days: impl Iterator<Item = i32>) -> i32 {
+    let sum: i64 = days.map(i64::from).sum();
+    i32::try_from(sum).unwrap_or(if sum < 0 { i32::MIN } else { i32::MAX })
 }
 
 pub(super) fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
@@ -401,6 +410,11 @@ fn compute_day(
         signal.overrides,
         signal.organisation,
     );
+    let deviation_minutes = margined_deviation(
+        summary.net_minutes,
+        signal.contract_minutes,
+        settings.difference_margin_minutes,
+    );
     // Nobody can have a missing registration from before they existed as a person.
     let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
     let signal = missing_signal(
@@ -441,6 +455,7 @@ fn compute_day(
         summary,
         flags,
         outside,
+        deviation_minutes,
     }
 }
 
@@ -567,6 +582,8 @@ struct DayFacts {
     date: NaiveDate,
     summary: DaySummary,
     contract_minutes: u32,
+    /// Difference with the contract within the margin; see [`Computed::deviation_minutes`].
+    deviation_minutes: i32,
     /// The flags of the staff overview: an uncertain location also counts as out of zone, and
     /// `validated` is filled in.
     flags: DayFlagsDto,
@@ -583,7 +600,7 @@ impl From<DayFacts> for DayHoursDto {
             break_minutes: day.summary.break_minutes,
             worked_minutes: day.summary.net_minutes,
             contract_minutes: day.contract_minutes,
-            deviation_minutes: deviation_minutes(day.summary.net_minutes, day.contract_minutes),
+            deviation_minutes: day.deviation_minutes,
             flags: day.flags,
         }
     }
@@ -693,6 +710,7 @@ async fn day_facts(
                     date,
                     summary: computed.summary,
                     contract_minutes,
+                    deviation_minutes: computed.deviation_minutes,
                     flags,
                     outside: computed.outside,
                 });
@@ -737,6 +755,7 @@ pub(super) async fn hours_of_sites(
                 has_contract, days, ..
             } = facts;
             let days: Vec<DayHoursDto> = days.into_iter().map(DayHoursDto::from).collect();
+            let deviation = total_deviation(days.iter().map(|d| d.deviation_minutes));
             let worked: u32 = days.iter().map(|d| d.worked_minutes).sum();
             let contracted: u32 = days.iter().map(|d| d.contract_minutes).sum();
             PersonHoursDto {
@@ -746,7 +765,7 @@ pub(super) async fn hours_of_sites(
                 days,
                 worked_minutes: worked,
                 contract_minutes: contracted,
-                deviation_minutes: deviation_minutes(worked, contracted),
+                deviation_minutes: deviation,
             }
         })
         .collect();
@@ -1512,6 +1531,7 @@ fn my_day(day: &DayFacts, tz: Tz) -> MyDayDto {
         break_minutes: day.summary.break_minutes,
         worked_minutes: day.summary.net_minutes,
         contract_minutes: day.contract_minutes,
+        deviation_minutes: day.deviation_minutes,
         corrected: day.flags.corrected,
         missing_stop: day.flags.missing_stop,
         out_of_zone: day.outside,
@@ -1532,11 +1552,16 @@ fn my_weeks(from: NaiveDate, to: NaiveDate, days: &[MyDayDto]) -> Vec<MyWeekDto>
             .fold((0u32, 0u32), |(w, c), day| {
                 (w + day.worked_minutes, c + day.contract_minutes)
             });
+        let deviation = total_deviation(
+            days.iter()
+                .filter(|day| in_week(day))
+                .map(|day| day.deviation_minutes),
+        );
         out.push(MyWeekDto {
             monday,
             worked_minutes: worked,
             contract_minutes: contract,
-            deviation_minutes: deviation_minutes(worked, contract),
+            deviation_minutes: deviation,
         });
         match next {
             Some(next) => monday = next,
@@ -1725,6 +1750,7 @@ mod tests {
             &SignalSettings {
                 missing_start_after: None,
                 missing_stop_after_minutes: 720,
+                difference_margin_minutes: 0,
             },
         )
         .await
@@ -1743,6 +1769,151 @@ mod tests {
             .unwrap()
             .days;
         assert!(!eva[0].flags.missing_start && !eva[1].flags.missing_start);
+    }
+
+    /// Eva works Monday 2 March 08:01-16:06 local at site A: 485 minutes less the 30 minute
+    /// break is 455 worked against a contract of 456, one minute short.
+    async fn eva_one_minute_short(pool: &PgPool, k: &Keys, s: &Seed) {
+        clock(
+            pool,
+            k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(2, 7, 1),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            pool,
+            k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(2, 15, 6),
+            ZoneStatus::InZone,
+        )
+        .await;
+    }
+
+    async fn set_org_margin(pool: &PgPool, margin: u32) {
+        settings::update_signals(
+            pool,
+            &SignalSettings {
+                difference_margin_minutes: margin,
+                ..SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn set_site_margin(pool: &PgPool, site_id: Uuid, margin: Option<u32>) {
+        site::set_signals(
+            pool,
+            site_id,
+            SignalOverrides {
+                difference_margin_minutes: margin,
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// (worked, difference of the day, difference of the person) of Eva on 2 March, staff view.
+    async fn staff_view(e: &StaffEnv<'_>, s: &Seed) -> (u32, i32, i32) {
+        let out = hours(e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        let p = &out.people[0];
+        (
+            p.days[0].worked_minutes,
+            p.days[0].deviation_minutes,
+            p.deviation_minutes,
+        )
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_margin_zeroes_a_small_difference_and_leaves_worked_minutes_exact(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        // No margin (the default): one minute short.
+        assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
+        // A margin of 5 (and exactly 1) counts the day as on time; the worked minutes stay exact.
+        set_org_margin(&pool, 5).await;
+        assert_eq!(staff_view(&e, &s).await, (455, 0, 0));
+        set_org_margin(&pool, 1).await;
+        assert_eq!(staff_view(&e, &s).await, (455, 0, 0));
+        // "Mijn uren" follows: the day, the week and the exact worked minutes.
+        let mine = my_hours(&e, s.emp_a, d(2), d(2), now()).await.unwrap();
+        let day = own_day(&mine, d(2));
+        assert_eq!((day.worked_minutes, day.deviation_minutes), (455, 0));
+        assert_eq!(mine.weeks[0].deviation_minutes, 0);
+        set_org_margin(&pool, 0).await;
+        let mine = my_hours(&e, s.emp_a, d(2), d(2), now()).await.unwrap();
+        assert_eq!(own_day(&mine, d(2)).deviation_minutes, -1);
+        assert_eq!(mine.weeks[0].deviation_minutes, -1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_school_margin_beats_the_organisation_and_a_difference_over_it_counts_in_full(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        // The organisation allows 5, the school of the day's registrations none.
+        set_org_margin(&pool, 5).await;
+        set_site_margin(&pool, s.site_a, Some(0)).await;
+        assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
+        // The organisation has none, the school allows 5.
+        set_org_margin(&pool, 0).await;
+        set_site_margin(&pool, s.site_a, Some(5)).await;
+        assert_eq!(staff_view(&e, &s).await, (455, 0, 0));
+        // Another school's override does not apply to a day registered at school A.
+        set_site_margin(&pool, s.site_a, None).await;
+        set_site_margin(&pool, s.site_b, Some(5)).await;
+        assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
+        // Next day: 08:00-15:55 is 445 worked, 11 short: over a margin of 10, so the full 11.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(3, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(3, 14, 55),
+            ZoneStatus::InZone,
+        )
+        .await;
+        set_site_margin(&pool, s.site_a, Some(10)).await;
+        let out = hours(&e, &s.admin, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        let p = &out.people[0];
+        assert_eq!(
+            p.days
+                .iter()
+                .map(|d| (d.worked_minutes, d.deviation_minutes))
+                .collect::<Vec<_>>(),
+            [(455, 0), (445, -11)]
+        );
+        assert_eq!(p.deviation_minutes, -11);
     }
 
     #[test]

@@ -196,6 +196,8 @@
 /* Fields */
 .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 600; flex: 1 1 200px; }
 .st-field-compact { flex: 0 1 240px; }
+/* A hint inside a field reads as help text, not as part of the bold label. */
+.st-field > .st-sub { font-weight: 400; }
 /* In a column form the flex-basis would become a height: fields keep their natural size. */
 .st-form > .st-field, .st-form-inline > .st-field { flex: none; }
 .st-input {
