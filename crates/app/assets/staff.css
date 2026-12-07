@@ -342,6 +342,15 @@
   padding: 10px 12px; border-radius: 12px; background: var(--st-lowest);
 }
 .st-event-column { flex-direction: column; align-items: flex-start; }
+.st-loc { flex-basis: 100%; display: flex; align-items: center; gap: 12px; }
+.st-loc p { margin: 0; }
+.st-loc-purged { flex-basis: 100%; margin: 0; }
+.st-loc-svg { width: 120px; height: 120px; flex: none; }
+.st-loc-zone { fill: var(--st-primary-container); stroke: var(--st-primary); stroke-width: 1.5; }
+.st-loc-halo { fill: var(--st-error); fill-opacity: 0.18; stroke: var(--st-error); stroke-width: 1; }
+.st-loc-dot, .st-loc-arrow { fill: var(--st-error); }
+.st-loc-north { fill: var(--st-on-variant); }
+.st-loc-north-label { fill: var(--st-on-variant); font-size: 11px; text-anchor: middle; }
 .st-event-column > .st-inline { align-self: stretch; gap: 4px 8px; }
 .st-event-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
 /* The recorded time next to a corrected one, struck through. */

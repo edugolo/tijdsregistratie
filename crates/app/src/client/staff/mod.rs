@@ -21,6 +21,7 @@ mod impersonate;
 mod integrations;
 pub mod layout;
 mod load;
+mod location_hint;
 mod map;
 mod messages;
 pub mod people;

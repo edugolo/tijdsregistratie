@@ -9,6 +9,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Where a flagged registration happened: in the Uren day panel, a start or stop outside the zone or
+  with poor accuracy shows distance and direction from its site ("340 m ten noorden van ... (straal
+  150 m, nauwkeurigheid 25 m)") with a small inline drawing. The server works it out from the
+  encrypted coordinates and sends no coordinates; after the purge the panel says the location was
+  erased.
 - Groups of sites ("Groepen van vestigingen"): an admin can collect sites in a group, for example
   the campuses of one school or a region, in Instellingen > Vestigingen > Groepen (name, optional
   "Kostenplaats", rename, delete only when empty) and puts a site in a group in the site editor

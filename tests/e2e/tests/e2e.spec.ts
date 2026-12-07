@@ -646,6 +646,15 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(card('Jonas Test').getByText('Niet op de vestiging')).toBeVisible();
   await shot(page, '18-admin-hours-desktop');
 
+  // Where Jonas's flagged registration happened: distance and direction, drawn as SVG.
+  await card('Jonas Test').locator('button.st-link').click();
+  const where = page.locator('aside.st-panel');
+  const hint = /^(\d+ m|\d+,\d km) ten (noord|zuid|oost|west)\w* van Basisschool Voorbeeld \(straal \d+ m, nauwkeurigheid 10 m\)$/;
+  await expect(where.getByText(hint)).toBeVisible();
+  await expect(where.getByRole('img', { name: hint })).toBeVisible();
+  await shot(page, '50-registration-location');
+  await where.getByRole('button', { name: 'Sluiten' }).click();
+
   // The validation bar belongs to one school.
   await expect(page.getByText('Kies een vestiging om de periode te valideren.')).toBeVisible();
   await page.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true }).click();

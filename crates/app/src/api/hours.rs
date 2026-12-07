@@ -5,7 +5,7 @@
 
 use chrono::NaiveDate;
 use dioxus::prelude::*;
-use domain::{EventKind, StopDeviation, ZoneStatus};
+use domain::{Compass8, EventKind, StopDeviation, ZoneStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -69,6 +69,19 @@ pub struct HoursDto {
     pub people: Vec<PersonHoursDto>,
 }
 
+/// Where a flagged registration happened, relative to a site. Never holds coordinates: only the
+/// rounded distance and the compass direction.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LocationHintDto {
+    pub site_name: String,
+    /// Rounded distance to the site centre in metres.
+    pub metres: u32,
+    /// `None` when the registration was at the centre of the site.
+    pub direction: Option<Compass8>,
+    pub accuracy_m: u32,
+    pub radius_m: u32,
+}
+
 /// A recorded clock event.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RawEventDto {
@@ -80,6 +93,11 @@ pub struct RawEventDto {
     pub zone_status: ZoneStatus,
     /// The employee's own explanation of a start or stop outside the zone.
     pub note: Option<String>,
+    /// For a flagged registration (outside the zone or poor accuracy) whose coordinates still
+    /// exist: where it happened.
+    pub location: Option<LocationHintDto>,
+    /// A flagged registration whose coordinates were already purged.
+    pub location_purged: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -128,6 +146,8 @@ pub struct DayDetailDto {
     pub date: NaiveDate,
     pub validated: bool,
     pub events: Vec<RawEventDto>,
+    /// Days after which coordinates are erased (organisation setting), for the purged message.
+    pub location_retention_days: u32,
     pub corrections: Vec<CorrectionDto>,
     pub effective: Vec<EffectiveEventDto>,
     /// The day ended with a stop outside the margin around the contract (early or late). The

@@ -150,6 +150,7 @@ Manager (laptop and mobile):
 |---|---|---|
 | M1 | Mijn team | per site; status today; "Medewerker toevoegen"; "Koppel toestel" |
 | M3 | Opvolging | third tab of Uren, next to Overzicht (and Export for HR and admins); title of the last closed period ("Week van ma 30 nov tot zo 6 dec", "Twee weken van ...", "Maand november"), "Vorige periode" and "Volgende periode" (disabled at the last closed period), the site filter chips as in Overzicht, lists "Te veel" and "Te weinig" (name, Gewerkt, Contract, Verschil chips, largest difference first, difference after the margin per day); empty: "Iedereen zit binnen de marge." |
+| M4 | Locatie van een registratie | in the Uren day panel under "Registraties", for a start or stop that is outside the zone or has poor accuracy: a 120 px inline SVG (zone circle, dot in the right direction at scaled distance, accuracy halo, "N" north marker; a far point sits on the edge with an arrow; theme colours only, `role="img"` with the text as `aria-label`) and the text "340 m ten noorden van Basisschool Voorbeeld (straal 150 m, nauwkeurigheid 25 m)"; once the coordinates are purged: "De locatie is na N dagen gewist." (N is the configured retention) |
 | M2 | Toestel koppelen | QR panel with countdown; switches to "Gekoppeld" automatically |
 
 Admin:

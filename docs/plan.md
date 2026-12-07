@@ -436,6 +436,20 @@ Admins see the last run on the organisation settings screen. `admin purge-locati
 use and runs the same function (with an optional `--before` cutoff for coordinates and clock notes;
 message texts always follow `message_retention_days`).
 
+## v0.0.1: where a flagged registration happened
+
+In the Uren day detail, a registration flagged `out_of_zone` or `uncertain` whose coordinates still
+exist shows distance and direction relative to a site ("340 m ten noorden van Basisschool
+Voorbeeld (straal 150 m, nauwkeurigheid 25 m)") with a small inline SVG (zone circle, dot, accuracy
+halo, north marker). The site is the one recorded at clock time (`time_event.site_id`), else the
+nearest linked site. Privacy reasoning: this is the least revealing option. The server decrypts the
+coordinates, computes the rounded distance (10 m below 1 km, 0.1 km above) and an eight-point
+compass direction (`domain::bearing_and_distance`) and sends only that (`LocationHintDto`): no raw
+coordinates reach the browser, no third party is contacted and the CSP stays `img-src 'self'`.
+Scope is the existing check of `day_detail` (a manager sees only their own sites). After the purge
+the day detail says "De locatie is na N dagen gewist." (N is the configured retention). Employees do not see this for
+themselves. Map tiles or a link to an external map remain possible later (see `ROADMAP.md`).
+
 ## v0.0.1: clock note
 
 After a start or stop that was not in the zone (`out_of_zone`, `uncertain`, `no_location`), the

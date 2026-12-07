@@ -7,17 +7,13 @@ What shipped, per release, is in `CHANGELOG.md`.
 
 ## Planned
 
-### Map of the registration location
+### Map of the registration location, further options
 
-Show staff where a flagged registration happened, while the coordinates still exist (31 days).
-Options, from most to least private:
-
-1. Distance and direction only ("340 m north of the site"), drawn as SVG: no third parties, fits
-   the current Content-Security-Policy (`img-src 'self'`).
-2. Map tiles proxied and cached by the server, with OpenStreetMap attribution: a real map without the
-   browser contacting a third party; respects the OSM tile usage policy only with caching.
-3. A link that opens the coordinates on openstreetmap.org: cheapest, but sends the coordinates to a
-   third party when used.
+Distance and direction of a flagged registration shipped (see the changelog). Two richer options
+remain possible later: map tiles proxied and cached by the server with OpenStreetMap attribution
+(a real map without the browser contacting a third party; respects the tile usage policy only with
+caching), or a link that opens the coordinates on openstreetmap.org (cheapest, but sends the
+coordinates to a third party when used).
 
 ### To think through
 
