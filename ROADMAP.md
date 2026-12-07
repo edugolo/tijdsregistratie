@@ -1,22 +1,9 @@
 # Roadmap
 
 The product is not finished yet; versions stay below 1.0 until it is. Items are not ordered by
-priority. Details of what shipped live in `docs/plan.md`.
+priority. Design details live in `docs/plan.md`.
 
-## Done in v0.0.1
-
-- **Employee explanation for an out-of-zone start or stop.** Optional, encrypted, same day only, not
-  after validation; shown to staff in scope on Vandaag and in the Uren day detail. Purged with the
-  coordinates.
-- **Automatic retention purge.** The server removes coordinates and clock notes after
-  `location_retention_days` (default 31), daily, under an advisory lock; admins see the last run.
-- **Typed enrollment code.** A 12-symbol code and a copy-link button next to the QR code, for devices
-  that cannot scan it. Rate limited, stored as an HMAC, audited as link or code.
-- **Clear export feedback.** Downloaden says why it is disabled, refuses zero-row exports and names
-  the file and row count on success.
-- **Lock after export.** An exported period cannot be reopened by HR. An admin can, as an exceptional
-  action with a mandatory reason; the audit log records it and the overlapping exports are marked
-  superseded in the export history.
+What shipped, per release, is in `CHANGELOG.md`.
 
 ## Planned
 
@@ -25,7 +12,7 @@ priority. Details of what shipped live in `docs/plan.md`.
 Show staff where a flagged registration happened, while the coordinates still exist (31 days).
 Options, from most to least private:
 
-1. Distance and direction only ("340 m north of the school"), drawn as SVG: no third parties, fits
+1. Distance and direction only ("340 m north of the site"), drawn as SVG: no third parties, fits
    the current Content-Security-Policy (`img-src 'self'`).
 2. Map tiles proxied and cached by the server, with OpenStreetMap attribution: a real map without the
    browser contacting a third party; respects the OSM tile usage policy only with caching.
@@ -54,9 +41,6 @@ sensible defaults.
   only when installed), otherwise e-mail.
 - **Periodic follow-up.** An overview of too many and too few hours per person, weekly by default;
   frequency configurable per organisation, overridable per site.
-- **Managers and sites.** No separate regional-manager role: a manager can already hold several
-  sites, and a site several managers (`role_assignment` per person, role and site). Check the
-  People screen and add browser tests for both cases.
 - **Campuses.** A campus is a site with its own coordinates and radius, and a person can be linked
   to several sites; the clock check uses all of them. Missing: grouping sites under one unit for
   overviews and cost centres.
@@ -64,9 +48,6 @@ sensible defaults.
   expires after 30 minutes, needs a reason, audits every request with both ids, shows a banner
   ("<beheerder> is aangemeld als <naam> · loopt af om 14:30"), cannot change passkeys or roles and
   cannot target admins or HR. Identity stays decided on the server.
-- **Neutral terminology.** "School" appears throughout the UI strings
-  (`crates/app/i18n/nl-BE/app.ftl`) and docs; companies need a neutral word or an organisation-chosen
-  label for sites.
 - **Employment declarations.** Some governments require the employer to declare the start and end of
   work, for example the Belgian Dimona (with its own type for flexi-jobs), usually filed by the
   payroll provider. Keep the core neutral (employment type per person, work periods, declaration
@@ -78,9 +59,10 @@ sensible defaults.
   is not installed. Only Chrome on Android makes a real installed app (WebAPK); other Android
   browsers and every iPhone make a home-screen web app, which is all iOS allows.
 
-### Open decisions
+### Decided
 
-- Whether clock notes belong in the payroll export.
-- Whether typed enrollment codes should be limited to staff devices.
-- Which second notification channel: Web Push, e-mail, or both.
-- Whether the site label becomes one neutral word or is chosen per organisation.
+- Clock notes stay out of the payroll export.
+- Typed enrollment codes work for every device, as today.
+- The second notification channel is Web Push (for installed apps).
+- Sites are called "vestiging" everywhere; the word is fixed, not chosen per organisation.
+- No regional-manager role: a site can have several managers and a manager several sites.
