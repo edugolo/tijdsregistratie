@@ -44,6 +44,15 @@ impl<T: Clone + 'static> Loaded<T> {
         let mut resource = self.resource;
         resource.restart();
     }
+
+    /// Replaces the value with one the caller just fetched, so what is shown is current before
+    /// the caller continues (a reload only starts fetching).
+    pub fn set(&self, value: T) {
+        let mut data = self.data;
+        let mut failed = self.failed;
+        data.set(Some(value));
+        failed.set(false);
+    }
 }
 
 /// Runs `fetch` on mount and again whenever a signal it reads changes or [`Loaded::reload`] is
