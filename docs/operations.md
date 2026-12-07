@@ -323,6 +323,20 @@ What is stored and sent:
   that is not local; the connection itself only goes to public addresses (a name that resolves to
   a private address is refused), and redirects are not followed. Proxy environment
   variables (`HTTP_PROXY`, `ALL_PROXY` ...) are not used for push deliveries.
+- `push_event_notice` holds person id, event id and kind of each notice about one event (an early
+  or late stop), so it goes at most once per manager and stop; ids only, purged after 90 days.
+- Notices to managers (a second scheduler, every minute; both schedulers share one limit of 4
+  people at a time): "Vroeger gestopt" / "Later gestopt" goes about 10 minutes after the stop (not
+  for a stop made by a correction) to the managers of the school that decides that day (not to HR
+  or admins), "Opvolging klaar" goes from 07:00 on the first day of a new follow-up period to the
+  managers (their schools) and HR (all schools) with people outside the margin. The stop notice
+  names the employee ("Jan Peeters stopte 25 min vroeger dan het contract.") and says "Er is een
+  reden." when a reason exists, never the reason. The name is read (decrypted) at send time and
+  only travels in the encrypted payload; it is not stored. The follow-up notice carries a count and
+  the period only. There is one switch per person; staff switch it on under Instellingen, Mijn
+  toestellen.
+- A notice is claimed before it is sent, so it goes at most once: a send still running when the
+  server stops keeps its claim and that notice is not sent afterwards.
 - The scheduler checks every 5 minutes. "Forgot to stop" fires when the open day has worked the
   contract of that day plus the margin plus 30 minutes, or when "Niet gestopt na" is reached
   (the moment "Niet gestopt" shows on Vandaag), whichever comes first. On a day off, or without

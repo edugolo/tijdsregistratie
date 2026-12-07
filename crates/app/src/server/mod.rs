@@ -18,6 +18,7 @@ pub mod session;
 pub mod setup;
 pub mod signals;
 pub mod staff;
+pub mod staff_notices;
 pub mod state;
 pub mod theme;
 
@@ -163,6 +164,7 @@ pub async fn build_router(app: fn() -> dioxus::prelude::Element) -> anyhow::Resu
     let guard = auth::http::HttpGuard::new(&config).with_audit(pool.clone());
     let state = AppState::new(pool, config, keys, blind)?;
     forgot_stop::spawn(&state);
+    staff_notices::spawn(&state);
     let router = dioxus::server::router(app)
         .route("/theme.css", axum::routing::get(theme::theme_css))
         .merge(api_v1::router(state.clone()))

@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use super::staff::StaffEnv;
 use crate::api::messages::{AudienceDto, InboxMessageDto, SentMessageDto};
+use crate::client::i18n::LANGUAGE_LOADER;
+use i18n_embed_fl::fl;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MessageError {
@@ -170,8 +172,9 @@ pub async fn inbox(
         .into_iter()
         .map(|m| InboxMessageDto {
             id: m.id,
-            author_first_name: first_name(names.get(&m.author_id).map_or("", String::as_str))
-                .to_string(),
+            author_first_name: names
+                .get(&m.author_id)
+                .map_or_else(unknown_name, |name| first_name(name).to_string()),
             created_at: ms(m.created_at),
             body: m.body,
         })
@@ -244,10 +247,14 @@ pub async fn sent(
             SentMessageDto {
                 id: m.id,
                 audience,
-                person_name: person_id.and_then(|id| names.get(&id).cloned()),
+                person_name: person_id
+                    .map(|id| names.get(&id).cloned().unwrap_or_else(unknown_name)),
                 site_name: site_id.and_then(|id| site_names.get(&id).cloned()),
                 author_id: m.author_id,
-                author_name: names.get(&m.author_id).cloned().unwrap_or_default(),
+                author_name: names
+                    .get(&m.author_id)
+                    .cloned()
+                    .unwrap_or_else(unknown_name),
                 created_at: ms(m.created_at),
                 withdrawn_at: m.withdrawn_at.map(ms),
                 recipient_count: u32::try_from(m.recipient_count).unwrap_or(u32::MAX),
@@ -294,6 +301,11 @@ pub async fn withdraw(
 }
 
 /// The first word of a display name: "Jan Peeters" is "Jan" on a card.
+/// Shown where a name cannot be read (it could not be decrypted), instead of a blank.
+fn unknown_name() -> String {
+    fl!(LANGUAGE_LOADER, "person-unknown")
+}
+
 fn first_name(display_name: &str) -> &str {
     display_name.split_whitespace().next().unwrap_or_default()
 }

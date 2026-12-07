@@ -259,6 +259,81 @@ pub async fn subscribed_people<'e>(db: impl PgExecutor<'e>) -> Result<Vec<Uuid>>
     .await?)
 }
 
+/// The active people who manage a site and have a subscription, as `(person, site)` pairs (one per
+/// managed site).
+pub async fn subscribed_managers<'e>(db: impl PgExecutor<'e>) -> Result<Vec<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(
+        "SELECT ra.person_id, ra.site_id FROM role_assignment ra \
+         JOIN person p ON p.id = ra.person_id \
+         WHERE ra.role = 'manager' AND ra.site_id IS NOT NULL AND p.active \
+         AND EXISTS (SELECT 1 FROM push_subscription s WHERE s.person_id = ra.person_id) \
+         ORDER BY ra.person_id, ra.site_id",
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+/// The active HR members who have a subscription.
+pub async fn subscribed_hr<'e>(db: impl PgExecutor<'e>) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.id FROM person p WHERE p.active \
+         AND EXISTS (SELECT 1 FROM role_assignment ra WHERE ra.person_id = p.id AND ra.role = 'hr') \
+         AND EXISTS (SELECT 1 FROM push_subscription s WHERE s.person_id = p.id) \
+         ORDER BY p.id",
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+/// Claims the notice `kind` for the `(person, event)` pairs that are not claimed yet, at most
+/// `limit` of them (in a fixed order), in one statement, and returns the pairs claimed: the caller
+/// sends exactly those. Pairs claimed before (also by another instance) do not count against the
+/// limit, so old pairs never starve new ones.
+pub async fn claim_event_notices<'e>(
+    db: impl PgExecutor<'e>,
+    pairs: &[(Uuid, Uuid)],
+    kind: &str,
+    limit: usize,
+) -> Result<Vec<(Uuid, Uuid)>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (people, events): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+    Ok(sqlx::query_as(
+        "INSERT INTO push_event_notice (person_id, event_id, kind) \
+         SELECT t.person_id, t.event_id, $3 FROM unnest($1::uuid[], $2::uuid[]) \
+         AS t(person_id, event_id) \
+         WHERE NOT EXISTS (SELECT 1 FROM push_event_notice n WHERE n.person_id = t.person_id \
+             AND n.event_id = t.event_id AND n.kind = $3) \
+         ORDER BY t.event_id, t.person_id LIMIT $4 \
+         ON CONFLICT DO NOTHING RETURNING person_id, event_id",
+    )
+    .bind(&people)
+    .bind(&events)
+    .bind(kind)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(db)
+    .await?)
+}
+
+/// Gives an event claim back, so the next run tries again: nothing could be delivered.
+pub async fn release_event_notice<'e>(
+    db: impl PgExecutor<'e>,
+    person_id: Uuid,
+    event_id: Uuid,
+    kind: &str,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM push_event_notice WHERE person_id = $1 AND event_id = $2 AND kind = $3",
+    )
+    .bind(person_id)
+    .bind(event_id)
+    .bind(kind)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Claims the notice `kind` for `person_id` on `day`: true for the one caller whose insert
 /// succeeded, who then sends it; false when it was claimed before (also by another instance).
 pub async fn claim_notice<'e>(
@@ -295,16 +370,19 @@ pub async fn release_notice<'e>(
     Ok(())
 }
 
-/// Removes the records of notices older than [`NOTICE_RETENTION_DAYS`] before `today` (the
-/// organisation's local date). Returns
-/// how many.
+/// Removes the records of notices (per day and per event) older than [`NOTICE_RETENTION_DAYS`]
+/// before `today` (the organisation's local date). Returns how many.
 pub async fn purge_notices<'e>(db: impl PgExecutor<'e>, today: NaiveDate) -> Result<u64> {
     let cutoff = today - Duration::days(NOTICE_RETENTION_DAYS);
-    let done = sqlx::query("DELETE FROM push_notice_sent WHERE day < $1")
-        .bind(cutoff)
-        .execute(db)
-        .await?;
-    Ok(done.rows_affected())
+    let removed: i64 = sqlx::query_scalar(
+        "WITH days AS (DELETE FROM push_notice_sent WHERE day < $1 RETURNING 1), \
+         events AS (DELETE FROM push_event_notice WHERE sent_at < $1::date RETURNING 1) \
+         SELECT (SELECT count(*) FROM days) + (SELECT count(*) FROM events)",
+    )
+    .bind(cutoff)
+    .fetch_one(db)
+    .await?;
+    Ok(u64::try_from(removed).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -582,5 +660,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(days, vec![recent]);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_event_notice_is_claimed_once_released_and_purged(pool: PgPool) {
+        let f = fixture();
+        let p = person_id(&pool, &f, "Jan").await;
+        let q = person_id(&pool, &f, "Els").await;
+        let event = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let claimed = claim_event_notices(&pool, &[(p, event), (q, event), (p, other)], "stop", 10)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 3);
+        // The same pairs again: nothing new, also with one new pair in the batch.
+        let again = claim_event_notices(&pool, &[(p, event), (q, other)], "stop", 10)
+            .await
+            .unwrap();
+        assert_eq!(again, vec![(q, other)]);
+        // The limit counts unclaimed pairs only: with the cap full of old pairs, the new one is
+        // still claimed.
+        let fresh = Uuid::new_v4();
+        let capped = claim_event_notices(
+            &pool,
+            &[(p, event), (q, event), (p, other), (q, other), (q, fresh)],
+            "stop",
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped, vec![(q, fresh)]);
+        release_event_notice(&pool, p, event, "stop").await.unwrap();
+        assert_eq!(
+            claim_event_notices(&pool, &[(p, event)], "stop", 10)
+                .await
+                .unwrap(),
+            vec![(p, event)]
+        );
+
+        sqlx::query("UPDATE push_event_notice SET sent_at = now() - interval '100 days' WHERE person_id = $1 AND event_id = $2")
+            .bind(q)
+            .bind(event)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            purge_notices(&pool, Utc::now().date_naive()).await.unwrap(),
+            1
+        );
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM push_event_notice")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 4);
     }
 }

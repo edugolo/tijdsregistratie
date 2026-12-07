@@ -75,12 +75,21 @@ struct Focus {
     to: NaiveDate,
 }
 
-/// `/beheer/uren`: the overview, and for HR and admins the export next to it.
+/// The value of `?tab=` that opens the follow-up tab, as a Web Push notice links to it.
+const FOLLOW_UP_TAB: &str = "opvolging";
+
+/// `/beheer/uren`: the overview, and for HR and admins the export next to it. `?tab=opvolging`
+/// opens the follow-up tab.
 #[component]
-pub fn StaffHoursPage() -> Element {
+pub fn StaffHoursPage(tab: Option<String>) -> Element {
     let ctx = use_staff_context();
     let can_export = ctx.can_view_all_sites();
-    let mut tab = use_signal(|| HoursTab::Overview);
+    let first = if tab.as_deref() == Some(FOLLOW_UP_TAB) {
+        HoursTab::FollowUp
+    } else {
+        HoursTab::Overview
+    };
+    let mut tab = use_signal(move || first);
     let mut focus = use_signal(|| None::<Focus>);
     // The server refuses the export for managers; the tab is not rendered for them either.
     let current = if can_export || tab() != HoursTab::Export {

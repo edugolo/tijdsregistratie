@@ -327,6 +327,7 @@ devices-link-more = Nog een toestel koppelen
 devices-revoke = Intrekken
 devices-current = Dit toestel
 devices-unknown = Onbekend toestel
+person-unknown = Onbekend
 devices-linked-on = Gekoppeld op { $date }
 devices-last-used = laatst gebruikt op { $date }
 devices-never-used = nog niet gebruikt
@@ -825,6 +826,9 @@ days-off-err-label = Vul een omschrijving in van 2 tot 80 tekens, zonder special
 
 notifications-title = Meldingen
 notifications-body = Krijg een melding als je vergeet te stoppen.
+notifications-body-staff = Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt.
+notifications-body-staff-hr = Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt voor alle vestigingen.
+notifications-body-hr = Krijg een melding wanneer een opvolgingsperiode afloopt.
 notifications-enable = Meldingen aanzetten
 notifications-on = Meldingen staan aan
 notifications-disable = Uitzetten
@@ -833,3 +837,16 @@ notifications-install-first = Installeer de app eerst op je beginscherm om meldi
 notifications-failed = Meldingen aanzetten is niet gelukt. Probeer het opnieuw.
 push-forgot-stop-title = Nog aan het werk?
 push-forgot-stop-body = Je bent om { $start } gestart en nog niet gestopt. Vergeten te stoppen?
+push-stop-early-title = Vroeger gestopt
+push-stop-late-title = Later gestopt
+push-stop-early-body = { $name } stopte { $duration } vroeger dan het contract.
+push-stop-late-body = { $name } stopte { $duration } later dan het contract.
+push-stop-reason = Er is een reden.
+push-follow-up-title = Opvolging klaar
+push-follow-up-body = { $count ->
+    [one] 1 persoon werkte te veel of te weinig in { $period }.
+    *[other] { $count } mensen werkten te veel of te weinig in { $period }.
+}
+push-period-week = de week van { $from } tot { $to }
+push-period-two-weeks = de twee weken van { $from } tot { $to }
+push-period-month = { $month }

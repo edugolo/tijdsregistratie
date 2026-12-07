@@ -1399,6 +1399,56 @@ test('7o. employee switches on notifications: the card is offered and reports wh
   expect(cspViolations(ilse)).toEqual([]);
 });
 
+test('7p. staff see the notifications card in Mijn toestellen, but an admin without notices does not', async ({
+  browser,
+}) => {
+  // The admin of these scenarios is also manager of a school, so the card offers the notices for
+  // managers. (An admin without a manager or HR role gets no card: covered by the server test of
+  // the notice audience.)
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Mijn toestellen' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
+
+  // A manager links a phone and sees the card with the text for managers.
+  await addManager(page, 'Nina Notitie', 'Basisschool Voorbeeld');
+  await row(page, 'Nina Notitie').getByRole('button').click();
+  await page.getByRole('button', { name: 'Toestel koppelen' }).click();
+  const qr = page.getByRole('img', { name: 'QR-code om het toestel te koppelen' });
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
+  await expect(qr.or(confirm)).toBeVisible();
+  if (await confirm.isVisible()) await confirm.click();
+  await expect(qr).toBeVisible();
+  const link = await readQrLink(qr);
+  const manager = await newDevice(browser);
+  early.push(manager);
+  await manager.page.goto(link);
+  await expect(manager.page.getByRole('heading', { name: 'Welkom Nina' })).toBeVisible({
+    timeout: EMPLOYEE_PAGE_TIMEOUT,
+  });
+  await manager.page.getByRole('button', { name: 'Verder' }).click();
+  await manager.page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await expect(manager.page).toHaveURL(/\/beheer/, { timeout: EMPLOYEE_PAGE_TIMEOUT });
+  await expect(page.getByText('Gekoppeld').first()).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Klaar' }).click();
+
+  const mp = manager.page;
+  await mp.goto('/beheer/instellingen');
+  await mp.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
+  await expect(mp.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
+  const intro = mp.getByText(
+    'Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt.',
+  );
+  const blocked = mp.getByText(/^Je browser blokkeert meldingen\./);
+  // Headless Chromium reports notifications as denied; a browser that can still ask offers the button.
+  await expect(intro.or(blocked)).toBeVisible();
+  await shot(mp, '47-manager-notifications');
+  // The link in a follow-up notice opens the tab straight away.
+  await mp.goto('/beheer/uren?tab=opvolging');
+  await expect(mp.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

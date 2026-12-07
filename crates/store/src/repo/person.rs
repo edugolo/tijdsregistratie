@@ -252,8 +252,9 @@ pub async fn list_people_for_sites(
     decrypt_sorted(rows, keys)
 }
 
-/// Display names of the given people, by id; people without a row are left out. Meant for a
-/// page's worth of ids (the authors of a list). Never log the result.
+/// Display names of the given people, by id; people without a row are left out, and so is one whose
+/// name cannot be decrypted (logged by id only), so one bad blob cannot break a whole page or run.
+/// Meant for a page's worth of ids (the authors of a list). Never log the result.
 pub async fn display_names<'e>(
     executor: impl PgExecutor<'e>,
     keys: &DataKeys,
@@ -270,12 +271,19 @@ pub async fn display_names<'e>(
     .bind(ids)
     .fetch_all(executor)
     .await?;
-    rows.into_iter()
-        .map(|r| {
-            let p = r.decrypt(keys)?;
-            Ok((p.id, p.display_name))
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let id = r.id;
+            match r.decrypt(keys) {
+                Ok(p) => Some((p.id, p.display_name)),
+                Err(e) => {
+                    tracing::warn!(person_id = %id, error = %e, "person name cannot be decrypted; skipped");
+                    None
+                }
+            }
         })
-        .collect()
+        .collect())
 }
 
 pub async fn list_all_people(pool: &PgPool, keys: &DataKeys) -> Result<Vec<Person>> {

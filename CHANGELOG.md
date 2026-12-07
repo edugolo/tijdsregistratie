@@ -17,6 +17,14 @@ All notable changes to this project are documented in this file. The format is b
   notices. It stays off until `VAPID_KEY_FILE` and `VAPID_SUBJECT` are set; `admin
   generate-vapid-key` makes the key. Endpoint and keys are stored encrypted; see
   `docs/operations.md`. New migration `web_push`.
+- Web Push for managers. Managers, HR and admins can switch on notifications in Instellingen, Mijn
+  toestellen (same card, same subscription as an employee's). A manager gets "Vroeger gestopt" or
+  "Later gestopt" about 10 minutes after somebody of the school that decides the day stopped outside
+  the margin, with "Er is een reden." when the employee gave one (never the reason itself), and
+  "Opvolging klaar" on the first morning after a follow-up period closed when people of their
+  schools are outside the margin (HR: of all schools); the notice opens Uren, Opvolging
+  (`/beheer/uren?tab=opvolging`). One switch per person; the card text follows the role, and an
+  admin without manager or HR role gets no card. New migration `push_event_notice`.
 - Periodic follow-up: under Uren a third tab "Opvolging" lists, for the last closed period, who
   worked too many ("Te veel") and too few ("Te weinig") hours against the contract (after the
   margin per day, days off count as 0), largest difference first, with buttons to go back one

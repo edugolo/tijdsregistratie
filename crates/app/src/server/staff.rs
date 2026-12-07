@@ -27,9 +27,9 @@ use super::session::Reauth;
 use super::signals::StopContext;
 use super::{hours, signals};
 use crate::api::staff::{
-    DeviceDto, EnrollStateDto, EnrollmentDto, PersonRowDto, RoleDto, RoleRowDto, SiteFormDto,
-    SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto, TodayRowDto,
-    TodayStatusDto,
+    DeviceDto, EnrollStateDto, EnrollmentDto, NoticeAudience, PersonRowDto, RoleDto, RoleRowDto,
+    SiteFormDto, SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto,
+    TodayRowDto, TodayStatusDto,
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -183,6 +183,12 @@ pub struct DayStatus {
     /// The start that is still open when this person should be nudged to stop (see
     /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
     pub forgot_stop: Option<DateTime<Utc>>,
+    /// When the stop that `stop` is about was recorded; filled in by [`day_statuses`]. `None` when
+    /// a correction made or moved that stop: a manager is not told about their own correction.
+    pub stop_at: Option<DateTime<Utc>>,
+    /// The school that decides the day (where its first event was recorded); filled in by
+    /// [`day_statuses`].
+    pub day_site: Option<Uuid>,
 }
 
 /// Status from the latest effective event of a day (one person). `zones` holds the zone status of
@@ -202,6 +208,8 @@ pub fn day_status(
             flagged: None,
             stop: None,
             forgot_stop: None,
+            stop_at: None,
+            day_site: None,
         };
     };
     let time = signals::clock(latest.event.at, tz);
@@ -219,6 +227,8 @@ pub fn day_status(
         flagged,
         stop: None,
         forgot_stop: None,
+        stop_at: None,
+        day_site: None,
     }
 }
 
@@ -479,8 +489,17 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         .filter(|s| scope.can_view_all_sites() || scope.site_ids.contains(&s.id))
         .map(site_option)
         .collect();
+    let roles = role::roles_of(env.pool, scope.person_id).await?;
+    let has = |wanted: Role| roles.iter().any(|r| r.role == wanted);
+    let notices = match (has(Role::Manager), has(Role::Hr)) {
+        (true, true) => NoticeAudience::ManagerAndHr,
+        (true, false) => NoticeAudience::Manager,
+        (false, true) => NoticeAudience::Hr,
+        (false, false) => NoticeAudience::None,
+    };
     Ok(StaffContext {
         person_id: me.id,
+        notices,
         first_name: me
             .display_name
             .split_whitespace()
@@ -700,11 +719,17 @@ pub(super) async fn day_statuses(
                 FORGOT_STOP_GRACE_MINUTES,
                 now,
             );
+            let stop_at = stop
+                .and(t.effective.last())
+                .filter(|last| !last.corrected)
+                .map(|last| last.event.at);
             DayStatus {
                 today,
                 flagged,
                 stop,
                 forgot_stop,
+                stop_at,
+                day_site: site,
             }
         })
         .collect())
@@ -1775,9 +1800,12 @@ mod tests {
         assert_eq!(ctx.sites.len(), 1);
         assert_eq!(ctx.sites[0].id, s.site_a);
         assert_eq!(ctx.timezone, "Europe/Brussels");
+        assert_eq!(ctx.notices, NoticeAudience::Manager);
         let ctx = staff_context(&e, &s.admin).await.unwrap();
         assert!(ctx.is_admin);
         assert_eq!(ctx.sites.len(), 2);
+        // An admin without a manager or HR role gets no notices, so no card.
+        assert_eq!(ctx.notices, NoticeAudience::None);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -4122,12 +4150,27 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn hr_who_also_manages_a_school_hears_about_both_notices(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let id = mk_person(&pool, &k, "Hanne Personeel").await;
+        role::assign(&pool, id, Role::Hr, None, None).await.unwrap();
+        role::assign(&pool, id, Role::Manager, Some(s.site_a), None)
+            .await
+            .unwrap();
+        let scope = role::scope_from_roles(id, &role::roles_of(&pool, id).await.unwrap()).unwrap();
+        let ctx = staff_context(&env(&pool, &k), &scope).await.unwrap();
+        assert_eq!(ctx.notices, NoticeAudience::ManagerAndHr);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn hr_sees_every_site_but_is_no_admin(pool: PgPool) {
         let k = keys();
         let w = world(&pool, &k).await;
         let e = env(&pool, &k);
         let ctx = staff_context(&e, &w.hr).await.unwrap();
         assert!(ctx.is_hr && !ctx.is_admin && ctx.can_view_all_sites());
+        assert_eq!(ctx.notices, NoticeAudience::Hr);
         assert_eq!(ctx.sites.len(), 2);
         let today = today_overview(&e, &w.hr, None, Utc::now()).await.unwrap();
         assert_eq!(today.not_started, 2, "both schools' employees are counted");

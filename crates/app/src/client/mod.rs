@@ -3,7 +3,7 @@
 mod address_search;
 mod components;
 mod employee;
-mod fmt;
+pub(crate) mod fmt;
 #[cfg(feature = "web")]
 pub mod glue;
 pub mod i18n;
@@ -44,8 +44,8 @@ enum Route {
                 view: Option<String>,
                 to: Option<String>,
             },
-            #[route("/beheer/uren")]
-            StaffHoursPage {},
+            #[route("/beheer/uren?:tab")]
+            StaffHoursPage { tab: Option<String> },
             #[route("/beheer/instellingen")]
             StaffSettingsPage {},
         #[end_layout]

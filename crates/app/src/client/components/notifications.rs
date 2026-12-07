@@ -23,24 +23,45 @@ pub enum NotificationsView {
     InstallFirst,
 }
 
+/// Whose card it is, which decides the text: an employee hears about a forgotten stop, a manager
+/// about early and late stops and closed follow-up periods, HR only about the periods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NotificationsAudience {
+    #[default]
+    Employee,
+    Manager,
+    Hr,
+    /// Both roles: the same notices, for all schools.
+    ManagerAndHr,
+}
+
 #[component]
 pub fn NotificationsCard(
     view: NotificationsView,
     on_enable: EventHandler<()>,
     on_disable: EventHandler<()>,
+    #[props(default)] audience: NotificationsAudience,
 ) -> Element {
     let offer = matches!(
         view,
         NotificationsView::Off | NotificationsView::Busy | NotificationsView::Failed
     );
+    let body = match audience {
+        NotificationsAudience::Employee => fl!(LANGUAGE_LOADER, "notifications-body"),
+        NotificationsAudience::Manager => fl!(LANGUAGE_LOADER, "notifications-body-staff"),
+        NotificationsAudience::Hr => fl!(LANGUAGE_LOADER, "notifications-body-hr"),
+        NotificationsAudience::ManagerAndHr => fl!(LANGUAGE_LOADER, "notifications-body-staff-hr"),
+    };
     rsx! {
-        div { class: "install-hint notifications-card", id: "notifications",
+        div {
+            class: if audience == NotificationsAudience::Employee { "install-hint notifications-card" } else { "install-hint notifications-card st-notifications" },
+            id: "notifications",
             h2 { class: "install-hint-title",
                 Icon { name: "bell", size: 20 }
                 {fl!(LANGUAGE_LOADER, "notifications-title")}
             }
             if offer {
-                p { {fl!(LANGUAGE_LOADER, "notifications-body")} }
+                p { {body} }
                 if view == NotificationsView::Failed {
                     p { role: "alert", {fl!(LANGUAGE_LOADER, "notifications-failed")} }
                 }

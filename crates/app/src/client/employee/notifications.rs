@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 
 use super::env::{self, PushFailure};
 use crate::api::push::{push_config, push_status, subscribe_push, unsubscribe_push};
-use crate::client::components::{NotificationsCard, NotificationsView};
+use crate::client::components::{NotificationsAudience, NotificationsCard, NotificationsView};
 
 /// What the card starts as, or `None` for no card: the server must offer Web Push; a browser
 /// without the Push API gets no card, except an iPhone or iPad that is not the installed app
@@ -30,9 +30,10 @@ pub fn initial_view(
     })
 }
 
-/// The card, or nothing while loading and where notifications cannot be offered.
+/// The card, or nothing while loading and where notifications cannot be offered. `audience` gives
+/// it the text of that audience; it is the same subscription for every role.
 #[component]
-pub fn Notifications() -> Element {
+pub fn Notifications(#[props(default)] audience: NotificationsAudience) -> Element {
     let config = use_resource(|| async { push_config().await.ok() });
     let mut view = use_signal(|| None::<NotificationsView>);
 
@@ -79,7 +80,7 @@ pub fn Notifications() -> Element {
 
     match view() {
         Some(view) => rsx! {
-            NotificationsCard { view, on_enable: enable, on_disable: disable }
+            NotificationsCard { view, on_enable: enable, on_disable: disable, audience }
         },
         None => rsx! {},
     }

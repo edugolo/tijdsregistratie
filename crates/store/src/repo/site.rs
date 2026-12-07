@@ -280,6 +280,24 @@ pub async fn list_sites(pool: &PgPool, keys: &DataKeys, active_only: bool) -> Re
     .collect()
 }
 
+/// The follow-up period of every active school, by id: its own, or `None` for "as the
+/// organisation". A plain read: no address is decrypted.
+pub async fn follow_up_periods(pool: &PgPool) -> Result<HashMap<Uuid, Option<FollowUpPeriod>>> {
+    let rows: Vec<(Uuid, Option<String>)> =
+        sqlx::query_as("SELECT id, follow_up_period FROM site WHERE active")
+            .fetch_all(pool)
+            .await?;
+    rows.into_iter()
+        .map(|(id, period)| {
+            let period = period
+                .map(|p| p.parse::<FollowUpPeriod>())
+                .transpose()
+                .map_err(|_| RepoError::InvalidValue("follow_up_period"))?;
+            Ok((id, period))
+        })
+        .collect()
+}
+
 /// The signal overrides of every school, by id. A plain read: no address is decrypted.
 pub async fn signal_overrides(pool: &PgPool) -> Result<HashMap<Uuid, SignalOverrides>> {
     #[derive(sqlx::FromRow)]
