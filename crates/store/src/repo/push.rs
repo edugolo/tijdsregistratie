@@ -285,24 +285,28 @@ pub async fn subscribed_hr<'e>(db: impl PgExecutor<'e>) -> Result<Vec<Uuid>> {
     .await?)
 }
 
-/// Claims the notice `kind` about `event_id` for `person_id`: true for the one caller whose insert
-/// succeeded, who then sends it; false when it was claimed before.
-pub async fn claim_event_notice<'e>(
+/// Claims the notice `kind` for each `(person, event)` pair in one statement and returns the pairs
+/// whose insert succeeded: the caller sends exactly those. A pair claimed before (also by another
+/// instance) is left out.
+pub async fn claim_event_notices<'e>(
     db: impl PgExecutor<'e>,
-    person_id: Uuid,
-    event_id: Uuid,
+    pairs: &[(Uuid, Uuid)],
     kind: &str,
-) -> Result<bool> {
-    let done = sqlx::query(
-        "INSERT INTO push_event_notice (person_id, event_id, kind) VALUES ($1, $2, $3) \
-         ON CONFLICT DO NOTHING",
+) -> Result<Vec<(Uuid, Uuid)>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (people, events): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+    Ok(sqlx::query_as(
+        "INSERT INTO push_event_notice (person_id, event_id, kind) \
+         SELECT t.person_id, t.event_id, $3 FROM unnest($1::uuid[], $2::uuid[]) \
+         AS t(person_id, event_id) ON CONFLICT DO NOTHING RETURNING person_id, event_id",
     )
-    .bind(person_id)
-    .bind(event_id)
+    .bind(&people)
+    .bind(&events)
     .bind(kind)
-    .execute(db)
-    .await?;
-    Ok(done.rows_affected() == 1)
+    .fetch_all(db)
+    .await?)
 }
 
 /// Gives an event claim back, so the next run tries again: nothing could be delivered.
@@ -657,16 +661,23 @@ mod tests {
         let p = person_id(&pool, &f, "Jan").await;
         let q = person_id(&pool, &f, "Els").await;
         let event = Uuid::new_v4();
-        assert!(claim_event_notice(&pool, p, event, "stop").await.unwrap());
-        assert!(!claim_event_notice(&pool, p, event, "stop").await.unwrap());
-        assert!(claim_event_notice(&pool, q, event, "stop").await.unwrap());
-        assert!(
-            claim_event_notice(&pool, p, Uuid::new_v4(), "stop")
-                .await
-                .unwrap()
-        );
+        let other = Uuid::new_v4();
+        let claimed = claim_event_notices(&pool, &[(p, event), (q, event), (p, other)], "stop")
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 3);
+        // The same pairs again: nothing new, also with one new pair in the batch.
+        let again = claim_event_notices(&pool, &[(p, event), (q, other)], "stop")
+            .await
+            .unwrap();
+        assert_eq!(again, vec![(q, other)]);
         release_event_notice(&pool, p, event, "stop").await.unwrap();
-        assert!(claim_event_notice(&pool, p, event, "stop").await.unwrap());
+        assert_eq!(
+            claim_event_notices(&pool, &[(p, event)], "stop")
+                .await
+                .unwrap(),
+            vec![(p, event)]
+        );
 
         sqlx::query("UPDATE push_event_notice SET sent_at = now() - interval '100 days' WHERE person_id = $1 AND event_id = $2")
             .bind(q)
@@ -682,6 +693,6 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(left, 2);
+        assert_eq!(left, 3);
     }
 }

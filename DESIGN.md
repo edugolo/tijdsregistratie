@@ -206,10 +206,12 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   The permission prompt only appears after the tap, never on load. The notice itself reads "Nog
   aan het werk?" / "Je bent om 07:42 gestart en nog niet gestopt. Vergeten te stoppen?" and
   opens the app.
-- Staff (manager, HR, admin) get the same card in Instellingen, "Mijn toestellen", under the device
-  list, with the text "Krijg een melding als iemand van je vestiging vroeger of later stopt, en
-  wanneer een opvolgingsperiode afloopt." It is the same subscription whatever the roles, one
-  switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
+- Staff get the same card in Instellingen, "Mijn toestellen", under the device list, left-aligned
+  and as wide as the settings cards, the button at its own width. Managers (also with HR) read
+  "Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een
+  opvolgingsperiode afloopt."; HR only "Krijg een melding wanneer een opvolgingsperiode afloopt.";
+  an admin without a manager or HR role gets no card (no notices). It is the same subscription
+  whatever the roles, one switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
   stopte 25 min vroeger dan het contract." (plus "Er is een reden." when there is one) and open
   Vandaag, and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
   tot zo 8 mrt." which opens Uren, Opvolging (`/beheer/uren?tab=opvolging`).

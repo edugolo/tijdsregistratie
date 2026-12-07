@@ -27,9 +27,9 @@ use super::session::Reauth;
 use super::signals::StopContext;
 use super::{hours, signals};
 use crate::api::staff::{
-    DeviceDto, EnrollStateDto, EnrollmentDto, PersonRowDto, RoleDto, RoleRowDto, SiteFormDto,
-    SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto, TodayRowDto,
-    TodayStatusDto,
+    DeviceDto, EnrollStateDto, EnrollmentDto, NoticeAudience, PersonRowDto, RoleDto, RoleRowDto,
+    SiteFormDto, SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto,
+    TodayRowDto, TodayStatusDto,
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -183,7 +183,8 @@ pub struct DayStatus {
     /// The start that is still open when this person should be nudged to stop (see
     /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
     pub forgot_stop: Option<DateTime<Utc>>,
-    /// When the stop that `stop` is about happened; filled in by [`day_statuses`].
+    /// When the stop that `stop` is about was recorded; filled in by [`day_statuses`]. `None` when
+    /// a correction made or moved that stop: a manager is not told about their own correction.
     pub stop_at: Option<DateTime<Utc>>,
     /// The school that decides the day (where its first event was recorded); filled in by
     /// [`day_statuses`].
@@ -488,8 +489,18 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         .filter(|s| scope.can_view_all_sites() || scope.site_ids.contains(&s.id))
         .map(site_option)
         .collect();
+    let roles = role::roles_of(env.pool, scope.person_id).await?;
+    let has = |wanted: Role| roles.iter().any(|r| r.role == wanted);
+    let notices = if has(Role::Manager) {
+        NoticeAudience::Manager
+    } else if has(Role::Hr) {
+        NoticeAudience::Hr
+    } else {
+        NoticeAudience::None
+    };
     Ok(StaffContext {
         person_id: me.id,
+        notices,
         first_name: me
             .display_name
             .split_whitespace()
@@ -709,7 +720,10 @@ pub(super) async fn day_statuses(
                 FORGOT_STOP_GRACE_MINUTES,
                 now,
             );
-            let stop_at = stop.and(t.effective.last()).map(|last| last.event.at);
+            let stop_at = stop
+                .and(t.effective.last())
+                .filter(|last| !last.corrected)
+                .map(|last| last.event.at);
             DayStatus {
                 today,
                 flagged,

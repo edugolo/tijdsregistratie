@@ -325,8 +325,9 @@ What is stored and sent:
   variables (`HTTP_PROXY`, `ALL_PROXY` ...) are not used for push deliveries.
 - `push_event_notice` holds person id, event id and kind of each notice about one event (an early
   or late stop), so it goes at most once per manager and stop; ids only, purged after 90 days.
-- Notices to managers (a second scheduler, every minute): "Vroeger gestopt" / "Later gestopt" goes
-  about 10 minutes after the stop to the managers of the school that decides that day (not to HR
+- Notices to managers (a second scheduler, every minute; both schedulers share one limit of 4
+  people at a time): "Vroeger gestopt" / "Later gestopt" goes about 10 minutes after the stop (not
+  for a stop made by a correction) to the managers of the school that decides that day (not to HR
   or admins), "Opvolging klaar" goes from 07:00 on the first day of a new follow-up period to the
   managers (their schools) and HR (all schools) with people outside the margin. The stop notice
   names the employee ("Jan Peeters stopte 25 min vroeger dan het contract.") and says "Er is een

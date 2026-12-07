@@ -17,4 +17,4 @@ pub use install_hint::{
     InstallHintCard, dismissed_at as install_hint_dismissed_at,
     store_dismissed as store_install_hint_dismissed,
 };
-pub use notifications::{NotificationsCard, NotificationsView};
+pub use notifications::{NotificationsAudience, NotificationsCard, NotificationsView};

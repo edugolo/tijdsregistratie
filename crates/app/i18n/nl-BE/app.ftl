@@ -826,6 +826,7 @@ days-off-err-label = Vul een omschrijving in van 2 tot 80 tekens, zonder special
 notifications-title = Meldingen
 notifications-body = Krijg een melding als je vergeet te stoppen.
 notifications-body-staff = Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt.
+notifications-body-hr = Krijg een melding wanneer een opvolgingsperiode afloopt.
 notifications-enable = Meldingen aanzetten
 notifications-on = Meldingen staan aan
 notifications-disable = Uitzetten

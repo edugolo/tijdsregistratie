@@ -80,8 +80,14 @@ pub async fn run_once<T: Transport + 'static>(
         if claimed >= MAX_PER_RUN {
             break;
         }
-        if !repo::claim_notice(env.pool, person, KIND, today).await? {
-            continue;
+        // An error for one person never ends the run: the notices already queued must finish.
+        match repo::claim_notice(env.pool, person, KIND, today).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, "forgot-stop claim failed");
+                continue;
+            }
         }
         claimed += 1;
         let pool = env.pool.clone();

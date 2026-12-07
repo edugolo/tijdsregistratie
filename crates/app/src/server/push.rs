@@ -25,8 +25,9 @@ use crate::api::push::PushConfigDto;
 
 /// How many deliveries run at the same time.
 const CONCURRENT_DELIVERIES: usize = 8;
-/// People handled at the same time in one run, and at most per run by the schedulers.
-pub const CONCURRENT_PEOPLE: usize = 8;
+/// People handled at the same time by all schedulers together (one limit for the process).
+const CONCURRENT_PEOPLE: usize = 4;
+/// Notices claimed at most per run by a scheduler.
 pub const MAX_PER_RUN: usize = 200;
 
 /// The configured channel: what the browser needs and the sender. Present in the application
@@ -85,6 +86,9 @@ pub struct Sender<T> {
     keys: Arc<DataKeys>,
     transport: Arc<T>,
     permits: Arc<Semaphore>,
+    /// Shared by every clone, so every scheduler together handles at most [`CONCURRENT_PEOPLE`]
+    /// people at a time (and so holds that many database connections for it).
+    people: Arc<Semaphore>,
 }
 
 impl<T> Clone for Sender<T> {
@@ -94,6 +98,7 @@ impl<T> Clone for Sender<T> {
             keys: self.keys.clone(),
             transport: self.transport.clone(),
             permits: self.permits.clone(),
+            people: self.people.clone(),
         }
     }
 }
@@ -105,6 +110,7 @@ impl<T: Transport> Sender<T> {
             keys,
             transport,
             permits: Arc::new(Semaphore::new(CONCURRENT_DELIVERIES)),
+            people: Arc::new(Semaphore::new(CONCURRENT_PEOPLE)),
         }
     }
 
@@ -182,7 +188,7 @@ pub fn spawn_scheduler<F, Fut>(
 }
 
 /// Sends a notice that was claimed: true when at least one of the person's browsers got it.
-pub async fn send_claimed<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &Notice) -> bool {
+async fn send_claimed<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &Notice) -> bool {
     match sender.send(person, notice).await {
         Ok(outcomes) => outcomes.iter().any(|(_, o)| *o == Outcome::Delivered),
         Err(e) => {
@@ -192,20 +198,20 @@ pub async fn send_claimed<T: Transport>(sender: &Sender<T>, person: Uuid, notice
     }
 }
 
-/// The claimed notices of one run, delivered with at most [`CONCURRENT_PEOPLE`] people at the same
-/// time: every task takes a permit before it touches the database or the network, so a run never
-/// holds more than that many connections.
+/// The claimed notices of one run, delivered with the sender's shared limit on people at the same
+/// time: every task takes a permit before it touches the database or the network.
+///
+/// Dropping it without [`Deliveries::finish`] does not cancel what was queued: the tasks run on,
+/// so a claim is never left behind by a cancelled send. Callers still await `finish` before they
+/// return, to report what was delivered.
+#[derive(Default)]
 pub struct Deliveries {
-    permits: Arc<Semaphore>,
     tasks: JoinSet<bool>,
 }
 
-impl Default for Deliveries {
-    fn default() -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(CONCURRENT_PEOPLE)),
-            tasks: JoinSet::new(),
-        }
+impl Drop for Deliveries {
+    fn drop(&mut self) {
+        self.tasks.detach_all();
     }
 }
 
@@ -219,10 +225,10 @@ impl Deliveries {
         notice: Notice,
         release: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        let (sender, permits) = (sender.clone(), self.permits.clone());
+        let sender = sender.clone();
         self.tasks.spawn(async move {
             // Only closed when the semaphore is dropped, which never happens while sending.
-            let _permit = permits.acquire_owned().await.ok();
+            let _permit = sender.people.clone().acquire_owned().await.ok();
             let delivered = send_claimed(&sender, person, &notice).await;
             if !delivered {
                 release.await;
@@ -592,6 +598,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(failed, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn queued_deliveries_survive_dropping_the_batch(pool: PgPool) {
+        let k = keys();
+        let e = env(&pool, &k);
+        let p = person_id(&pool, &k, "Jan Peeters").await;
+        subscribe(&e, p, ENDPOINT, POINT, AUTH).await.unwrap();
+        let transport = Arc::new(Recording::new(Outcome::Delivered));
+        let sender = Sender::new(pool.clone(), k.0.clone(), transport.clone());
+        let mut deliveries = Deliveries::default();
+        deliveries.add(&sender, p, notice(), async {});
+        drop(deliveries);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while transport.endpoints().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached delivery still ran");
+        assert_eq!(transport.endpoints(), vec![ENDPOINT.to_string()]);
     }
 
     #[test]

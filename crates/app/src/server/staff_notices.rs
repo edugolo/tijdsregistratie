@@ -5,7 +5,10 @@
 //!   of its first event, else the person's own schools), a few minutes after the stop, so a reason
 //!   given on the result screen can be mentioned ("Er is een reden."). HR and admins do not get it
 //!   for every stop. The text names the employee, decrypted at send time; it only exists in the
-//!   encrypted push payload and is never stored. The reason itself is never part of it.
+//!   encrypted push payload and is never stored. The reason itself is never part of it. Only
+//!   stops of the last two hours are looked at, also the end of yesterday in the first minutes
+//!   after midnight; a stop made or moved by a correction is not told about, so a manager is not
+//!   told about their own correction.
 //! - **A follow-up period that closed** goes, on the first morning of the next period, to every
 //!   manager (for their schools) and HR member (for all) with at least one person outside the
 //!   margin, with how many.
@@ -25,7 +28,7 @@ use push::{Notice, Transport};
 use sqlx::PgPool;
 use store::repo::push as repo;
 use store::repo::role::{ScopeKind, StaffScope};
-use store::repo::{clock_note, person, settings, site};
+use store::repo::{clock_note, person, settings, site, time_event};
 use uuid::Uuid;
 
 use super::follow_up::{self, closed_on_eve};
@@ -42,6 +45,8 @@ const RUN_EVERY: Duration = Duration::from_secs(60);
 const FIRST_RUN_AFTER: Duration = Duration::from_secs(45);
 /// A stop is told about this long after it happened, so its reason can be mentioned.
 const STOP_DELAY_MINUTES: i64 = 10;
+/// Stops older than this are not looked at any more: they were told about or never will be.
+const STOP_LOOKBACK_HOURS: i64 = 2;
 /// The follow-up notice goes out from this local hour on the first day of the next period.
 const FOLLOW_UP_FROM_HOUR: u32 = 7;
 const FOLLOW_UP_URL: &str = "/beheer/uren?tab=opvolging";
@@ -62,20 +67,20 @@ pub fn spawn(state: &AppState) {
         let state = state.clone();
         let sender = service.sender.clone();
         async move {
-            let env = StaffEnv::new(&state);
-            run(&env, &sender, Utc::now()).await
+            let ctx = StaffEnv::new(&state);
+            run(&ctx, &sender, Utc::now()).await
         }
     });
 }
 
 /// One run at `now`: both kinds. Returns how many notices were delivered to at least one browser.
 pub async fn run<T: Transport + 'static>(
-    env: &StaffEnv<'_>,
+    ctx: &StaffEnv<'_>,
     sender: &Sender<T>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let stops = run_stop_notices(env, sender, now).await;
-    let follow_ups = run_follow_up_notices(env, sender, now).await;
+    let stops = run_stop_notices(ctx, sender, now).await;
+    let follow_ups = run_follow_up_notices(ctx, sender, now).await;
     Ok(stops? + follow_ups?)
 }
 
@@ -132,111 +137,132 @@ async fn release_stop(pool: &PgPool, manager: Uuid, event: Uuid) {
     }
 }
 
-/// Gives the claims of all `claimed` stop notices back.
-async fn release_stops(pool: &PgPool, claimed: &[StopNews]) {
-    for item in claimed {
-        release_stop(pool, item.manager, item.event).await;
+/// Gives the claims of all `claimed` `(manager, event)` pairs back.
+async fn release_stops(pool: &PgPool, claimed: &[(Uuid, Uuid)]) {
+    for (manager, event) in claimed {
+        release_stop(pool, *manager, *event).await;
     }
 }
 
-/// The names of the employees and the events that have a reason, for the claimed notices.
+/// The names of the employees and the events that have a reason, for the claimed notices. A name
+/// that cannot be decrypted is missing from the result.
 async fn stop_texts(
-    env: &StaffEnv<'_>,
-    claimed: &[StopNews],
+    ctx: &StaffEnv<'_>,
+    news: &[&StopNews],
 ) -> Result<(HashMap<Uuid, String>, HashSet<Uuid>)> {
-    let mut employees: Vec<Uuid> = claimed.iter().map(|n| n.employee).collect();
+    let mut employees: Vec<Uuid> = news.iter().map(|n| n.employee).collect();
     employees.sort();
     employees.dedup();
-    let mut events: Vec<Uuid> = claimed.iter().map(|n| n.event).collect();
+    let mut events: Vec<Uuid> = news.iter().map(|n| n.event).collect();
     events.sort();
     events.dedup();
-    let names = person::display_names(env.pool, env.keys, &employees).await?;
-    let with_reason = clock_note::notes_for_events(env.pool, env.keys, &events)
-        .await?
-        .into_keys()
-        .collect();
+    let names = person::display_names(ctx.pool, ctx.keys, &employees).await?;
+    let with_reason = clock_note::events_with_note(ctx.pool, &events).await?;
     Ok((names, with_reason))
 }
 
-/// The early and late stops of today that are settled (at least [`STOP_DELAY_MINUTES`] old) and
-/// not yet told to the managers of the school that decides the day. At most [`MAX_PER_RUN`] per
-/// run, the rest follows in the next one.
+/// The moments whose day is scanned for stops: now, and in the first minutes after local midnight
+/// also the end of the day before, so a stop just before midnight is still told about.
+async fn scan_times(ctx: &StaffEnv<'_>, now: DateTime<Utc>) -> Result<Vec<DateTime<Utc>>> {
+    let tz = settings::get_settings(ctx.pool).await?.timezone;
+    let (midnight, _) =
+        hours::day_bounds(tz, local_date(tz, now)).map_err(|_| StaffError::Internal)?;
+    let mut scans = vec![now];
+    if now < midnight + TimeDelta::minutes(STOP_DELAY_MINUTES + 5) {
+        scans.push(midnight - TimeDelta::seconds(1));
+    }
+    Ok(scans)
+}
+
+/// The early and late stops of the last [`STOP_LOOKBACK_HOURS`] hours that are settled (at least
+/// [`STOP_DELAY_MINUTES`] old) and not yet told to the managers of the school that decides the day.
+/// A stop made or moved by a correction is not told about. At most [`MAX_PER_RUN`] claim attempts
+/// per run, the rest follows in the next one.
 async fn run_stop_notices<T: Transport + 'static>(
-    env: &StaffEnv<'_>,
+    ctx: &StaffEnv<'_>,
     sender: &Sender<T>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
     // Sorted by person, so the schools of one manager follow each other.
-    let managed = repo::subscribed_managers(env.pool).await?;
+    let managed = repo::subscribed_managers(ctx.pool).await?;
     if managed.is_empty() {
         return Ok(0);
     }
     let mut sites: Vec<Uuid> = managed.iter().map(|(_, site)| *site).collect();
     sites.sort();
     sites.dedup();
-    let employees = person::ids_for_sites(env.pool, &sites).await?;
-    let statuses = day_statuses(env, &employees, now).await?;
-    let own_sites = hours::employee_sites_of(env.pool, &employees).await?;
+    let since = now - TimeDelta::hours(STOP_LOOKBACK_HOURS);
+    let everyone = person::ids_for_sites(ctx.pool, &sites).await?;
+    // Only people who recorded a stop recently need their day worked out.
+    let employees = time_event::people_with_stop_since(ctx.pool, &everyone, since).await?;
+    if employees.is_empty() {
+        return Ok(0);
+    }
+    let own_sites = hours::employee_sites_of(ctx.pool, &employees).await?;
     let settled = now - TimeDelta::minutes(STOP_DELAY_MINUTES);
 
-    let mut news = Vec::new();
-    for (employee, status) in employees.iter().zip(&statuses) {
-        let (Some(deviation), Some(event), Some(at)) =
-            (status.stop, status.flagged, status.stop_at)
-        else {
-            continue;
-        };
-        if at > settled {
-            continue;
+    let mut news: Vec<StopNews> = Vec::new();
+    for scan in scan_times(ctx, now).await? {
+        let statuses = day_statuses(ctx, &employees, scan).await?;
+        for (employee, status) in employees.iter().zip(&statuses) {
+            let (Some(deviation), Some(event), Some(at)) =
+                (status.stop, status.flagged, status.stop_at)
+            else {
+                continue;
+            };
+            if at > settled || at < since {
+                continue;
+            }
+            // The school that decides the day, when the person still works there; otherwise
+            // their current schools.
+            let own = own_sites.get(employee).map_or(&[][..], Vec::as_slice);
+            let deciding: Vec<Uuid> = match status.day_site {
+                Some(site) if own.contains(&site) => vec![site],
+                _ => own.to_vec(),
+            };
+            let mut managers: Vec<Uuid> = managed
+                .iter()
+                .filter(|(manager, site)| manager != employee && deciding.contains(site))
+                .map(|(manager, _)| *manager)
+                .collect();
+            managers.dedup();
+            news.extend(managers.into_iter().map(|manager| StopNews {
+                manager,
+                employee: *employee,
+                event,
+                deviation,
+            }));
         }
-        // The school that decides the day; without a recorded event the person's own schools.
-        let deciding: Vec<Uuid> = match status.day_site {
-            Some(site) => vec![site],
-            None => own_sites.get(employee).cloned().unwrap_or_default(),
-        };
-        let mut managers: Vec<Uuid> = managed
-            .iter()
-            .filter(|(manager, site)| manager != employee && deciding.contains(site))
-            .map(|(manager, _)| *manager)
-            .collect();
-        managers.dedup();
-        news.extend(managers.into_iter().map(|manager| StopNews {
-            manager,
-            employee: *employee,
-            event,
-            deviation,
-        }));
     }
 
-    let mut claimed: Vec<StopNews> = Vec::new();
-    for item in news {
-        if claimed.len() >= MAX_PER_RUN {
-            break;
-        }
-        match repo::claim_event_notice(env.pool, item.manager, item.event, STOP_KIND).await {
-            Ok(true) => claimed.push(item),
-            Ok(false) => {}
-            Err(e) => {
-                release_stops(env.pool, &claimed).await;
-                return Err(e.into());
-            }
-        }
-    }
+    // One statement claims all pairs of the run, at most MAX_PER_RUN of them.
+    let pairs: Vec<(Uuid, Uuid)> = news
+        .iter()
+        .map(|n| (n.manager, n.event))
+        .take(MAX_PER_RUN)
+        .collect();
+    let claimed = repo::claim_event_notices(ctx.pool, &pairs, STOP_KIND).await?;
     if claimed.is_empty() {
         return Ok(0);
     }
-    let (names, with_reason) = match stop_texts(env, &claimed).await {
+    let by_pair: HashMap<(Uuid, Uuid), &StopNews> =
+        news.iter().map(|n| ((n.manager, n.event), n)).collect();
+    let items: Vec<&StopNews> = claimed
+        .iter()
+        .filter_map(|pair| by_pair.get(pair).copied())
+        .collect();
+    let (names, with_reason) = match stop_texts(ctx, &items).await {
         Ok(texts) => texts,
         Err(e) => {
-            release_stops(env.pool, &claimed).await;
+            release_stops(ctx.pool, &claimed).await;
             return Err(e);
         }
     };
 
     let mut deliveries = Deliveries::default();
-    for item in claimed {
+    for item in items {
         let (manager, event) = (item.manager, item.event);
-        let pool = env.pool.clone();
+        let pool = ctx.pool.clone();
         let release = async move { release_stop(&pool, manager, event).await };
         let Some(name) = names.get(&item.employee) else {
             release.await;
@@ -298,14 +324,14 @@ pub fn follow_up_notice(
             period = period_label(period, from, to)
         ),
         url: FOLLOW_UP_URL.to_string(),
-        tag: format!("follow-up-{to}"),
+        tag: format!("{}-{to}", follow_up_kind(period)),
     }
 }
 
 /// Who gets the follow-up notices: every subscribed HR member (all schools) and manager (the
 /// schools they manage). Somebody who is both is HR; an admin only gets them as a manager.
-async fn follow_up_recipients(env: &StaffEnv<'_>) -> Result<Vec<StaffScope>> {
-    let hr = repo::subscribed_hr(env.pool).await?;
+async fn follow_up_recipients(ctx: &StaffEnv<'_>) -> Result<Vec<StaffScope>> {
+    let hr = repo::subscribed_hr(ctx.pool).await?;
     let mut scopes: Vec<StaffScope> = hr
         .iter()
         .map(|&person_id| StaffScope {
@@ -315,7 +341,7 @@ async fn follow_up_recipients(env: &StaffEnv<'_>) -> Result<Vec<StaffScope>> {
         })
         .collect();
     // Sorted by person, so the schools of one manager follow each other.
-    for (person_id, site_id) in repo::subscribed_managers(env.pool).await? {
+    for (person_id, site_id) in repo::subscribed_managers(ctx.pool).await? {
         if hr.contains(&person_id) {
             continue;
         }
@@ -331,42 +357,59 @@ async fn follow_up_recipients(env: &StaffEnv<'_>) -> Result<Vec<StaffScope>> {
     Ok(scopes)
 }
 
-/// How many people are outside the margin over the period that closed, in `sites` as `scope` sees
-/// them.
+/// How many people are outside the margin over the period that closed, in `sites`. The people of
+/// a school are worked out once per run (`cache`), whoever asks; a recipient's count is the union
+/// of the schools they see.
 async fn people_outside_margin(
-    env: &StaffEnv<'_>,
-    scope: &StaffScope,
+    ctx: &StaffEnv<'_>,
+    cache: &mut HashMap<Uuid, HashSet<Uuid>>,
     sites: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<u32> {
+    // A scope that sees every school: what a school's people are does not depend on who asks.
+    let everything = StaffScope {
+        person_id: Uuid::nil(),
+        kind: ScopeKind::Hr,
+        site_ids: Vec::new(),
+    };
     let mut people = HashSet::new();
     for site in sites {
-        let closed = follow_up::follow_up(env, scope, Some(*site), 0, now)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "follow-up notice failed");
-                StaffError::Internal
-            })?;
-        people.extend(closed.over.iter().chain(&closed.under).map(|r| r.person_id));
+        if !cache.contains_key(site) {
+            let closed = follow_up::follow_up(ctx, &everything, Some(*site), 0, now)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "follow-up notice failed");
+                    StaffError::Internal
+                })?;
+            let outside = closed
+                .over
+                .iter()
+                .chain(&closed.under)
+                .map(|r| r.person_id)
+                .collect();
+            cache.insert(*site, outside);
+        }
+        people.extend(cache[site].iter().copied());
     }
     Ok(u32::try_from(people.len()).unwrap_or(u32::MAX))
 }
 
 /// On the first morning of a new period: tells each recipient who has people outside the margin
-/// in their schools. The claim is made before the (heavy) count and kept when nobody is outside
-/// the margin, so the count is made once per recipient and period, not every minute.
+/// in their schools. The claim is made before the count and kept when nobody is outside the
+/// margin, so the count is made once per recipient and period, not every minute. An error for one
+/// recipient is logged and skipped (its claim given back): the notices already queued still go.
 async fn run_follow_up_notices<T: Transport + 'static>(
-    env: &StaffEnv<'_>,
+    ctx: &StaffEnv<'_>,
     sender: &Sender<T>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let org = settings::get_settings(env.pool).await?;
+    let org = settings::get_settings(ctx.pool).await?;
     if now.with_timezone(&org.timezone).hour() < FOLLOW_UP_FROM_HOUR {
         return Ok(0);
     }
     let today = local_date(org.timezone, now);
     // Each active school with the period that applies to it.
-    let periods: Vec<(Uuid, FollowUpPeriod)> = site::follow_up_periods(env.pool)
+    let periods: Vec<(Uuid, FollowUpPeriod)> = site::follow_up_periods(ctx.pool)
         .await?
         .into_iter()
         .map(|(id, own)| (id, own.unwrap_or(org.follow_up_period)))
@@ -379,9 +422,11 @@ async fn run_follow_up_notices<T: Transport + 'static>(
     if closed.is_empty() {
         return Ok(0);
     }
+    let recipients = follow_up_recipients(ctx).await?;
 
+    let mut cache: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
     let mut deliveries = Deliveries::default();
-    for scope in follow_up_recipients(env).await? {
+    for scope in recipients {
         for &(period, from, to) in &closed {
             let sites: Vec<Uuid> = periods
                 .iter()
@@ -394,20 +439,27 @@ async fn run_follow_up_notices<T: Transport + 'static>(
                 continue;
             }
             let (person_id, kind) = (scope.person_id, follow_up_kind(period));
-            if !repo::claim_notice(env.pool, person_id, &kind, to).await? {
-                continue;
-            }
-            let count = match people_outside_margin(env, &scope, &sites, now).await {
-                Ok(count) => count,
+            match repo::claim_notice(ctx.pool, person_id, &kind, to).await {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(e) => {
-                    repo::release_notice(env.pool, person_id, &kind, to).await?;
-                    return Err(e);
+                    tracing::warn!(error = %e, "follow-up claim failed");
+                    continue;
+                }
+            }
+            let count = match people_outside_margin(ctx, &mut cache, &sites, now).await {
+                Ok(count) => count,
+                Err(_) => {
+                    if let Err(e) = repo::release_notice(ctx.pool, person_id, &kind, to).await {
+                        tracing::warn!(error = %e, "follow-up claim not released");
+                    }
+                    continue;
                 }
             };
             if count == 0 {
                 continue;
             }
-            let pool = env.pool.clone();
+            let pool = ctx.pool.clone();
             deliveries.add(
                 sender,
                 person_id,
@@ -754,6 +806,49 @@ mod tests {
             0
         );
         assert!(transport.endpoints().is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn one_undecryptable_name_does_not_stop_the_others(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let jan = employee(&pool, &f, a, "Jan Peeters").await;
+        let els = employee(&pool, &f, a, "Els Janssens").await;
+        stop_today(&pool, jan, a, 25).await;
+        stop_today(&pool, els, a, 25).await;
+        sqlx::query("UPDATE person SET display_name_enc = $2 WHERE id = $1")
+            .bind(els)
+            .bind(vec![0u8; 8])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+        assert_eq!(run_stop_notices(&e, &sender, at(15, 30)).await.unwrap(), 1);
+        assert!(payloads(&transport)[0].contains("Jan Peeters"));
+        // Els's notice could not be written: its claim was given back, Jan's stays.
+        assert_eq!(event_claims(&pool, manager).await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stop_just_before_midnight_is_told_after_midnight(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let jan = employee(&pool, &f, a, "Jan Peeters").await;
+        // 23:55 local on Tuesday 10 March, a late stop.
+        stop_today(&pool, jan, a, -475).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        // 00:05 local on Wednesday: the stop is ten minutes old, the day it belongs to is over.
+        assert_eq!(
+            run_stop_notices(&env(&pool, &f), &sender, at(23, 5))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints(), vec![endpoint_of(manager)]);
+        assert!(payloads(&transport)[0].contains("Later gestopt"));
     }
 
     #[test]

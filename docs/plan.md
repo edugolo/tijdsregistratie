@@ -722,27 +722,39 @@ request: clocking does not wait for push.
 
 - **Early or late stop.** For managers with a subscription, the employees of their schools are
   taken through `staff::day_statuses` (`DayStatus::stop`, `stop_at`, `day_site` are new). A stop
-  at least 10 minutes old goes to the managers of `day_site`, the school that decides the day
-  (first event's school; without one, the person's own schools), never to the employee
+  at least 10 minutes old (and at most 2 hours; in the first 15 minutes after local midnight also
+  the end of the day before is scanned) goes to the managers of `day_site`, the school that
+  decides the day (first event's school, when the person still works there; otherwise the
+  person's current schools), never to the employee
   themselves, never to HR or admins for every stop. Claim per (manager, stop event id, kind
   `stop-deviation`) in the new table `push_event_notice` (ids and `sent_at` only, no foreign key
   on `event_id` since a correction can add the stop), released when nothing was delivered, purged
   after 90 days with `push_notice_sent`. Payload: "Vroeger gestopt" / "Later gestopt", body "{name}
   stopte {duration} vroeger dan het contract." plus " Er is een reden." when a `clock_note`
   exists, url `/beheer`. The name is decrypted at send time and only travels in the encrypted
-  payload (RFC 8291); the reason text is never read into the payload. A stop after 23:50 local is
-  not told (today's statuses only).
+  payload (RFC 8291); the reason text is never read into the payload (only whether a note exists,
+  without decrypting it). A name that cannot be decrypted skips that notice (claim released). A
+  stop made or moved by a correction is not told about (`stop_at` is `None` for it), so a manager
+  is not told about their own correction. Claims are one `INSERT ... unnest ... ON CONFLICT DO
+  NOTHING RETURNING` per run, and only people with a recorded stop in the last 2 hours have their
+  day worked out.
 - **Follow-up period closed.** On the first day of a new period (`closed_on_eve`), from 07:00
   organisation time, per recipient: HR members (all active schools) and managers (their schools;
   somebody both is HR), per period kind among the schools' effective periods (a school's own
   frequency, else the organisation's). The count is the people outside the margin of
   `follow_up::follow_up` for those schools, merged by person. Claim in `push_notice_sent` with
   kind `follow-up-{period}` and day = the period's last day, made before the count and kept when
-  the count is 0 (so it is counted once, not every minute). Payload "Opvolging klaar", "{n} mensen
-  werkten te veel of te weinig in {period}.", url `/beheer/uren?tab=opvolging` (`?tab=` on
+  the count is 0 (so it is counted once, not every minute); the people of a school are worked out
+  once per run and merged per recipient. Payload "Opvolging klaar", "{n} mensen werkten te veel
+  of te weinig in {period}.", tag `follow-up-{period}-{last day}`, url `/beheer/uren?tab=opvolging` (`?tab=` on
   `/beheer/uren` opens the tab). Missed when the server is down the whole first day.
 - **Switch**: one per person (the existing subscription); the "Meldingen" card is shown to staff in
-  Instellingen, Mijn toestellen, with its own text. No per-kind settings yet.
+  Instellingen, Mijn toestellen, with the text of what they can get (`StaffContext.notices`):
+  managers (also with HR) the full text, HR only "Krijg een melding wanneer een opvolgingsperiode
+  afloopt.", an admin without manager or HR role no card. No per-kind settings yet.
+- **Delivery limits**: all schedulers share one limit of 4 people at a time (in the `Sender`); a
+  queued delivery is never cancelled when a run ends early, and an error for one person is logged
+  and skipped, never ending the run.
 
 ## Reason for an early or late stop
 
