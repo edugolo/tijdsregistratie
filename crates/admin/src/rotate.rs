@@ -1,9 +1,9 @@
 //! Key rotation: re-encrypts blobs that are not on the current key version, in batches.
 //!
 //! `time_event.location_enc`, `clock_note.note_enc`, `message.body_enc` and
-//! `correction.reason_enc` are deliberately not rotated: those tables are append-only (triggers
+//! `correction.reason_enc` and `export_batch_supersession.reason_enc` are deliberately not rotated: those tables are append-only (triggers
 //! only allow nulling a location, a note or a message text). Locations, notes and message texts
-//! are purged after their retention period; correction reasons are kept.
+//! are purged after their retention period; correction and supersession reasons are kept.
 
 use anyhow::Result;
 use crypto::{Aad, DataKeys};

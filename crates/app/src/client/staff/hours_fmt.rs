@@ -5,7 +5,7 @@
 use chrono::{Datelike, Duration, NaiveDate};
 use dioxus::prelude::ServerFnError;
 
-use crate::api::hours::PersonHoursDto;
+use crate::api::hours::{ExportedBatchDto, PersonHoursDto};
 use crate::client::fmt::monday_of;
 
 /// Longest range the overview shows, in days (the server refuses more).
@@ -125,6 +125,33 @@ pub fn clock_label(hour: u32, minute: u32) -> String {
 /// Why a correction reason would be refused, by the same rule as the server.
 pub fn reason_error(reason: &str) -> Option<domain::FreeTextError> {
     domain::check_free_text(reason).err()
+}
+
+/// Message of the server error for a period that was exported.
+const PERIOD_EXPORTED: &str = "period exported";
+
+/// The exports behind a refused reopen (409 `period exported`, in the details); `None` for any
+/// other error. Oldest first, as the server sends them.
+pub fn exported_batches(error: &ServerFnError) -> Option<Vec<ExportedBatchDto>> {
+    match error {
+        ServerFnError::ServerError {
+            message,
+            code: 409,
+            details: Some(details),
+        } if message == PERIOD_EXPORTED => serde_json::from_value(details.clone()).ok(),
+        _ => None,
+    }
+}
+
+/// The labels without repeats, in order, joined as a list: the days a period was exported.
+pub fn join_unique(labels: Vec<String>) -> String {
+    let mut seen: Vec<String> = Vec::with_capacity(labels.len());
+    for label in labels {
+        if !seen.contains(&label) {
+            seen.push(label);
+        }
+    }
+    seen.join(", ")
 }
 
 /// Message of the server error for a replacement to the time the event already has.
@@ -444,5 +471,34 @@ mod tests {
         assert!(!is_same_time(&server_error(400, "invalid input")));
         assert!(!is_same_time(&server_error(409, "same-time")));
         assert!(!is_same_time(&ServerFnError::new("same-time")));
+    }
+
+    #[test]
+    fn an_exported_period_is_told_apart_with_its_exports() {
+        let batches = vec![ExportedBatchDto {
+            period_from: d(2026, 3, 2),
+            period_to: d(2026, 3, 6),
+            created_at_ms: 1_000,
+        }];
+        let error = ServerFnError::ServerError {
+            message: "period exported".into(),
+            code: 409,
+            details: serde_json::to_value(&batches).ok(),
+        };
+        assert_eq!(exported_batches(&error), Some(batches));
+        assert_eq!(
+            exported_batches(&server_error(409, "period exported")),
+            None
+        );
+        assert_eq!(exported_batches(&server_error(409, "conflict")), None);
+    }
+
+    #[test]
+    fn export_days_are_listed_once() {
+        let labels = ["di 3 mrt", "di 3 mrt", "wo 4 mrt"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(join_unique(labels), "di 3 mrt, wo 4 mrt");
+        assert_eq!(join_unique(Vec::new()), "");
     }
 }

@@ -97,16 +97,17 @@ changes while another instance holds the lock.
    that are not on the newest key version, in batches inside transactions, and prints the counts.
    It can be repeated safely.
 
-**`time_event.location_enc`, `clock_note.note_enc`, `message.body_enc` and `correction.reason_enc`
-are not rotated.** These tables are append-only (database triggers only allow purging a location,
+**`time_event.location_enc`, `clock_note.note_enc`, `message.body_enc`, `correction.reason_enc` and
+`export_batch_supersession.reason_enc` are not rotated.** These tables are append-only (database triggers only allow purging a location,
 a note or a message text), and locations, notes and message texts are removed after their retention
 period anyway. Therefore **keep old key versions in the key file until every location, clock note
-and message written with them has been purged and the correction reasons written with them are no
-longer needed**: at least `message_retention_days` after step 3, then run `purge-locations`.
-Correction reasons are never purged, so in practice keep an old version as long as its correction
-reasons must stay readable (the hours history). Removing a version earlier makes that data
-unreadable: locations and reasons fail to load, and an undecryptable clock note or message is
-skipped (logged as a warning with the id only).
+and message written with them has been purged and the correction and export supersession reasons
+written with them are no longer needed**: at least `message_retention_days` after step 3, then run `purge-locations`.
+Correction reasons and supersession reasons (why an admin reopened an exported period) are never
+purged, so in practice keep an old version as long as those reasons must stay readable (the hours
+history and the export history). Removing a version earlier makes that data
+unreadable: locations and reasons fail to load, and an undecryptable clock note, message or
+supersession reason is skipped (logged as a warning with the id only).
 
 The blind-index key is not rotated by this command.
 
@@ -149,8 +150,15 @@ The migrations make the data hard to alter by accident or by a compromised app:
   purge), `DELETE` and `TRUNCATE`; `message_receipt` is append-only.
 - `period_validation` rejects `UPDATE` (except filling in `reopened_by`/`reopened_at` once),
   `DELETE` and `TRUNCATE`.
-- `audit_log`, `correction`, `export_batch` and `message_receipt` are append-only: `UPDATE`,
+- `audit_log`, `correction`, `export_batch`, `export_batch_supersession` and `message_receipt` are
+  append-only: `UPDATE`,
   `DELETE` and `TRUNCATE` are rejected.
+
+A period that was exported is locked: only an admin reopens it, with a reason, and the exports
+that relied on it are marked superseded (`export_batch_supersession`). To make that safe against a
+concurrent reopen, an export takes the validation lock of **every site** while it renders and
+records its batch: validating, reopening and correcting hours of any site wait for it (seconds, up
+to the export size limit) and the other way round.
 
 These are triggers and a **safety net, not a security boundary**: unless the app connects with a
 role that does not own the tables, anyone with the app's database credentials can disable them.
@@ -171,8 +179,8 @@ ALTER DATABASE tijd OWNER TO tijd_migrate;
 GRANT USAGE ON SCHEMA public TO tijd_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tijd_app;
 REVOKE UPDATE, DELETE, TRUNCATE
-    ON time_event, clock_note, correction, period_validation, export_batch, audit_log,
-       message, message_receipt
+    ON time_event, clock_note, correction, period_validation, export_batch,
+       export_batch_supersession, audit_log, message, message_receipt
     FROM tijd_app;
 GRANT UPDATE (location_enc) ON time_event TO tijd_app;   -- coordinate purge only
 GRANT UPDATE (note_enc) ON clock_note TO tijd_app;       -- clock note purge only

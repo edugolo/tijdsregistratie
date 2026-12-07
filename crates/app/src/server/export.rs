@@ -35,7 +35,7 @@ use super::hours::{HoursError, MAX_PERIOD_DAYS, check_period, day_bounds, hours_
 use super::staff::StaffEnv;
 use crate::api::export::{
     ExportBatchDto, ExportFileDto, ExportPreviewDto, ExportProblemsDto, ExportProfileDto,
-    MissingPayrollDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
+    MissingPayrollDto, SupersededDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
 };
 
 /// Rows of a preview.
@@ -129,9 +129,10 @@ impl From<HoursError> for ExportError {
             HoursError::NotFound => Self::NotFound,
             HoursError::Invalid(what) => Self::Invalid(what),
             HoursError::SameTime => Self::Invalid("time"),
-            HoursError::PeriodValidated | HoursError::Conflict(_) | HoursError::Internal => {
-                Self::Internal
-            }
+            HoursError::PeriodValidated
+            | HoursError::Conflict(_)
+            | HoursError::Exported { .. }
+            | HoursError::Internal => Self::Internal,
         }
     }
 }
@@ -529,6 +530,8 @@ pub struct Prepared {
     pub rows: Vec<ExportRow>,
     pub problems: ExportProblemsDto,
     pub people: Vec<KeyedPerson>,
+    /// The selected sites and the sites outside them whose validation the rows needed, sorted.
+    pub validated_sites: Vec<Uuid>,
 }
 
 /// Refuses a selection that would look at too many person-days before any row exists.
@@ -732,10 +735,12 @@ pub async fn export_rows(
             });
         }
     }
+    let validated_sites: BTreeSet<Uuid> = checked.iter().copied().collect();
     Ok(Prepared {
         rows,
         problems,
         people: keyed,
+        validated_sites: validated_sites.into_iter().collect(),
     })
 }
 
@@ -831,7 +836,7 @@ pub async fn render_output(
     profile: &ResolvedProfile,
     sel: &Selection<'_>,
     now: DateTime<Utc>,
-) -> Result<(ExportOutput, TimeBasis)> {
+) -> Result<(ExportOutput, TimeBasis, Vec<Uuid>)> {
     let (run, basis) = with_basis(&profile.profile, sel.basis.map(TimeBasis::from));
     let prepared = export_rows(env, sel.site_ids, sel.from, sel.to, basis, now).await?;
     if !prepared.problems.is_empty() {
@@ -840,7 +845,7 @@ pub async fn render_output(
     let period = export_period(env, sel.from, sel.to).await?;
     let output =
         export::render(&run, &prepared.rows, &period).map_err(|e| render_failure(e, &prepared))?;
-    Ok((output, basis))
+    Ok((output, basis, prepared.validated_sites))
 }
 
 pub struct Produced {
@@ -885,13 +890,20 @@ pub async fn produce(
         return Err(ExportError::Invalid("future"));
     }
     let sel = &past.sel;
-    let (output, basis) = render_output(env, profile, sel, now).await?;
+    // The site locks of a reopen come first, and all of them: the sites outside the selection
+    // where someone worked are only known after the events are read, and their validations count
+    // too. A reopen that commits before this is seen by the render below; one that comes later
+    // waits and then sees the batch (and refuses, or supersedes it). One global order, so two
+    // exports never wait for each other. Validation, reopen and corrections of any site wait
+    // while this export renders.
+    let mut tx = env.pool.begin().await?;
+    validation::lock_all_sites(&mut tx).await?;
+    let (output, basis, validated_sites) = render_output(env, profile, sel, now).await?;
     let (created_by, api_key_id) = match actor {
         Actor::Person(id) => (Some(id), None),
         Actor::ApiKey(id) => (None, Some(id)),
     };
     let profile_sha256 = export::sha256_hex(profile.toml.as_bytes());
-    let mut tx = env.pool.begin().await?;
     let batch = export_batch::insert(
         &mut *tx,
         &NewBatch {
@@ -900,6 +912,7 @@ pub async fn produce(
             period_from: sel.from,
             period_to: sel.to,
             site_ids: sel.site_ids,
+            validated_site_ids: &validated_sites,
             time_basis: basis_str(basis),
             row_count: i32::try_from(output.row_count).map_err(|_| ExportError::Internal)?,
             sha256: &output.sha256,
@@ -1032,21 +1045,28 @@ pub async fn history(
     for stored in export_profile::list(env.pool).await? {
         profile_names.insert(stored.id.to_string(), stored.name);
     }
+    let batch_ids: Vec<Uuid> = batches.iter().map(|b| b.id).collect();
+    // Reasons are decrypted here, for HR and admins only (see `require_org_wide` above).
+    let mut marks: HashMap<Uuid, export_batch::Supersession> =
+        export_batch::supersessions(env.pool, env.keys, &batch_ids)
+            .await?
+            .into_iter()
+            .map(|s| (s.batch_id, s))
+            .collect();
     let mut people: HashMap<Uuid, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(batches.len());
     for b in batches {
         let created_by_name = match b.created_by {
             None => None,
-            Some(id) => match people.get(&id) {
-                Some(name) => name.clone(),
-                None => {
-                    let name = person::get_person(env.pool, env.keys, id)
-                        .await?
-                        .map(|p| p.display_name);
-                    people.insert(id, name.clone());
-                    name
-                }
-            },
+            Some(id) => person_name(env, &mut people, id).await?,
+        };
+        let superseded = match marks.remove(&b.id) {
+            None => None,
+            Some(s) => Some(SupersededDto {
+                at_ms: s.superseded_at.timestamp_millis(),
+                by_name: person_name(env, &mut people, s.superseded_by).await?,
+                reason: s.reason,
+            }),
         };
         out.push(ExportBatchDto {
             id: b.id,
@@ -1061,9 +1081,26 @@ pub async fn history(
             created_by_name,
             via_api: b.api_key_id.is_some(),
             created_at_ms: b.created_at.timestamp_millis(),
+            superseded,
         });
     }
     Ok(out)
+}
+
+/// The display name of a person, looked up once per history listing.
+async fn person_name(
+    env: &StaffEnv<'_>,
+    cache: &mut HashMap<Uuid, Option<String>>,
+    id: Uuid,
+) -> Result<Option<String>> {
+    if let Some(name) = cache.get(&id) {
+        return Ok(name.clone());
+    }
+    let name = person::get_person(env.pool, env.keys, id)
+        .await?
+        .map(|p| p.display_name);
+    cache.insert(id, name.clone());
+    Ok(name)
 }
 
 /// Regenerates a recorded export from its inputs and compares the checksum. False when the
@@ -1089,7 +1126,7 @@ pub async fn verify(
         basis: Some(basis_dto(&batch.time_basis)),
     };
     match render_output(env, &profile, &sel, now).await {
-        Ok((output, _)) => Ok(output.sha256 == batch.sha256),
+        Ok((output, _, _)) => Ok(output.sha256 == batch.sha256),
         // Blocked, or a period that is no longer exportable: not reproducible.
         Err(ExportError::Blocked(_) | ExportError::Invalid(_)) => Ok(false),
         Err(e) => Err(e),
@@ -1534,8 +1571,13 @@ mod tests {
         }
 
         assert!(verify(&e, &s.hr, first.batch_id, now()).await.unwrap());
-        // Reopening the period makes the export unreproducible.
-        hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+        // A plain reopen is refused now the period was exported; an admin reopen with a reason
+        // makes the export unreproducible.
+        assert!(matches!(
+            hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7)).await,
+            Err(hours::HoursError::Exported { .. })
+        ));
+        hours::reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), "Correctie na de export")
             .await
             .unwrap();
         assert!(!verify(&e, &s.hr, first.batch_id, now()).await.unwrap());
@@ -1544,6 +1586,7 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].profile_name.as_deref(), Some("Generic CSV"));
         assert!(history.iter().all(|b| !b.via_api));
+        assert!(history.iter().all(|b| b.superseded.is_some()));
         assert!(
             history
                 .iter()
@@ -2107,5 +2150,85 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_export_waits_for_the_lock_of_any_site(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let a_only = [s.site_a];
+        // Another request holds the lock of site B, which the export does not even select: the
+        // export still waits, because a site outside the selection may turn out to be needed.
+        let mut other = pool.begin().await.unwrap();
+        validation::lock_site(&mut other, s.site_b).await.unwrap();
+        let selection = sel(&a_only);
+        let exporting = file(&e, &s.hr, "generic-csv", &selection, now());
+        let releasing = async {
+            for _ in 0..1000 {
+                let waiting: i64 = sqlx::query_scalar(
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    assert_eq!(
+                        batch_count(&pool).await,
+                        0,
+                        "no batch while the lock is held"
+                    );
+                    other.commit().await.unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the export never waited for the site lock");
+        };
+        let (out, ()) = tokio::join!(exporting, releasing);
+        out.unwrap();
+        assert_eq!(batch_count(&pool).await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_site_outside_the_selection_is_locked_by_the_export_too(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Eva (employee of A) works Thursday 5 March at school B, which the export of A does not
+        // select; the day needs B's validation.
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Start, at(5, 7, 0)).await;
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Stop, at(5, 15, 30)).await;
+        hours::set_site_cost_centre(&e, &s.admin, s.site_b, Some("B-200"))
+            .await
+            .unwrap();
+        validate_both(&pool, &k, &s).await;
+        let a_only = [s.site_a];
+        let out = file(&e, &s.hr, "generic-csv", &sel(&a_only), now())
+            .await
+            .unwrap();
+        let batch = export_batch::get(&pool, out.batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut both = vec![s.site_a, s.site_b];
+        both.sort();
+        assert_eq!(batch.site_ids, a_only);
+        assert_eq!(batch.validated_site_ids, Some(both));
+
+        // HR cannot reopen the outside school for that day; an admin can and supersedes the batch.
+        let r = hours::reopen_period(&e, &s.hr, s.site_b, d(5), d(5)).await;
+        assert!(matches!(r, Err(HoursError::Exported { .. })));
+        hours::reopen_exported_period(&e, &s.admin, s.site_b, d(5), d(5), "reden van de test")
+            .await
+            .unwrap();
+        let marks = export_batch::supersessions(&pool, &k.0, &[batch.id])
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].reason.as_deref(), Some("reden van de test"));
     }
 }

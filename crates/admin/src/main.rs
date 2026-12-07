@@ -180,9 +180,9 @@ async fn run(command: Command) -> Result<()> {
             println!("  site addresses: {}", r.site_address);
             println!(
                 "Not rotated (append-only): time_event locations, clock notes, correction \
-                 reasons and message bodies. Keep older key versions in the key file until \
+                 reasons, export supersession reasons and message bodies. Keep older key versions in the key file until \
                  every location, clock note and message written with them has been purged, \
-                 and as long as the correction reasons written with them are needed."
+                 and as long as the correction and supersession reasons written with them are needed."
             );
         }
         Command::SetupCode => {

@@ -1076,10 +1076,40 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // An admin supersedes an export: the reason is free text too.
+        let batch = store::repo::export_batch::insert(
+            &pool,
+            &store::repo::export_batch::NewBatch {
+                profile: "generic-csv",
+                profile_sha256: &"a".repeat(64),
+                period_from: chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+                period_to: chrono::NaiveDate::from_ymd_opt(2026, 3, 6).unwrap(),
+                site_ids: &[site_id],
+                validated_site_ids: &[site_id],
+                time_basis: "registered",
+                row_count: 1,
+                sha256: &"b".repeat(64),
+                created_by: Some(hr),
+                api_key_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        store::repo::export_batch::supersede(&pool, &k, batch.id, hr, "heropenreden van payroll")
+            .await
+            .unwrap();
         let dump = dump_all_tables(&pool).await.to_lowercase();
         assert!(dump.contains("out_of_zone"), "the dump covers time_event");
+        assert!(dump.contains("generic-csv"), "the dump covers export_batch");
         assert!(dump.contains("message.sent"), "the dump covers audit_log");
-        for needle in ["uitstap", "klas", "peeters", "oudercontacten", "vergeet"] {
+        for needle in [
+            "uitstap",
+            "klas",
+            "peeters",
+            "oudercontacten",
+            "vergeet",
+            "heropenreden",
+        ] {
             assert!(!dump.contains(needle), "plaintext {needle} in the database");
         }
     }

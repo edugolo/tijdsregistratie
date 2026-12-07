@@ -212,8 +212,19 @@ pub async fn validate_period(
     Ok(logic::validate_period(&env, &scope, site_id, from, to, chrono::Utc::now()).await?)
 }
 
+/// An export that covers a period someone wants to reopen.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ExportedBatchDto {
+    pub period_from: NaiveDate,
+    pub period_to: NaiveDate,
+    /// When the export was made, unix milliseconds.
+    pub created_at_ms: i64,
+}
+
 /// HR and admins only. Reopens every active validation of the site that overlaps `[from, to]`
-/// (as a whole). Returns how many were reopened; 404 when there were none.
+/// (as a whole). Returns how many were reopened; 404 when there were none. 409 `period exported`
+/// when an export covers part of the period (not superseded): the details are the
+/// [`ExportedBatchDto`]s, and only [`reopen_exported_period`] reopens it.
 #[post("/api/hours/reopen")]
 pub async fn reopen_period(
     site_id: Uuid,
@@ -225,6 +236,23 @@ pub async fn reopen_period(
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
     Ok(logic::reopen_period(&env, &scope, site_id, from, to).await?)
+}
+
+/// Admins only, exceptional: like [`reopen_period`] for a period that was exported, with a
+/// required `reason` (3 to 500 characters). The exports that overlap are marked superseded and
+/// the reason is stored encrypted. 403 for anyone else, 400 for a missing or invalid reason.
+#[post("/api/hours/reopen-exported")]
+pub async fn reopen_exported_period(
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    reason: String,
+) -> Result<u32, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::reopen_exported_period(&env, &scope, site_id, from, to, &reason).await?)
 }
 
 /// HR and admins, on people they may manage (not admins, HR members or themselves). Contract

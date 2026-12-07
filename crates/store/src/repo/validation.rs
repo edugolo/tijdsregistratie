@@ -37,6 +37,19 @@ pub async fn lock_site(conn: &mut PgConnection, site_id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// Takes [`lock_site`] of every site (active or not), in id order, until the transaction ends.
+/// An export does this: the sites outside its selection where someone worked are only known after
+/// the events are read, and the one global order keeps two exports from waiting on each other.
+pub async fn lock_all_sites(conn: &mut PgConnection) -> Result<()> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM site ORDER BY id")
+        .fetch_all(&mut *conn)
+        .await?;
+    for id in ids {
+        lock_site(&mut *conn, id).await?;
+    }
+    Ok(())
+}
+
 /// Validates `[start, end]` for a site. Returns `None` if an active validation of the site
 /// overlaps the period. Call [`lock_site`] first in the same transaction.
 pub async fn validate(

@@ -11,8 +11,9 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
-    Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, is_same_time, open_issues, parse_clock,
-    parse_date, preset_range, range_is_valid, reason_error, validation_range,
+    Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, exported_batches, is_same_time,
+    join_unique, open_issues, parse_clock, parse_date, preset_range, range_is_valid, reason_error,
+    validation_range,
 };
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
@@ -22,8 +23,8 @@ use super::people::Confirmable;
 use super::timing::{date_label, local_ms, time_label, today_date};
 use crate::api::hours::{
     CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayHoursDto,
-    EffectiveEventDto, PersonHoursDto, ValidationDto, correct, day_detail, hours, period_status,
-    reopen_period, validate_period,
+    EffectiveEventDto, ExportedBatchDto, PersonHoursDto, ValidationDto, correct, day_detail, hours,
+    period_status, reopen_exported_period, reopen_period, validate_period,
 };
 use crate::client::fmt::{Sign, day_label, format_deviation, format_duration, sign_of};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -37,6 +38,21 @@ fn preset_label(preset: Preset) -> String {
         Preset::LastMonth => fl!(LANGUAGE_LOADER, "hours-preset-last-month"),
         Preset::Custom => fl!(LANGUAGE_LOADER, "hours-preset-custom"),
     }
+}
+
+/// "Deze periode is al geëxporteerd op ...": a plain reopen is refused after an export.
+fn exported_warning(batches: &[ExportedBatchDto]) -> String {
+    let dates = join_unique(
+        batches
+            .iter()
+            .map(|b| date_label(b.created_at_ms))
+            .collect(),
+    );
+    fl!(
+        LANGUAGE_LOADER,
+        "hours-exported-warning",
+        date = dates.as_str()
+    )
 }
 
 fn date_input(date: NaiveDate) -> String {
@@ -285,7 +301,8 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             }
             if let (Some(site_id), Some(site_name), Some((from, to))) = (site(), site_name, range_now) {
                 ValidationBar {
-                    key: "{site_id}",
+                    // A new site or range starts without the warning, the form and the reason.
+                    key: "{site_id}-{from}-{to}",
                     site_id,
                     site_name,
                     from,
@@ -557,6 +574,13 @@ fn ValidationBar(
     let mut reopening = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let message = use_signal(|| None::<String>);
+    let ctx = use_staff_context();
+    // Set when a reopen was refused because the period was exported; an admin may go on with a
+    // reason.
+    let mut exported = use_signal(|| None::<Vec<ExportedBatchDto>>);
+    let mut forcing = use_signal(|| false);
+    let mut reason = use_signal(String::new);
+    let mut reason_problem = use_signal(|| None::<&'static str>);
     let range = validation_range(from, to, today);
     let spans: Vec<(NaiveDate, NaiveDate)> = validations.iter().map(|v| (v.from, v.to)).collect();
     let state = range.map_or(Coverage::None, |(a, b)| coverage(&spans, a, b));
@@ -613,7 +637,10 @@ fn ValidationBar(
                                     spawn(async move {
                                         match reopen_period(site_id, a, b).await {
                                             Ok(_) => on_changed.call(()),
-                                            Err(e) => report_error(&e, message),
+                                            Err(e) => match exported_batches(&e) {
+                                                Some(batches) => exported.set(Some(batches)),
+                                                None => report_error(&e, message),
+                                            },
                                         }
                                         busy.set(false);
                                     });
@@ -624,6 +651,99 @@ fn ValidationBar(
                 }
             }
             ErrorNotice { message }
+            if let Some(batches) = exported() {
+                div { class: "st-notice st-notice-warn", role: "alert",
+                    Icon { kind: IconKind::Lock, size: 20 }
+                    div { class: "st-form",
+                        p { {exported_warning(&batches)} }
+                        if ctx.is_admin {
+                            if let Some((a, b)) = range {
+                                if forcing() {
+                                    form {
+                                        class: "st-form",
+                                        novalidate: true,
+                                        aria_label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
+                                        onsubmit: move |e| {
+                                            e.prevent_default();
+                                            if let Some(error) = reason_error(&reason.read()) {
+                                                reason_problem.set(Some(match error {
+                                                    FreeTextError::InvalidCharacters => "reason-chars",
+                                                    FreeTextError::TooShort | FreeTextError::TooLong => "reason",
+                                                }));
+                                                return;
+                                            }
+                                            reason_problem.set(None);
+                                            let text = reason.read().trim().to_string();
+                                            busy.set(true);
+                                            spawn(async move {
+                                                match reopen_exported_period(site_id, a, b, text).await {
+                                                    Ok(_) => {
+                                                        exported.set(None);
+                                                        forcing.set(false);
+                                                        reason.set(String::new());
+                                                        on_changed.call(());
+                                                    }
+                                                    Err(e) => report_error(&e, message),
+                                                }
+                                                busy.set(false);
+                                            });
+                                        },
+                                        Field {
+                                            control_id: "reopen-exported-reason",
+                                            label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
+                                            error: reason_problem()
+                                                .map(|p| {
+                                                    if p == "reason-chars" {
+                                                        fl!(LANGUAGE_LOADER, "free-text-invalid")
+                                                    } else {
+                                                        fl!(LANGUAGE_LOADER, "hours-err-reason")
+                                                    }
+                                                }),
+                                            textarea {
+                                                id: "reopen-exported-reason",
+                                                class: "st-input st-textarea",
+                                                rows: "3",
+                                                maxlength: "{FREE_TEXT_MAX_CHARS}",
+                                                aria_invalid: reason_problem().is_some(),
+                                                aria_describedby: reason_problem().map(|_| error_id("reopen-exported-reason")),
+                                                value: "{reason}",
+                                                oninput: move |e| {
+                                                    reason.set(e.value());
+                                                    reason_problem.set(None);
+                                                },
+                                            }
+                                        }
+                                        div { class: "st-inline",
+                                            button {
+                                                class: "st-btn",
+                                                r#type: "submit",
+                                                disabled: busy(),
+                                                {fl!(LANGUAGE_LOADER, "hours-reopen")}
+                                            }
+                                            button {
+                                                class: "st-btn st-btn-ghost",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    forcing.set(false);
+                                                    reason_problem.set(None);
+                                                },
+                                                {fl!(LANGUAGE_LOADER, "hours-cancel")}
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    button {
+                                        class: "st-btn st-btn-tonal",
+                                        r#type: "button",
+                                        onclick: move |_| forcing.set(true),
+                                        {fl!(LANGUAGE_LOADER, "hours-reopen-anyway")}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if confirming() {
                 if let Some((a, b)) = range {
                     div { class: "st-notice st-notice-warn", role: "alertdialog", aria_label: fl!(LANGUAGE_LOADER, "hours-validate-title"),
@@ -810,7 +930,13 @@ fn DayPanel(
                                 spawn(async move {
                                     match reopen_period(site_id, date, date).await {
                                         Ok(_) => refresh(),
-                                        Err(e) => report_error(&e, message),
+                                        Err(e) => match exported_batches(&e) {
+                                            Some(batches) => {
+                                                let mut message = message;
+                                                message.set(Some(exported_warning(&batches)));
+                                            }
+                                            None => report_error(&e, message),
+                                        },
                                     }
                                 });
                             },
