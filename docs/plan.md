@@ -245,6 +245,10 @@ Encrypted columns marked 🔒.
   person_id); append-only.
 - `audit_log` — id, actor_id, action, entity, entity_id, changed_fields, at (no plaintext personal data)
 - `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday
+- `day_off` — id, site_id (NULL = the whole organisation), first_day, last_day (inclusive local dates,
+  last >= first, at most 366 days), label (2 to 80 characters, plaintext configuration like a site
+  name), created_at, created_by; index on (first_day, last_day). Deletable (configuration, not a time
+  event); creation and deletion are audited with ids and field names only. See "Days off" below.
 - `correction` — id, time_event_id | target_correction_id | neither, person_id, kind, corrected_ts,
   reason 🔒, created_by, created_at, voids_event — **append-only**. A correction replaces the time of an
   event, voids it, or (no target) adds a missing event; an addition can itself be replaced or voided
@@ -606,6 +610,28 @@ settings (Instellingen › Organisatie and › Vestigingen) and are audited like
 - **Which margin**: resolved with the signal settings (`domain::settings_at`, `most_lenient`): the
   school of the day's first recorded effective event; without a recorded event, the largest margin
   of the person's employee schools; without schools, the organisation's.
+
+## Days off
+
+School holidays, public holidays and closed days (table `day_off`, Instellingen › Vrije dagen, admins
+only). On a day off the contract minutes of that day count as 0, so a person gets no "Geen start", no
+negative difference and no early or late stop; worked minutes stay exact and still show, and work on a
+day off simply counts as a positive difference.
+
+- **One rule** (`server::days_off::DaysOff::{covering, contract_minutes}`): an entry for the whole
+  organisation always applies. An entry for a school applies when that school decides the day: the
+  school of the day's first effective event (the same rule as the margin and the signal settings,
+  `signals::day_site`). Without an event the day is off only when it is off for ALL of the person's
+  employee schools, so somebody who works at two schools, one of them open, still gets the signals.
+  A person without schools only has the organisation-wide entries.
+- **Callers** (all contract minutes of a day go through it): the Uren overview and Mijn uren
+  (`compute_day`, `day_facts`), the stop screen, the Uren day detail and Vandaag (through
+  `stop_deviation_of` and `day_statuses`). A day off without events is not listed in Uren.
+- **Export**: rows come from the same overview, so a day off has 0 scheduled minutes; with the
+  contract time basis the hours of such a day are 0 and a day off without work has no row.
+- **Staff views**: `DayHoursDto.day_off` and `MyDayDto.day_off` carry the label (Uren chip "Vrije
+  dag" with the label as title, contract "-"; Mijn uren mark "vrije dag"); `TodayStatusDto::DayOff`
+  keeps the person out of "Aandacht nodig" and the counters.
 
 ## Reason for an early or late stop
 

@@ -473,7 +473,7 @@ fn DayRow(
             td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-break"), {format_duration(day.break_minutes)} }
             td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-worked"), {format_duration(day.worked_minutes)} }
             td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-contract"),
-                if has_contract {
+                if has_contract && day.day_off.is_none() {
                     {format_duration(day.contract_minutes)}
                 } else {
                     "-"
@@ -488,6 +488,12 @@ fn DayRow(
             }
             td { class: "st-td-flags", "data-label": fl!(LANGUAGE_LOADER, "hours-col-flags"),
                 span { class: "st-row-chips",
+                    if let Some(label) = &day.day_off {
+                        span { class: "st-chip st-chip-neutral", title: "{label}",
+                            Icon { kind: IconKind::Circle, size: 14 }
+                            {fl!(LANGUAGE_LOADER, "chip-day-off")}
+                        }
+                    }
                     if flags.out_of_zone {
                         span { class: "st-chip st-chip-warn",
                             Icon { kind: IconKind::Alert, size: 14 }

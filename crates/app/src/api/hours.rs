@@ -40,6 +40,9 @@ pub struct DayHoursDto {
     pub worked_minutes: u32,
     /// Contract minutes of this weekday (0 without a contract).
     pub contract_minutes: u32,
+    /// The label of the day off when this day is one for the person: the contract then counts
+    /// as 0 (see `contract_minutes`).
+    pub day_off: Option<String>,
     /// `worked_minutes - contract_minutes`.
     pub deviation_minutes: i32,
     pub flags: DayFlagsDto,

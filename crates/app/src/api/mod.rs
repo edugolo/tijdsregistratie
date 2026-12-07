@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod clock;
+pub mod days_off;
 pub mod export;
 pub mod geocode;
 pub mod hours;

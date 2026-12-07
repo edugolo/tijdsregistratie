@@ -1,9 +1,10 @@
-//! "Instellingen": organisation, schools, contract types, export profiles, integrations and
+//! "Instellingen": organisation, schools, days off, contract types, export profiles, integrations and
 //! appearance for admins; HR sees appearance. Every staff member has "Mijn toestellen".
 
 use dioxus::prelude::*;
 
 use super::contract_types::ContractTypesSection;
+use super::days_off::DaysOffSection;
 use super::devices::MyDevices;
 use super::flow::{ErrorNotice, report_error};
 use super::integrations::IntegrationsSection;
@@ -26,6 +27,7 @@ use i18n_embed_fl::fl;
 enum Section {
     Organisation,
     Sites,
+    DaysOff,
     ContractTypes,
     Export,
     Integrations,
@@ -34,9 +36,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Organisation,
         Self::Sites,
+        Self::DaysOff,
         Self::ContractTypes,
         Self::Export,
         Self::Integrations,
@@ -59,6 +62,7 @@ impl Section {
         match self {
             Self::Organisation => fl!(LANGUAGE_LOADER, "settings-org"),
             Self::Sites => fl!(LANGUAGE_LOADER, "settings-sites"),
+            Self::DaysOff => fl!(LANGUAGE_LOADER, "days-off-title"),
             Self::ContractTypes => fl!(LANGUAGE_LOADER, "contract-type-title"),
             Self::Export => fl!(LANGUAGE_LOADER, "settings-export"),
             Self::Integrations => fl!(LANGUAGE_LOADER, "settings-integrations"),
@@ -104,6 +108,7 @@ pub fn StaffSettingsPage() -> Element {
                             LocationPurgeLine {}
                         },
                         Section::Sites => rsx! { SitesSection {} },
+                        Section::DaysOff => rsx! { DaysOffSection {} },
                         Section::ContractTypes => rsx! { ContractTypesSection {} },
                         Section::Export => rsx! { ProfilesSection {} },
                         Section::Integrations => rsx! { IntegrationsSection {} },

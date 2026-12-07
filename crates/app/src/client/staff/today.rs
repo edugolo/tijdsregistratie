@@ -25,6 +25,11 @@ fn status_chip(status: &TodayStatusDto) -> (&'static str, IconKind, String) {
             IconKind::Circle,
             fl!(LANGUAGE_LOADER, "chip-not-started"),
         ),
+        TodayStatusDto::DayOff => (
+            "st-chip-neutral",
+            IconKind::Circle,
+            fl!(LANGUAGE_LOADER, "chip-day-off"),
+        ),
         TodayStatusDto::Started(time) => (
             "st-chip-ok",
             IconKind::Play,
@@ -220,6 +225,9 @@ mod tests {
         let (class, _, label) = status_chip(&TodayStatusDto::NotStarted);
         assert_eq!(class, "st-chip-neutral");
         assert_eq!(label, "Nog niet gestart");
+        let (class, _, label) = status_chip(&TodayStatusDto::DayOff);
+        assert_eq!(class, "st-chip-neutral");
+        assert_eq!(label, "Vrije dag");
         let (class, _, label) = status_chip(&TodayStatusDto::MissingStart {
             since: "10:00".into(),
         });

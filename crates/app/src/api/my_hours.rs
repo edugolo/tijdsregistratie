@@ -19,6 +19,8 @@ pub struct MyDayDto {
     pub worked_minutes: u32,
     /// Contract minutes of this weekday (0 without a contract).
     pub contract_minutes: u32,
+    /// The label of the day off when this day is one for the person (the contract counts as 0).
+    pub day_off: Option<String>,
     /// Worked minus contract minutes, counted as 0 within the organisation's margin.
     pub deviation_minutes: i32,
     /// An event of this day was replaced, added or voided by a correction.

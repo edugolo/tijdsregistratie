@@ -21,6 +21,7 @@ use store::repo::{audit, clock_note, contract, correction, enrollment, passkey, 
 use uuid::Uuid;
 
 use super::AppState;
+use super::days_off::DaysOff;
 use super::session::Reauth;
 use super::signals::StopContext;
 use super::{hours, signals};
@@ -532,6 +533,7 @@ async fn day_statuses(
     let created = person::created_at(env.pool, ids).await?;
     let local = now.with_timezone(&tz);
     let (today, local_time) = (local.date_naive(), local.time());
+    let days_off = DaysOff::load(env.pool, today, today).await?;
     let no_sites: Vec<Uuid> = Vec::new();
 
     /// One person's effective events of today and, without any, the earlier day their last event
@@ -622,13 +624,20 @@ async fn day_statuses(
             let existed = created
                 .get(&t.id)
                 .is_none_or(|at| today >= at.with_timezone(&tz).date_naive());
-            let contract_minutes = schedules
+            // `today` is shadowed below by the status.
+            let date = today;
+            // The school of the first event decides; a day off has no contract time.
+            let site = signals::day_site(&t.mine, &t.effective);
+            let scheduled = schedules
                 .get(&t.id)
                 .map_or(0, |s| contract_minutes_on(s, today));
+            let contract_minutes = days_off.contract_minutes(scheduled, today, site, t.own_sites);
+            let day_off = days_off.covering(today, site, t.own_sites).is_some();
             let plain: Vec<Event> = t.effective.iter().map(|e| e.event).collect();
             let (base, flagged) = if t.effective.is_empty() {
                 match t.earlier.and_then(|date| open_days.get(&(t.id, date))) {
                     Some(open_since) => (forgotten_stop(*open_since, tz), None),
+                    None if day_off => (TodayStatusDto::DayOff, None),
                     None => (TodayStatusDto::NotStarted, None),
                 }
             } else {
@@ -665,8 +674,10 @@ async fn day_statuses(
                             rules: &rules,
                             overrides: &overrides,
                             organisation: &settings.signals,
+                            days_off: &days_off,
                         },
-                        contract_minutes,
+                        date,
+                        scheduled,
                     )
                 })
                 .flatten();
@@ -755,6 +766,7 @@ pub async fn today_overview(
                 overview.not_started += 1;
                 attention[2].push(row);
             }
+            TodayStatusDto::DayOff => {}
         }
     }
     overview.attention = attention.into_iter().flatten().collect();
@@ -1972,6 +1984,95 @@ mod tests {
             .unwrap()
             .today
             .clone()
+    }
+
+    fn listed(o: &TodayOverviewDto, id: Uuid) -> bool {
+        o.attention
+            .iter()
+            .chain(&o.working_rows)
+            .any(|r| r.id == id)
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_gives_no_missing_start_for_the_people_it_covers(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        contract_tuesday(&pool, s.emp_a).await;
+        contract_tuesday(&pool, s.emp_b).await;
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        // School A is closed today: its employee gets no signal and is not listed as not started;
+        // the other school still has its signal.
+        let off = days_off::create(&e, &s.admin, Some(s.site_a), today, today, "Studiedag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, ts(9, 0)).await.unwrap();
+        assert!(!listed(&o, s.emp_a));
+        assert_eq!(
+            status_of(&o, s.emp_b),
+            TodayStatusDto::MissingStart {
+                since: "10:00".into()
+            }
+        );
+        assert_eq!((o.not_started, o.signals), (1, 1));
+        assert_eq!(today_signal_count(&e, &s.admin, ts(9, 0)).await.unwrap(), 1);
+        // A day off of the whole organisation covers both.
+        days_off::create(&e, &s.admin, None, today, today, "Feestdag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, ts(9, 0)).await.unwrap();
+        assert!(!listed(&o, s.emp_a) && !listed(&o, s.emp_b));
+        assert_eq!((o.not_started, o.signals), (0, 0));
+        // Deleting them brings the signals back.
+        days_off::delete(&e, &s.admin, off.id).await.unwrap();
+        let all: Vec<Uuid> = days_off::list(&e, &s.admin, ts(9, 0))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(all.len(), 1);
+        days_off::delete(&e, &s.admin, all[0]).await.unwrap();
+        let o = today_overview(&e, &s.admin, None, ts(9, 0)).await.unwrap();
+        assert_eq!((o.not_started, o.signals), (2, 2));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_gives_no_early_stop(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, s.emp_a, &[480; 7])
+            .await
+            .unwrap();
+        drop(conn);
+        let now = ts(20, 0);
+        // 455 worked against 480: 25 minutes early.
+        stopped_day(&pool, s.emp_a, s.site_a, (15, 35)).await;
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(o.attention.len(), 1);
+        assert_eq!(
+            o.attention[0].stop_deviation,
+            Some(StopDeviation::Early(25))
+        );
+        // The first event was recorded at school A: a day off of school B changes nothing, one
+        // of school A removes the signal.
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        days_off::create(&e, &s.admin, Some(s.site_b), today, today, "Studiedag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(o.attention.len(), 1);
+        days_off::create(&e, &s.admin, Some(s.site_a), today, today, "Studiedag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert!(o.attention.is_empty());
     }
 
     #[sqlx::test(migrations = "../../migrations")]

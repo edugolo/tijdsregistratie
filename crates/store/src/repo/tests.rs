@@ -669,3 +669,121 @@ fn scope_allows_sites_cases() {
     assert!(scope_allows_sites(&admin, &[]));
     assert!(scope_allows_sites(&hr, &[]));
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn days_off_are_listed_by_range_and_site_and_can_be_deleted(pool: PgPool) {
+    use super::day_off;
+    use chrono::NaiveDate;
+
+    let (k, b) = keys();
+    let by = person::create_person(&pool, &k, &b, "Ada Admin", None)
+        .await
+        .unwrap()
+        .id;
+    let site_a = site::create_site(&pool, &k, &site_input("School A"))
+        .await
+        .unwrap()
+        .id;
+    let site_b = site::create_site(&pool, &k, &site_input("School B"))
+        .await
+        .unwrap()
+        .id;
+    let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+    let all = day_off::create(
+        &pool,
+        None,
+        day(12, 24),
+        NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+        "Kerstvakantie",
+        by,
+    )
+    .await
+    .unwrap();
+    let only_a = day_off::create(
+        &pool,
+        Some(site_a),
+        day(12, 28),
+        day(12, 28),
+        "Studiedag",
+        by,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all.site_id, None);
+
+    let in_week = day_off::between(&pool, day(12, 28), day(12, 30))
+        .await
+        .unwrap();
+    assert_eq!(in_week.len(), 2);
+    let for_b = day_off::for_site(&pool, site_b, day(12, 28), day(12, 28))
+        .await
+        .unwrap();
+    assert_eq!(for_b.iter().map(|r| r.id).collect::<Vec<_>>(), vec![all.id]);
+    let for_a = day_off::for_site(&pool, site_a, day(12, 28), day(12, 28))
+        .await
+        .unwrap();
+    assert_eq!(for_a.len(), 2);
+    assert!(
+        day_off::between(&pool, day(3, 1), day(3, 5))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        day_off::list_since(&pool, day(12, 29)).await.unwrap().len(),
+        1
+    );
+
+    assert!(day_off::delete(&pool, only_a.id).await.unwrap());
+    assert!(!day_off::delete(&pool, only_a.id).await.unwrap());
+    assert_eq!(
+        day_off::list_since(&pool, day(1, 1)).await.unwrap().len(),
+        1
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_database_refuses_a_day_off_that_is_backwards_too_long_or_unnamed(pool: PgPool) {
+    use super::day_off;
+    use chrono::NaiveDate;
+
+    let (k, b) = keys();
+    let by = person::create_person(&pool, &k, &b, "Ada Admin", None)
+        .await
+        .unwrap()
+        .id;
+    let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+    assert!(
+        day_off::create(&pool, None, day(5, 2), day(5, 1), "Achterstevoren", by)
+            .await
+            .is_err()
+    );
+    assert!(
+        day_off::create(&pool, None, day(1, 1), day(1, 1), "x", by)
+            .await
+            .is_err()
+    );
+    assert!(
+        day_off::create(&pool, None, day(1, 1), day(1, 1), &"x".repeat(81), by)
+            .await
+            .is_err()
+    );
+    // A whole year is allowed; one day more is not.
+    assert!(
+        day_off::create(&pool, None, day(1, 1), day(12, 31), "Heel het jaar", by)
+            .await
+            .is_ok()
+    );
+    assert!(
+        day_off::create(
+            &pool,
+            None,
+            day(1, 1),
+            NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+            "Te lang",
+            by
+        )
+        .await
+        .is_err()
+    );
+}
