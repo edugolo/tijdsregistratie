@@ -29,6 +29,7 @@ use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
 
 use super::clock::today_bounds;
+use super::days_off::DaysOff;
 use super::signals::{self, StopContext, rule_site, stop_deviation_of};
 use super::staff::{self, StaffEnv};
 use crate::api::hours::{
@@ -349,6 +350,10 @@ struct Computed {
     /// Worked minus contract minutes, within the margin of the school that applies (see
     /// [`margined_deviation`]); the worked minutes in `summary` stay exact.
     deviation_minutes: i32,
+    /// The contract minutes of the day: 0 on a day off.
+    contract_minutes: u32,
+    /// The label of the day off this day is for the person, if any.
+    day_off: Option<String>,
 }
 
 /// The sum of day differences, saturating at the `i32` range.
@@ -382,7 +387,9 @@ struct SignalDay<'a> {
     organisation: &'a SignalSettings,
     /// Local date the person was created; no start signal before it.
     enrolled_on: Option<NaiveDate>,
+    /// What the contract says for this weekday; a day off turns it into 0 (see [`DaysOff`]).
     contract_minutes: u32,
+    days_off: &'a DaysOff,
     local_time: chrono::NaiveTime,
 }
 
@@ -407,16 +414,27 @@ fn compute_day(
         signal.overrides,
         signal.organisation,
     );
+    let site = signals::day_site(events, &effective);
+    let day_off = signal
+        .days_off
+        .covering(signal.date, site, signal.person_sites)
+        .map(|d| d.label.clone());
+    let contract_minutes = signal.days_off.contract_minutes(
+        signal.contract_minutes,
+        signal.date,
+        site,
+        signal.person_sites,
+    );
     let deviation_minutes = margined_deviation(
         summary.net_minutes,
-        signal.contract_minutes,
+        contract_minutes,
         settings.difference_margin_minutes,
     );
     // Nobody can have a missing registration from before they existed as a person.
     let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
     let signal = missing_signal(
         &plain,
-        if existed { signal.contract_minutes } else { 0 },
+        if existed { contract_minutes } else { 0 },
         now,
         signal.local_time,
         &settings,
@@ -453,6 +471,8 @@ fn compute_day(
         flags,
         outside,
         deviation_minutes,
+        contract_minutes,
+        day_off,
     }
 }
 
@@ -578,7 +598,10 @@ pub(super) async fn hours_of(
 struct DayFacts {
     date: NaiveDate,
     summary: DaySummary,
+    /// 0 on a day off.
     contract_minutes: u32,
+    /// The label of the day off, when the day is one for this person.
+    day_off: Option<String>,
     /// Difference with the contract within the margin; see [`Computed::deviation_minutes`].
     deviation_minutes: i32,
     /// The flags of the staff overview: an uncertain location also counts as out of zone, and
@@ -597,6 +620,7 @@ impl From<DayFacts> for DayHoursDto {
             break_minutes: day.summary.break_minutes,
             worked_minutes: day.summary.net_minutes,
             contract_minutes: day.contract_minutes,
+            day_off: day.day_off,
             deviation_minutes: day.deviation_minutes,
             flags: day.flags,
         }
@@ -640,6 +664,7 @@ async fn day_facts(
     let created = person::created_at(env.pool, ids).await?;
     let person_sites = employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let days_off = DaysOff::load(env.pool, from, to).await?;
     let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
     let corrections = correction::between(env.pool, ids, from_utc, to_utc).await?;
     let all_site_ids: Vec<Uuid> = events
@@ -670,7 +695,7 @@ async fn day_facts(
         let mut days = Vec::new();
         let mut date = from;
         while date <= to {
-            let contract_minutes = schedule.map_or(0, |s| contract_minutes_on(&s, date));
+            let scheduled = schedule.map_or(0, |s| contract_minutes_on(&s, date));
             let bucket = buckets.remove(&(*id, date)).map(|b| match restrict {
                 Some(allowed) => restrict_bucket(b, allowed, only_allowed),
                 None => b,
@@ -678,7 +703,10 @@ async fn day_facts(
             let listed = bucket
                 .as_ref()
                 .is_some_and(|b| !b.events.is_empty() || !b.corrections.is_empty());
-            let contract_day = contract_minutes > 0 && date <= today && only_allowed;
+            // Without a recorded event no school decides the day: see `DaysOff::covering`.
+            let contract_day = days_off.contract_minutes(scheduled, date, None, &own_sites) > 0
+                && date <= today
+                && only_allowed;
             if listed || contract_day {
                 let bucket = bucket.unwrap_or_default();
                 let rule = break_rule(rule_site(&bucket.events, &own_sites, &sites));
@@ -693,7 +721,8 @@ async fn day_facts(
                         overrides: &overrides,
                         organisation: &org_signals,
                         enrolled_on: created.get(id).map(|t| t.with_timezone(&tz).date_naive()),
-                        contract_minutes,
+                        contract_minutes: scheduled,
+                        days_off: &days_off,
                         local_time,
                     },
                     now,
@@ -706,7 +735,8 @@ async fn day_facts(
                 days.push(DayFacts {
                     date,
                     summary: computed.summary,
-                    contract_minutes,
+                    contract_minutes: computed.contract_minutes,
+                    day_off: computed.day_off,
                     deviation_minutes: computed.deviation_minutes,
                     flags,
                     outside: computed.outside,
@@ -811,10 +841,11 @@ async fn day_stop_deviation(
     let rules = site::break_rules(env.pool).await?;
     let overrides = site::signal_overrides(env.pool).await?;
     let organisation = settings::get_settings(env.pool).await?.signals;
-    let contract_minutes = contract::schedules(env.pool, &[person_id])
+    let scheduled = contract::schedules(env.pool, &[person_id])
         .await?
         .get(&person_id)
         .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    let days_off = DaysOff::load(env.pool, date, date).await?;
     Ok(stop_deviation_of(
         &data.raw,
         &data.effective,
@@ -823,8 +854,10 @@ async fn day_stop_deviation(
             rules: &rules,
             overrides: &overrides,
             organisation: &organisation,
+            days_off: &days_off,
         },
-        contract_minutes,
+        date,
+        scheduled,
     ))
 }
 
@@ -1559,6 +1592,7 @@ fn my_day(day: &DayFacts, tz: Tz) -> MyDayDto {
         break_minutes: day.summary.break_minutes,
         worked_minutes: day.summary.net_minutes,
         contract_minutes: day.contract_minutes,
+        day_off: day.day_off.clone(),
         deviation_minutes: day.deviation_minutes,
         corrected: day.flags.corrected,
         missing_stop: day.flags.missing_stop,
@@ -1862,6 +1896,297 @@ mod tests {
         )
     }
 
+    // --- days off ---
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_zeroes_the_contract_and_keeps_the_worked_minutes_exact(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_monday(&pool, &k, &s).await;
+        let monday = |out: &HoursDto| out.people[0].days[0].clone();
+        let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        let day = monday(&out);
+        assert_eq!(
+            (
+                day.worked_minutes,
+                day.contract_minutes,
+                day.deviation_minutes
+            ),
+            (480, 456, 24)
+        );
+        assert_eq!(day.day_off, None);
+
+        // A day off of the other school does not apply.
+        days_off::create(&e, &s.admin, Some(s.site_b), d(2), d(2), "Studiedag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        assert_eq!(monday(&out).contract_minutes, 456);
+
+        // One of her school: nothing is expected, the 480 minutes she worked count in full.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(2), "Studiedag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        let day = monday(&out);
+        assert_eq!(
+            (
+                day.worked_minutes,
+                day.contract_minutes,
+                day.deviation_minutes
+            ),
+            (480, 0, 480)
+        );
+        assert_eq!(day.day_off.as_deref(), Some("Studiedag"));
+        let eva = &out.people[0];
+        assert_eq!(
+            (
+                eva.worked_minutes,
+                eva.contract_minutes,
+                eva.deviation_minutes
+            ),
+            (480, 0, 480)
+        );
+
+        // Her own overview says so too.
+        let mine = my_hours(&e, s.emp_a, d(2), d(10), now()).await.unwrap();
+        let day = own_day(&mine, d(2));
+        assert_eq!(day.day_off.as_deref(), Some("Studiedag"));
+        assert_eq!((day.contract_minutes, day.deviation_minutes), (0, 480));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_without_work_has_no_difference_and_no_missing_start(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        // Monday 9 and today (Tuesday 10 March, 13:00 local) are contract days without a start.
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days.len(), 2);
+        assert!(days.iter().all(|day| day.flags.missing_start));
+        assert_eq!(out.people[0].deviation_minutes, -912);
+
+        days_off::create(&e, &s.admin, Some(s.site_a), d(9), d(9), "Studiedag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days.iter().map(|day| day.date).collect::<Vec<_>>(), [d(10)]);
+        assert_eq!(out.people[0].deviation_minutes, -456);
+
+        // The whole organisation is off today too: nothing left to list or to flag.
+        days_off::create(&e, &s.admin, None, d(10), d(10), "Feestdag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        assert!(out.people.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn with_two_schools_the_first_event_decides_and_otherwise_both_must_be_off(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let tom = mk_person(&pool, &k, "Tom Tweeschool", Role::Employee, Some(s.site_a)).await;
+        role::assign(&pool, tom, Role::Employee, Some(s.site_b), None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_contract(&e, &s.hr, tom, [456; 7]).await.unwrap();
+        // School A is closed on 9 and 10 March, school B is open.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(9), d(10), "Studiedag")
+            .await
+            .unwrap();
+        let tom_days = |out: &HoursDto| {
+            out.people
+                .iter()
+                .find(|p| p.person_id == tom)
+                .map(|p| p.days.clone())
+                .unwrap_or_default()
+        };
+        // Nothing recorded: school B is open, so he still gets the signals.
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = tom_days(&out);
+        assert_eq!(days.len(), 2);
+        assert!(
+            days.iter()
+                .all(|day| day.flags.missing_start && day.day_off.is_none())
+        );
+
+        // Started at school B on the 9th: B decides, the day counts. Started at school A on the
+        // 10th: A decides, a day off.
+        clock(
+            &pool,
+            &k,
+            tom,
+            s.site_b,
+            EventKind::Start,
+            at(9, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            tom,
+            s.site_b,
+            EventKind::Stop,
+            at(9, 15, 30),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            tom,
+            s.site_a,
+            EventKind::Start,
+            at(10, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = tom_days(&out);
+        assert_eq!(
+            (days[0].contract_minutes, days[0].day_off.clone()),
+            (456, None)
+        );
+        assert_eq!(days[1].contract_minutes, 0);
+        assert_eq!(days[1].day_off.as_deref(), Some("Studiedag"));
+
+        // Thursday 5 and Friday 6 March are contract days of his; off at one school only, the
+        // other is open, and only when both are off there is nothing left to list.
+        let past = |from, to| hours(&e, &s.admin, from, to, None, None, now());
+        assert_eq!(tom_days(&past(d(5), d(6)).await.unwrap()).len(), 2);
+        days_off::create(&e, &s.admin, Some(s.site_a), d(5), d(6), "Studiedag")
+            .await
+            .unwrap();
+        assert_eq!(tom_days(&past(d(5), d(6)).await.unwrap()).len(), 2);
+        days_off::create(&e, &s.admin, Some(s.site_b), d(5), d(6), "Studiedag")
+            .await
+            .unwrap();
+        assert!(tom_days(&past(d(5), d(6)).await.unwrap()).is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_gives_no_early_stop_in_the_day_detail(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
+        days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(2), "Studiedag")
+            .await
+            .unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, None);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn only_admins_manage_days_off_and_every_change_is_audited(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        for scope in [&s.mgr_a, &s.hr] {
+            assert_eq!(
+                days_off::create(&e, scope, None, d(2), d(2), "Studiedag")
+                    .await
+                    .unwrap_err(),
+                HoursError::Forbidden
+            );
+            assert_eq!(
+                days_off::list(&e, scope, now()).await.unwrap_err(),
+                HoursError::Forbidden
+            );
+        }
+        // Invalid input: a short label, a backwards range, a span over a year, an unknown site.
+        for (site, from, to, label, what) in [
+            (None, d(2), d(2), "x", "label"),
+            (None, d(3), d(2), "Studiedag", "range"),
+            (
+                None,
+                d(2),
+                NaiveDate::from_ymd_opt(2027, 3, 3).unwrap(),
+                "Studiedag",
+                "range",
+            ),
+            (Some(Uuid::new_v4()), d(2), d(2), "Studiedag", "site"),
+        ] {
+            assert_eq!(
+                days_off::create(&e, &s.admin, site, from, to, label)
+                    .await
+                    .unwrap_err(),
+                HoursError::Invalid(what)
+            );
+        }
+        assert_eq!(audit_count(&pool).await, 0);
+
+        let made = days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(3), "  Studiedag ")
+            .await
+            .unwrap();
+        assert_eq!(made.label, "Studiedag");
+        assert_eq!(audit_count(&pool).await, 1);
+        let listed = days_off::list(&e, &s.admin, now()).await.unwrap();
+        assert_eq!(listed, std::slice::from_ref(&made));
+
+        assert_eq!(
+            days_off::delete(&e, &s.mgr_a, made.id).await,
+            Err(HoursError::Forbidden)
+        );
+        days_off::delete(&e, &s.admin, made.id).await.unwrap();
+        assert_eq!(
+            days_off::delete(&e, &s.admin, made.id).await,
+            Err(HoursError::NotFound)
+        );
+        assert!(
+            days_off::list(&e, &s.admin, now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Ids and field names only: no label, no date.
+        let audit = audit_dump(&pool).await;
+        assert!(audit.contains("day_off.created") && audit.contains("day_off.deleted"));
+        assert!(!audit.contains("Studiedag") && !audit.contains("2026"));
+        assert_eq!(audit_count(&pool).await, 2);
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_day_detail_names_an_early_stop_outside_the_margin_with_the_reason(pool: PgPool) {
         let k = keys();
@@ -2113,6 +2438,7 @@ mod tests {
         let settings = SignalSettings::default();
         let overrides = HashMap::new();
         let no_sites: [Uuid; 0] = [];
+        let no_off = DaysOff::default();
         let no_contract = SignalDay {
             date: d(2),
             person_sites: &no_sites,
@@ -2120,6 +2446,7 @@ mod tests {
             organisation: &settings,
             enrolled_on: None,
             contract_minutes: 0,
+            days_off: &no_off,
             local_time: hms(12, 0),
         };
         let plain = compute_day(&events, &[], &RULE, no_contract, now(), true);

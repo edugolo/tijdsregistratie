@@ -3,6 +3,7 @@
 
 mod contract;
 mod contract_types;
+mod days_off;
 mod devices;
 mod download;
 pub mod enroll;

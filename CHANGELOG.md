@@ -9,6 +9,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Days off: under Instellingen, Vrije dagen, an admin adds school holidays, public holidays or
+  closed days for the whole organisation or one school (dates, label). On such a day the contract
+  counts as 0: no "Geen start", no negative difference and no early or late stop; worked hours stay
+  exact and still show, and the payroll export has no scheduled minutes. Uren shows a "Vrije dag"
+  chip, Vandaag no longer lists the people it covers as not started, Mijn uren marks the day. For a
+  person at several schools the school of the day's first registration decides, otherwise the day
+  is off only when it is off at all their schools. New migration `days_off`.
 - Reason for an early or late stop: when an employee with contract time stops outside the margin
   on the daily difference (worked time so far, breaks deducted, against that weekday's contract),
   the stop is recorded as usual and the screen says "Je stopt 25 min vroeger dan je contract" (or

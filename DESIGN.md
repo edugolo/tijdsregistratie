@@ -146,6 +146,7 @@ Admin:
 |---|---|---|
 | A1 | Vestigingen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
 | A2 | Personen en rollen | assign manager to sites, make admin, deactivate |
+| A3 | Vrije dagen | Instellingen, after Vestigingen: list of recent and upcoming days off (date range, omschrijving, "Hele organisatie" or the school), "Vrije dag toevoegen" (Van, Tot en met, Omschrijving, Geldt voor), delete with "Zeker?"; hint that the contract does not count on such a day; Uren shows a neutral chip "Vrije dag" and contract "-", Vandaag lists nobody as "Nog niet gestart" or "Geen start", Mijn uren marks the day "vrije dag" |
 | A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count |
 
 First-run setup (only when there is no admin yet; laptop first, works on phone):

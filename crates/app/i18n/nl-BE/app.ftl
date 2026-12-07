@@ -18,6 +18,7 @@ action-ok = OK
 chip-paired = Gekoppeld
 chip-no-device = Geen toestel
 chip-not-started = Nog niet gestart
+chip-day-off = Vrije dag
 chip-started-at = Gestart om { $time }
 chip-out-of-zone = Niet op de vestiging
 welcome-title = Welkom { $name }
@@ -752,6 +753,7 @@ my-hours-mark-no-start = geen start
 my-hours-mark-missing-stop = niet gestopt
 my-hours-mark-running = bezig
 my-hours-mark-out-of-zone = buiten de vestiging
+my-hours-mark-day-off = vrije dag
 my-hours-empty = Geen uren in deze week.
 my-hours-back = Terug
 
@@ -786,3 +788,20 @@ signal-badge = , { $count ->
     [one] 1 signaal
     *[other] { $count } signalen
 }
+
+days-off-title = Vrije dagen
+days-off-intro = Op een vrije dag telt het contract niet: er komen geen meldingen en geen tekort. Wie toch werkt, krijgt die uren gewoon.
+days-off-empty = Er zijn geen vrije dagen gepland.
+days-off-add = Vrije dag toevoegen
+days-off-from = Van
+days-off-to = Tot en met
+days-off-label = Omschrijving
+days-off-label-placeholder = Bv. kerstvakantie
+days-off-scope = Geldt voor
+days-off-scope-all = Hele organisatie
+days-off-save = Opslaan
+days-off-cancel = Annuleren
+days-off-delete = Verwijderen
+days-off-range = { $from } t.e.m. { $to }
+days-off-err-dates = Kies een geldige datum. De laatste dag valt niet voor de eerste en de periode is hoogstens een jaar.
+days-off-err-label = Vul een omschrijving in van 2 tot 80 tekens, zonder speciale tekens.

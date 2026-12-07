@@ -439,6 +439,7 @@ mod tests {
             break_minutes: 0,
             worked_minutes: 0,
             contract_minutes: 0,
+            day_off: None,
             deviation_minutes: 0,
             flags: DayFlagsDto {
                 missing_stop,

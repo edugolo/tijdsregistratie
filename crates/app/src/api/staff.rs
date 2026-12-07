@@ -32,6 +32,8 @@ pub struct StaffContext {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum TodayStatusDto {
     NotStarted,
+    /// Nobody expects a start: today is a day off for this person.
+    DayOff,
     Started(String),
     Stopped(String),
     OutOfZone(String),

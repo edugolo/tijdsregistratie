@@ -1271,6 +1271,50 @@ test('7l. an early stop with contract time: the employee may say why, the manage
   await day.getByRole('button', { name: 'Sluiten' }).click();
 });
 
+test('7m. admin adds a day off for a school: no early stop and no contract for the people there, the day says so', async () => {
+  const { page } = admin;
+  const openDaysOff = async () => {
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Vrije dagen', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Vrije dagen', exact: true })).toBeVisible();
+  };
+  const today = await page.evaluate(() =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Brussels' }).format(new Date()),
+  );
+  const item = page.getByRole('listitem').filter({ hasText: 'Studiedag' });
+
+  await openDaysOff();
+  await page.getByRole('button', { name: 'Vrije dag toevoegen' }).click();
+  // Nothing typed yet: the form says what is missing.
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(page.getByText('Kies een geldige datum.', { exact: false })).toBeVisible();
+  await page.getByLabel('Van', { exact: true }).fill(today);
+  await page.getByLabel('Omschrijving', { exact: true }).fill('Studiedag');
+  await expect(page.getByLabel('Omschrijving', { exact: true })).toHaveAttribute('placeholder', 'Bv. kerstvakantie');
+  await page.getByLabel('Geldt voor', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(item).toContainText('Basisschool Voorbeeld');
+  await shot(page, '42-admin-days-off');
+
+  try {
+    // The early stop of Lotte (7l) does not count any more.
+    await openToday(page);
+    await expect(row(page, 'Lotte Test').getByText(/vroeger gestopt$/)).toHaveCount(0);
+
+    // Her day in Uren is a day off: her hours stay, the contract does not count.
+    await page.goto('/beheer/uren');
+    const lotte = page.locator('section.st-hours-person').filter({ hasText: 'Lotte Test' });
+    await expect(lotte.getByText('Vrije dag', { exact: true })).toBeVisible();
+    await shot(page, '43-admin-hours-day-off');
+  } finally {
+    // Remove it again, so the other scenarios keep their signals.
+    await openDaysOff();
+    await item.getByRole('button', { name: 'Verwijderen' }).click();
+    await item.getByRole('button', { name: 'Ja', exact: true }).click();
+    await expect(item).toHaveCount(0);
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

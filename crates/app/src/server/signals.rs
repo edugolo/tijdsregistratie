@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use domain::{
     BreakRule, EffectiveEvent, Event, MAX_DIFFERENCE_MARGIN_MINUTES, SignalOverrides,
@@ -16,6 +16,7 @@ use store::repo::site::Site;
 use store::repo::time_event::EventRow;
 use uuid::Uuid;
 
+use super::days_off::DaysOff;
 use super::staff::{Result, StaffEnv, StaffError, begin, commit, require_admin};
 use crate::api::setup::SignalSettingsInput;
 use crate::api::staff::SiteFormDto;
@@ -118,6 +119,14 @@ pub async fn save(
     commit(tx).await
 }
 
+/// The school that decides a person's day: where the day's first effective event was recorded.
+/// The one answer behind the signal settings, the margin and the days off of that day.
+pub(super) fn day_site(raw: &[EventRow], effective: &[EffectiveEvent]) -> Option<Uuid> {
+    effective
+        .iter()
+        .find_map(|e| raw.iter().find(|r| r.id == e.key)?.site_id)
+}
+
 /// The settings that apply to a person's day: those of the school where the day's first recorded
 /// effective event happened; without such an event, the most lenient over the person's own employee
 /// schools; without schools, the organisation's.
@@ -128,10 +137,7 @@ pub(super) fn settings_for(
     overrides: &HashMap<Uuid, SignalOverrides>,
     organisation: &SignalSettings,
 ) -> SignalSettings {
-    let school = effective
-        .iter()
-        .find_map(|e| raw.iter().find(|r| r.id == e.key)?.site_id);
-    match school {
+    match day_site(raw, effective) {
         Some(id) => settings_at(overrides.get(&id).copied(), organisation),
         None => most_lenient(
             &person_sites
@@ -168,19 +174,28 @@ pub(super) struct StopContext<'a> {
     pub rules: &'a HashMap<Uuid, BreakRule>,
     pub overrides: &'a HashMap<Uuid, SignalOverrides>,
     pub organisation: &'a SignalSettings,
+    pub days_off: &'a DaysOff,
 }
 
 /// The early or late stop of a day, decided on the recorded events `raw` and the effective events
 /// as they are (the last of them a stop): the one decision behind the stop screen of the employee
 /// and the chips of the staff pages. The break rule and the margin are those of the school that
-/// applies to the day, as in the hours overview.
+/// applies to the day, as in the hours overview. `scheduled_minutes` is what the contract says for
+/// `date`; on a day off it counts as 0, so nothing is early or late.
 pub(super) fn stop_deviation_of(
     raw: &[EventRow],
     effective: &[EffectiveEvent],
     person_sites: &[Uuid],
     context: &StopContext<'_>,
-    contract_minutes: u32,
+    date: NaiveDate,
+    scheduled_minutes: u32,
 ) -> Option<StopDeviation> {
+    let contract_minutes = context.days_off.contract_minutes(
+        scheduled_minutes,
+        date,
+        day_site(raw, effective),
+        person_sites,
+    );
     let margin = settings_for(
         raw,
         effective,

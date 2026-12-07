@@ -12,13 +12,14 @@ use domain::{
     ZoneStatus, apply_corrections, classify, contract_minutes_on, free_text, next_action,
     summarize_day,
 };
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use store::repo::RepoError;
 use store::repo::site::{self, Site, ZonePolicy};
 use store::repo::time_event::{self, EventRow, NewEvent};
 use store::repo::{clock_note, contract, role, settings, validation};
 use uuid::Uuid;
 
+use super::days_off::DaysOff;
 use super::hours::raw_pairs;
 use super::signals::{StopContext, stop_deviation_of};
 use crate::api::clock::{ClockResult, FixDto, TodayDto};
@@ -159,8 +160,8 @@ fn blocks(site: &Site) -> bool {
 /// including the stop, in time order): worked time so far against that weekday's contract, with
 /// the break rule and margin of the school that applies (the same decision as the staff pages,
 /// see [`stop_deviation_of`]).
-async fn stop_deviation_at<'e>(
-    executor: impl PgExecutor<'e>,
+async fn stop_deviation_at(
+    conn: &mut PgConnection,
     ctx: &Context,
     person_id: Uuid,
     events: &[EventRow],
@@ -169,10 +170,11 @@ async fn stop_deviation_at<'e>(
         return Ok(None);
     };
     let date = stop.server_ts.with_timezone(&ctx.tz).date_naive();
-    let contract_minutes = contract::schedules(executor, &[person_id])
+    let scheduled = contract::schedules(&mut *conn, &[person_id])
         .await?
         .get(&person_id)
         .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    let days_off = DaysOff::load(&mut *conn, date, date).await?;
     let rules: HashMap<Uuid, BreakRule> =
         ctx.sites.iter().map(|s| (s.id, s.break_rule())).collect();
     let overrides: HashMap<Uuid, SignalOverrides> =
@@ -187,8 +189,10 @@ async fn stop_deviation_at<'e>(
             rules: &rules,
             overrides: &overrides,
             organisation: &ctx.signals,
+            days_off: &days_off,
         },
-        contract_minutes,
+        date,
+        scheduled,
     ))
 }
 
@@ -305,7 +309,7 @@ pub async fn clock_for(
     let stop_deviation = if kind == EventKind::Stop {
         let mut day = events;
         day.push(row.clone());
-        stop_deviation_at(&mut *tx, &ctx, person_id, &day).await?
+        stop_deviation_at(&mut tx, &ctx, person_id, &day).await?
     } else {
         None
     };
@@ -349,7 +353,8 @@ pub async fn add_note_for(
             .into_iter()
             .filter(|e| e.server_ts <= event.server_ts)
             .collect();
-        if stop_deviation_at(pool, &ctx, person_id, &upto)
+        let mut conn = pool.acquire().await.map_err(RepoError::from)?;
+        if stop_deviation_at(&mut conn, &ctx, person_id, &upto)
             .await?
             .is_none()
         {

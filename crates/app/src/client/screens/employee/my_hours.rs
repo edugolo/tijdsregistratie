@@ -117,6 +117,11 @@ fn MarkChip(mark: Mark) -> Element {
             "map-pin",
             fl!(LANGUAGE_LOADER, "my-hours-mark-out-of-zone"),
         ),
+        Mark::DayOff => (
+            Tone::Neutral,
+            "check",
+            fl!(LANGUAGE_LOADER, "my-hours-mark-day-off"),
+        ),
     };
     rsx! {
         StatusChip { tone, icon, label }

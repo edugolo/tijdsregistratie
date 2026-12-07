@@ -1432,6 +1432,47 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_has_no_scheduled_minutes_in_the_export(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        let eva = |p: &Prepared| -> Vec<(NaiveDate, u32, u32)> {
+            p.rows
+                .iter()
+                .filter(|r| r.person_key == "P001")
+                .map(|r| (r.date, r.worked_minutes, r.contract_minutes))
+                .collect()
+        };
+        async fn rows(e: &StaffEnv<'_>, sites: &[Uuid]) -> Prepared {
+            export_rows(e, sites, d(1), d(7), TimeBasis::Contract, now())
+                .await
+                .unwrap()
+        }
+        // Five contract days: the clocked Monday and Tuesday to Friday.
+        let all = eva(&rows(&e, &sites).await);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0], (d(2), 480, 456));
+
+        // A day off of her school on Tuesday and Wednesday: those contract days are no rows.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(3), d(4), "Studiedag")
+            .await
+            .unwrap();
+        let dates: Vec<NaiveDate> = eva(&rows(&e, &sites).await).iter().map(|r| r.0).collect();
+        assert_eq!(dates, [d(2), d(5), d(6)]);
+
+        // A day off of the organisation on the Monday she worked: her hours stay exact, the
+        // scheduled minutes are 0.
+        days_off::create(&e, &s.admin, None, d(2), d(2), "Feestdag")
+            .await
+            .unwrap();
+        assert_eq!(eva(&rows(&e, &sites).await)[0], (d(2), 480, 0));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn the_difference_margin_never_changes_the_exported_minutes(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
