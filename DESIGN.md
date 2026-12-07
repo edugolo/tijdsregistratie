@@ -114,6 +114,17 @@ flash briefly on load.
 - **Notice card**: icon + one or two sentences; used for messages and warnings.
 - **Day summary card**: rows Gestart / Gestopt / Pauze / Gewerkt.
 - **QR panel**: QR code at least 200 px, name of the person next to it, countdown, cancel.
+- **Impersonation banner**: a full-width bar at the top of every screen, in the warning container
+  colour of the theme, while an admin looks along as someone ("{beheerder} kijkt mee als {naam} ·
+  loopt af om 14:30") with the button "Stoppen met meekijken" (48 px minimum height, outlined). It
+  cannot be dismissed; it is the only way back besides the 30 minute limit. Never colour alone: the
+  words say it. While looking along the START/STOP button is disabled and says "Meekijken: je kan
+  niet starten of stoppen." below it; other buttons stay visible and answer "Dit kan niet terwijl
+  je meekijkt." when used.
+- **Look-along form** (Mensen, a person's panel, admins only): the button "Meekijken als {voornaam}"
+  opens a short form in the panel: one sentence of what you will and will not be able to do, a
+  required reason ("Waarom kijk je mee?", placeholder "Bv. hulp bij het aanmelden", 5 to 500
+  characters), the passkey check when the server asks for it, then "Starten" and "Annuleren".
 
 ## 6. Screens
 

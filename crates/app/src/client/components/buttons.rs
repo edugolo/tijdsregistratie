@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use super::Icon;
 use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::impersonation::use_view_only;
 use i18n_embed_fl::fl;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,7 +11,9 @@ pub enum ActionKind {
     Stop,
 }
 
-/// The big round START/STOP button. While `busy` it is disabled and shows a spinner.
+/// The big round START/STOP button. While `busy` it is disabled and shows a spinner. While an
+/// admin looks along as the person it is disabled too, with the reason below it: time events are
+/// legal records, nobody clocks for someone else.
 #[component]
 pub fn MainActionButton(
     kind: ActionKind,
@@ -29,6 +32,7 @@ pub fn MainActionButton(
             fl!(LANGUAGE_LOADER, "action-stop-label"),
         ),
     };
+    let view_only = use_view_only();
     let aria = if busy {
         fl!(LANGUAGE_LOADER, "action-busy-label")
     } else {
@@ -38,7 +42,7 @@ pub fn MainActionButton(
         button {
             class,
             r#type: "button",
-            disabled: busy,
+            disabled: busy || view_only,
             "aria-busy": "{busy}",
             "aria-label": aria,
             onclick: move |_| onclick.call(()),
@@ -46,6 +50,11 @@ pub fn MainActionButton(
                 Icon { name: "loader", size: 48 }
             } else {
                 {label}
+            }
+        }
+        if view_only {
+            p { class: "view-only-note", role: "status",
+                {fl!(LANGUAGE_LOADER, "impersonation-clock-disabled")}
             }
         }
     }

@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 use super::env::{self, PushFailure};
 use crate::api::push::{push_config, push_status, subscribe_push, unsubscribe_push};
 use crate::client::components::{NotificationsAudience, NotificationsCard, NotificationsView};
+use crate::client::impersonation::use_view_only;
 
 /// What the card starts as, or `None` for no card: the server must offer Web Push; a browser
 /// without the Push API gets no card, except an iPhone or iPad that is not the installed app
@@ -78,6 +79,10 @@ pub fn Notifications(#[props(default)] audience: NotificationsAudience) -> Eleme
         });
     };
 
+    // Subscribing would bind the admin's browser to the person they look along as.
+    if use_view_only() {
+        return rsx! {};
+    }
     match view() {
         Some(view) => rsx! {
             NotificationsCard { view, on_enable: enable, on_disable: disable, audience }

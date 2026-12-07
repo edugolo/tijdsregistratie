@@ -8,6 +8,7 @@ pub mod export;
 pub mod follow_up;
 pub mod geocode;
 pub mod hours;
+pub mod impersonation;
 pub mod integrations;
 pub mod messages;
 pub mod my_hours;

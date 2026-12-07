@@ -850,3 +850,16 @@ push-follow-up-body = { $count ->
 push-period-week = de week van { $from } tot { $to }
 push-period-two-weeks = de twee weken van { $from } tot { $to }
 push-period-month = { $month }
+
+# --- impersonation: an admin looks along as someone (view-only) ---
+impersonation-banner = { $admin } kijkt mee als { $name } · loopt af om { $time }
+impersonation-stop = Stoppen met meekijken
+impersonation-view-only = Dit kan niet terwijl je meekijkt.
+impersonation-clock-disabled = Meekijken: je kan niet starten of stoppen.
+impersonation-open = Meekijken als { $name }
+impersonation-hint = Je ziet de app zoals { $name } die ziet. Je kan niets wijzigen. Het meekijken stopt na 30 minuten en wordt bijgehouden.
+impersonation-reason = Waarom kijk je mee?
+impersonation-reason-placeholder = Bv. hulp bij het aanmelden
+impersonation-reason-invalid = Geef een reden van 5 tot 500 tekens, zonder verborgen of stuurtekens.
+impersonation-submit = Starten
+impersonation-cancel = Annuleren

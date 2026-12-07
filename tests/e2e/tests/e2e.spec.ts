@@ -1449,6 +1449,61 @@ test('7p. staff see the notifications card in Mijn toestellen, but an admin with
   await expect(mp.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
 });
 
+test('7q. admin looks along as an employee: banner, no clocking, every change refused, then stops', async () => {
+  const { page } = admin;
+  const events = await countEvents();
+  await openPeople(page);
+  await row(page, 'Ilse Test').getByRole('button').click();
+  await page.getByRole('button', { name: 'Meekijken als Ilse' }).click();
+  await page.getByLabel('Waarom kijk je mee?').fill('Hulp bij het aanmelden van haar toestel');
+  await page.getByRole('button', { name: 'Starten', exact: true }).click();
+
+  // Step-up: a passkey check, unless an earlier one is still fresh; the start goes on by itself.
+  const banner = page.getByText(/^Beheerder kijkt mee als Ilse Test · loopt af om \d\d:\d\d$/);
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
+  await expect(banner.or(confirm)).toBeVisible({ timeout: EMPLOYEE_PAGE_TIMEOUT });
+  if (await confirm.isVisible()) await confirm.click();
+
+  // The employee home as Ilse sees it, with a banner and a clock button that cannot be used.
+  await expect(banner).toBeVisible({ timeout: EMPLOYEE_PAGE_TIMEOUT });
+  await expect(page.getByRole('button', { name: 'Start je dag' })).toBeDisabled();
+  await expect(page.getByText('Meekijken: je kan niet starten of stoppen.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stoppen met meekijken' })).toBeVisible();
+  await shot(page, '48-admin-impersonating-employee');
+
+  // The server refuses every change while looking along, whatever the screen shows.
+  const refused = await page.evaluate(async () => {
+    const res = await fetch('/api/clock', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'start', fix: null, client_ts: null }),
+    });
+    return { status: res.status, body: await res.text() };
+  });
+  expect(refused.status).toBe(403);
+  expect(refused.body).toContain('view-only');
+  expect(await countEvents()).toBe(events);
+
+  // Stopping brings the admin back to Mensen with Ilse's panel open.
+  await page.getByRole('button', { name: 'Stoppen met meekijken' }).click();
+  await expect(page).toHaveURL(/\/beheer\/mensen/);
+  await expect(page.getByRole('heading', { name: 'Ilse Test' })).toBeVisible();
+  await expect(page.getByText(/kijkt mee als/)).toHaveCount(0);
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT end_reason, encode(reason_enc, 'escape') NOT LIKE '%Hulp%' AS encrypted,
+              (SELECT count(*) >= 1 FROM audit_log WHERE action = 'impersonation.refused') AS refused
+       FROM impersonation`,
+    );
+    expect(res.rows).toEqual([{ end_reason: 'ended', encrypted: true, refused: true }]);
+  } finally {
+    await db.end();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

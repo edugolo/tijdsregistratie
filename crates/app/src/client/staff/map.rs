@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::enroll::EnrollState;
 use super::sites::{SiteForm, SiteRow};
+use crate::api::impersonation::VIEW_ONLY;
 use crate::api::staff::{
     EnrollStateDto, PersonRowDto, RoleDto, SiteFormDto, SiteRowDto, TodayStatusDto,
 };
@@ -155,7 +156,13 @@ pub fn seconds_left(expires_at_ms: i64, now_ms: i64) -> u32 {
     u32::try_from((ms + 999) / 1000).unwrap_or(u32::MAX)
 }
 
+/// The server refused a state-changing call because an admin is looking along (view-only).
+pub fn is_view_only(error: &ServerFnError) -> bool {
+    matches!(error, ServerFnError::ServerError { message, code: 403, .. } if message == VIEW_ONLY)
+}
+
 /// 401 and 403 mean the session is gone or lacks the role: send the person to sign in again.
+/// Not the view-only refusal: the session is fine, the call is just not allowed while looking along.
 pub fn is_auth_error(error: &ServerFnError) -> bool {
     matches!(
         error,
@@ -163,7 +170,7 @@ pub fn is_auth_error(error: &ServerFnError) -> bool {
             code: 401 | 403,
             ..
         }
-    )
+    ) && !is_view_only(error)
 }
 
 #[cfg(test)]
@@ -381,6 +388,19 @@ mod tests {
             code,
             details: None,
         }
+    }
+
+    #[test]
+    fn view_only_is_a_403_that_is_not_an_auth_error() {
+        let view_only = ServerFnError::ServerError {
+            message: VIEW_ONLY.to_string(),
+            code: 403,
+            details: None,
+        };
+        assert!(is_view_only(&view_only));
+        assert!(!is_auth_error(&view_only));
+        assert!(!is_view_only(&server_error(403)));
+        assert!(is_auth_error(&server_error(403)));
     }
 
     #[test]
