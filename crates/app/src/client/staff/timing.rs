@@ -1,5 +1,6 @@
-//! Clock, date label and sleep for the staff pages. Browser-only; inert on the server, where effects
-//! never run.
+//! Clock, date label and sleep for the staff pages and the message cards of the employee screens:
+//! every time is shown in the organisation time zone. Browser-only; inert on the server, where
+//! effects never run.
 
 /// Milliseconds since the unix epoch, from the browser clock.
 #[cfg(feature = "web")]
@@ -50,8 +51,8 @@ pub fn today_label() -> String {
     String::new()
 }
 
-// The organisation time zone (IANA name). The staff pages show and take every time in it; set
-// once the staff context is loaded.
+// The organisation time zone (IANA name). The staff pages and the employee message cards show
+// every time in it; set once the staff context or the signed-in person is loaded.
 #[cfg(feature = "web")]
 thread_local! {
     static ORG_ZONE: std::cell::RefCell<String> =
@@ -141,7 +142,7 @@ fn zone_offset_at(ms: i64) -> i32 {
 /// A date from unix milliseconds as "di 19 nov", in the organisation time zone.
 #[cfg(feature = "web")]
 pub fn date_label(ms: i64) -> String {
-    super::hours_fmt::day_label(super::tz::date_at(ms, zone_offset_at(ms)))
+    crate::client::fmt::day_label(super::tz::date_at(ms, zone_offset_at(ms)))
 }
 
 #[cfg(not(feature = "web"))]

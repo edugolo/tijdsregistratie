@@ -36,7 +36,7 @@ use super::session::{self, SessionKind, SessionUser};
 use crate::api::auth::{EnrollmentInfo, Me};
 use store::repo::person::{self, Person};
 use store::repo::role::{self, scope_from_roles};
-use store::repo::{audit, enrollment, passkey};
+use store::repo::{audit, enrollment, passkey, settings};
 
 const REGISTRATION_KEY: &str = "ceremony.registration";
 const LOGIN_KEY: &str = "ceremony.login";
@@ -125,6 +125,12 @@ async fn me_of(state: &AppState, p: &Person) -> Result<(Me, SessionKind)> {
     let roles = role::roles_of(&state.pool, p.id).await.map_err(db)?;
     let scope = scope_from_roles(p.id, &roles);
     let employee_site_ids = role::employee_sites(&state.pool, p.id).await.map_err(db)?;
+    let timezone = settings::get_settings(&state.pool)
+        .await
+        .map_err(db)?
+        .timezone
+        .name()
+        .to_string();
     let is_staff = scope.is_some();
     let me = Me {
         person_id: p.id,
@@ -132,6 +138,7 @@ async fn me_of(state: &AppState, p: &Person) -> Result<(Me, SessionKind)> {
         is_staff,
         is_admin: scope.is_some_and(|s| s.is_admin()),
         employee_site_ids,
+        timezone,
     };
     let kind = if is_staff {
         SessionKind::Staff
@@ -702,6 +709,8 @@ mod tests {
         assert_eq!(me.person_id, p.id);
         assert_eq!(me.first_name, "Jan");
         assert!(!me.is_staff && !me.is_admin);
+        // The employee screens show their times in the organisation time zone.
+        assert_eq!(me.timezone, "Europe/Brussels");
         assert_eq!(
             session::get_user(&session).await.unwrap().unwrap().kind,
             SessionKind::Employee

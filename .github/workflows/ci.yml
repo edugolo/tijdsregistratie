@@ -1,0 +1,112 @@
+# Gates for every pull request and every push to main: formatting, lints, unit and database tests,
+# and the browser tests. The release workflow calls this one before it builds an image.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Keep in step with RUST_VERSION in deploy/Dockerfile.
+  RUST_TOOLCHAIN: "1.100"
+  DX_VERSION: "0.7.10"
+  # Throwaway PostgreSQL service of this job only; not a secret.
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
+jobs:
+  gates:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: gates
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (server)
+        run: cargo clippy -p app --all-targets --features server -- -D warnings
+      - name: tests (workspace)
+        run: cargo test --workspace
+      - name: tests (server, with database)
+        run: cargo test -p app --features server
+
+  e2e:
+    name: browser tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # Chrome ships with the runner image; Playwright's own browser download is not used.
+      E2E_CHROMIUM: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: e2e
+      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
+      - name: Install the Dioxus CLI
+        run: cargo binstall --no-confirm --locked "dioxus-cli@${DX_VERSION}"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - name: Install test dependencies
+        working-directory: tests/e2e
+        run: npm ci
+      - name: Run the browser tests
+        working-directory: tests/e2e
+        run: npx playwright test
+      - name: Keep screenshots and traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-artifacts
+          path: tests/e2e/artifacts
+          retention-days: 14
+          if-no-files-found: ignore

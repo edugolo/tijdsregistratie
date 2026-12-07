@@ -89,17 +89,32 @@ async function enrollEmployee(
   await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
   await page.getByLabel('Naam', { exact: true }).fill(fullName);
   await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
-  const personRow = row(page, fullName);
-  await expect(personRow).toBeVisible();
+  await expect(row(page, fullName)).toBeVisible();
+  return linkDeviceAndEnroll(browser, fullName, geolocation, true);
+}
+
+/** Links a phone for a person who exists, through the QR link, and walks the employee onboarding.
+ *  `takeShots` takes the screenshots of the very first enrollment. */
+async function linkDeviceAndEnroll(
+  browser: Browser,
+  fullName: string,
+  geolocation: { latitude: number; longitude: number; accuracy: number } | undefined,
+  takeShots: boolean,
+): Promise<Device> {
+  const page = admin.page;
   // The row opens the detail panel, which holds "Toestel koppelen".
-  await personRow.getByRole('button').click();
+  await row(page, fullName).getByRole('button').click();
   await page.getByRole('button', { name: 'Toestel koppelen' }).click();
 
+  // Step-up: confirm with the passkey before the code is made, unless an earlier check is still fresh.
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
   const qr = page.getByRole('img', { name: 'QR-code om het toestel te koppelen' });
+  await expect(qr.or(confirm)).toBeVisible();
+  if (await confirm.isVisible()) await confirm.click();
   await expect(qr).toBeVisible();
   qrFits.push(await qrFitsContainer(qr));
   const link = await readQrLink(qr);
-  if (fullName === 'Fatima Test') await shot(page, '02-admin-enroll-qr');
+  if (takeShots) await shot(page, '02-admin-enroll-qr');
 
   // Employee phone: no geolocation permission yet, so the explanation screen is shown.
   const phone = await newDevice(browser, { mobile: true });
@@ -108,12 +123,12 @@ async function enrollEmployee(
   await expect(phone.page.getByRole('heading', { name: `Welkom ${first}` })).toBeVisible({
     timeout: EMPLOYEE_PAGE_TIMEOUT,
   });
-  if (fullName === 'Fatima Test') await shot(phone.page, '03-employee-welcome');
+  if (takeShots) await shot(phone.page, '03-employee-welcome');
   await phone.page.getByRole('button', { name: 'Verder' }).click();
   await expect(phone.page.getByRole('heading', { name: 'Maak je sleutel aan' })).toBeVisible();
   await phone.page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
   await expect(phone.page.getByRole('heading', { name: 'Waarom je locatie?' })).toBeVisible();
-  if (fullName === 'Fatima Test') await shot(phone.page, '04-employee-location-explain');
+  if (takeShots) await shot(phone.page, '04-employee-location-explain');
 
   if (geolocation) {
     await phone.context.grantPermissions(['geolocation'], { origin: origin() });
@@ -227,6 +242,33 @@ test('3. employee in the zone: one START event, then STOP gives the day summary'
   await expect(row(admin.page, 'Fatima Test')).toHaveCount(0);
 });
 
+test('3b. employee opens Mijn uren and sees today\'s start and stop', async () => {
+  const { page } = fatima;
+  // The day summary of scenario 3 is still showing; the link sits below everything else.
+  await page.getByRole('link', { name: 'Mijn uren' }).click();
+  await expect(page).toHaveURL(/\/mijn-uren$/);
+  await expect(page.getByRole('heading', { name: 'Mijn uren', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Deze week' })).toBeVisible();
+  // One row for today, with the start and the stop of scenario 3.
+  await expect(page.getByRole('listitem')).toHaveCount(1);
+  await expect(page.getByRole('listitem').filter({ hasText: /\d{2}:\d{2} – \d{2}:\d{2}/ })).toBeVisible();
+  await expect(page.getByText(/^Gewerkt .* · contract .* · verschil .* \(tot vandaag\)$/)).toBeVisible();
+  // The buttons stay reachable (aria-disabled, not disabled); there is no week after this one.
+  await expect(page.getByRole('button', { name: 'Week erna' })).toHaveAttribute('aria-disabled', 'true');
+  await shot(page, '08b-employee-my-hours');
+  // The three weeks before can be opened one by one; the focus moves to the week title.
+  await page.getByRole('button', { name: 'Week ervoor' }).click();
+  const lastWeek = page.getByRole('heading', { name: 'Vorige week', exact: true });
+  await expect(lastWeek).toBeVisible();
+  await expect(lastWeek).toBeFocused();
+  await expect(page.getByText('Geen uren in deze week.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Week erna' })).toHaveAttribute('aria-disabled', 'false');
+  // "Terug" returns to the clock screen.
+  await page.getByRole('button', { name: 'Terug' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('heading', { name: /Gestopt om|Goeiemorgen/ })).toBeVisible();
+});
+
 test('4. employee out of the zone: start is kept and flagged', async ({ browser }) => {
   const jonas = await enrollEmployee(browser, 'Jonas Test', FAR_AWAY);
   early.push(jonas);
@@ -332,6 +374,31 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
   await expect(page.getByRole('heading', { name: /School bewerken/ })).toHaveCount(0);
 });
 
+test('7b2. a school added in Instellingen can be chosen for a new person without reloading', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
+  await page.getByRole('button', { name: 'School toevoegen' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Derde School');
+  await page.getByLabel('Adres').fill('Voorbeeldlaan 3');
+  await page.getByLabel('Breedtegraad').fill('50,87');
+  await page.getByLabel('Lengtegraad').fill('4.37');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(row(page, 'Derde School')).toBeVisible();
+
+  // Navigate inside the app, as a person would: no page reload.
+  await page.getByRole('link', { name: 'Mensen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Mensen', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
+  const school = page.getByLabel('School', { exact: true });
+  await expect(school.locator('option', { hasText: 'Derde School' })).toHaveCount(1);
+
+  await page.getByLabel('Naam', { exact: true }).fill('Ruben Derde');
+  await school.selectOption({ label: 'Derde School' });
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await expect(row(page, 'Ruben Derde')).toContainText('Derde School');
+});
+
 test('7c. admin adds an HR person (personeelsdienst) without a school', async () => {
   const { page } = admin;
   await openPeople(page);
@@ -361,6 +428,107 @@ test('7c. admin adds an HR person (personeelsdienst) without a school', async ()
   // An admin who is also manager of a school shows "Beheerder" only, not the school.
   await row(page, 'Beheerder Test').getByRole('button').click();
   await expect(panel.locator('header p')).toHaveText('Beheerder');
+});
+
+/**
+ * The employee page "returns to the foreground": the app asks for its unread messages again.
+ * Returns the texts of that answer, so the caller asserts on what the reload brought.
+ */
+async function returnToForeground(page: Page): Promise<string[]> {
+  // Earlier inbox loads (of the page itself, or of a clock action) must have finished, or one of
+  // their answers could be mistaken for the one the foreground triggers.
+  await page.waitForLoadState('networkidle');
+  const [response] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/messages/inbox')),
+    page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))),
+  ]);
+  const inbox = (await response.json()) as { body: string }[];
+  return inbox.map((m) => m.body);
+}
+
+/** Whether the URL query holds `view=berichten`, anywhere in it. */
+const MESSAGES_VIEW = /[?&]view=berichten(&|$)/;
+/** Whether the URL query holds a person to write to (`to=<uuid>`). */
+const PERSON_CHOSEN = /[?&]to=[0-9a-f-]{36}(&|$)/;
+
+test('7c2. internal messages: the admin writes to a school and to Fatima, she reads one, a withdrawn one never shows', async ({
+  browser,
+}) => {
+  const { page } = admin;
+  // Fatima's device was revoked in test 7: she links a new phone.
+  early.push(fatima);
+  fatima = await linkDeviceAndEnroll(browser, 'Fatima Test', AT_SCHOOL, false);
+  await expect(fatima.page.getByRole('button', { name: 'Start je dag' })).toBeVisible();
+
+  await openPeople(page);
+  await page.getByRole('link', { name: 'Berichten', exact: true }).click();
+  await expect(page).toHaveURL(MESSAGES_VIEW);
+  await expect(page.getByRole('heading', { name: 'Nieuw bericht' })).toBeVisible();
+  await expect(page.getByText('Je hebt nog geen berichten verstuurd.')).toBeVisible();
+  // The admin may write to everyone; a manager never gets that choice.
+  await expect(page.locator('label.st-seg', { hasText: 'Iedereen' })).toBeVisible();
+
+  // Sending nothing shows everything that is missing.
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByText('Kies een persoon.')).toBeVisible();
+  await expect(page.getByText('Schrijf een bericht.')).toBeVisible();
+
+  // To the whole school.
+  await page.locator('label.st-seg', { hasText: 'Een school' }).click();
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByText('Kies een school.')).toBeVisible();
+  await page.getByLabel('School', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
+  const body = 'Morgen is de speelpleinwerking om 9 uur.';
+  await page.getByLabel('Bericht', { exact: true }).fill(body);
+  await expect(page.getByText(`${body.length} / 1000`)).toBeVisible();
+  await shot(page, '31-admin-messages-compose');
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Verstuurd.' })).toBeVisible();
+  await expect(page.getByLabel('Bericht', { exact: true })).toHaveValue('');
+  const school = page.locator('li.st-sent').filter({ hasText: 'Aan Basisschool Voorbeeld' });
+  await expect(school).toContainText('Beheerder Test, ');
+  await expect(school).toContainText(/0 van \d+ gelezen/);
+
+  // Fatima comes back to the app: that reload brings the card, and "Gelezen" removes it for good.
+  expect(await returnToForeground(fatima.page)).toContain(body);
+  const card = fatima.page.getByRole('note').filter({ hasText: body });
+  await expect(card).toContainText('Beheerder, ');
+  await shot(fatima.page, '32-employee-message');
+  await card.getByRole('button', { name: /Gelezen/ }).click();
+  await expect(card).toHaveCount(0);
+  expect(await returnToForeground(fatima.page)).not.toContain(body);
+  await expect(card).toHaveCount(0);
+
+  await openPeople(page);
+  await page.getByRole('link', { name: 'Berichten', exact: true }).click();
+  await expect(school).toContainText(/1 van \d+ gelezen/);
+
+  // From the person panel: "Bericht sturen" opens this view with Fatima chosen.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await page.getByRole('link', { name: 'Bericht sturen', exact: true }).click();
+  await expect(page).toHaveURL(MESSAGES_VIEW);
+  await expect(page).toHaveURL(PERSON_CHOSEN);
+  await expect(page.locator('label.st-seg.st-seg-on')).toHaveText('Eén persoon');
+  await expect(page.getByText('Fatima Test', { exact: true })).toBeVisible();
+  const second = 'Vergeet je badge niet.';
+  await page.getByLabel('Bericht', { exact: true }).fill(second);
+  await page.getByRole('button', { name: 'Versturen', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Verstuurd.' })).toBeVisible();
+  const toFatima = page.locator('li.st-sent').filter({ hasText: 'Aan Fatima Test' });
+  await expect(toFatima).toContainText('0 van 1 gelezen');
+
+  // Withdrawn before she looks: it never shows for her, not even in her inbox.
+  await toFatima.getByRole('button', { name: 'Intrekken', exact: true }).click();
+  await toFatima.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(toFatima).toContainText('Ingetrokken op ');
+  await expect(toFatima.getByRole('button', { name: 'Intrekken', exact: true })).toHaveCount(0);
+  await shot(page, '33-admin-messages-sent');
+  expect(await returnToForeground(fatima.page)).not.toContain(second);
+  await expect(fatima.page.getByText(second)).toHaveCount(0);
+  const inbox = await fatima.page.request.get(origin() + '/api/messages/inbox');
+  expect(((await inbox.json()) as { body: string }[]).map((m) => m.body)).not.toContain(second);
+  expect(cspViolations(fatima)).toEqual([]);
 });
 
 test('7d. admin links a second device in Mijn toestellen, both sign in, then one is revoked', async ({
@@ -449,6 +617,20 @@ async function nowClock(page: Page): Promise<string> {
   );
 }
 
+/** Hours and minutes of a unix timestamp in the organisation time zone, as the Uren pages show them. */
+async function clockLabel(page: Page, ms: number): Promise<string> {
+  return page.evaluate(
+    (at) =>
+      new Intl.DateTimeFormat('en-GB', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+        timeZone: 'Europe/Brussels',
+      }).format(new Date(at)),
+    ms,
+  );
+}
+
 test('7e. admin follows up the hours: correct a day, validate the period, a correction is refused, reopen', async () => {
   const { page } = admin;
   await page.goto('/beheer/uren');
@@ -508,6 +690,22 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   ]);
   const day = await dayResponse.json();
   await expect(panel.getByRole('button', { name: 'Tijd aanpassen' }).first()).toBeVisible();
+
+  // A replacement says what it replaced: the original time in the history, and struck through
+  // next to the effective time. The start of the day is the first "Tijd aanpassen". Five minutes
+  // earlier never leaves the day and stays before the stop.
+  const started = Number(day.effective[0].at);
+  const was = await clockLabel(page, started);
+  const becomes = await clockLabel(page, started - 5 * 60_000);
+  await panel.getByRole('button', { name: 'Tijd aanpassen' }).first().click();
+  await panel.getByLabel('Tijdstip').fill(becomes);
+  await panel.getByLabel('Reden').fill('Te laat geklokt');
+  await panel.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(panel.getByText(`Gestart: ${was} aangepast naar ${becomes}`)).toBeVisible();
+  // Scoped to the corrected row: a second moved event has its own struck-through time.
+  const correctedRow = panel.locator('li.st-event').filter({ hasText: `(was ${was})` });
+  await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
+  await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
   await expect(bar.getByText('1 dag niet op school')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
@@ -547,7 +745,7 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await panel.getByRole('button', { name: 'Sluiten' }).click();
 });
 
-test('7f. admin sets contract, payroll number and cost centre', async () => {
+test('7f. admin sets a contract type, contract, payroll number and cost centre', async () => {
   const { page } = admin;
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
@@ -591,6 +789,53 @@ test('7f. admin sets contract, payroll number and cost centre', async () => {
   await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
   await page.getByRole('button', { name: 'Bewerken: Basisschool Voorbeeld' }).click();
   await expect(page.getByLabel('Kostenplaats')).toHaveValue('KP-1');
+
+  // Contract types are made under Instellingen, then chosen per person in the panel.
+  await page.getByRole('button', { name: 'Contracttypes', exact: true }).click();
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await page.getByLabel('Code', { exact: true }).fill('met spatie');
+  await page.getByLabel('Naam', { exact: true }).fill('Contractueel');
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(
+    page.getByText('Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens, die begint met een letter of cijfer.'),
+  ).toBeVisible();
+  await page.getByLabel('Code', { exact: true }).fill('contractueel');
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  const type = page.getByRole('listitem').filter({ hasText: 'Contractueel' });
+  await expect(type).toContainText('contractueel');
+  await expect(type).toContainText('Actief');
+  await shot(page, '23b-admin-contract-types');
+
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await panel.getByLabel('Soort contract').selectOption({ label: 'Contractueel' });
+  await expect(panel.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  // The chosen type is still selected after the panel is reopened.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
+    'Contractueel',
+  );
+  // Changing it back saves too, in the same open panel: the select follows the saved type, not
+  // its own last pick. The status of the first save stays until the second choice is picked, so
+  // the second save is awaited on its response before the status is checked again.
+  const typeSelect = panel.getByLabel('Soort contract');
+  const saved = panel.getByRole('status').filter({ hasText: 'Opgeslagen' });
+  await typeSelect.selectOption({ label: 'Geen' });
+  await expect(saved).toBeVisible();
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/hours/contract-type/person')),
+    typeSelect.selectOption({ label: 'Contractueel' }),
+  ]);
+  await expect(saved).toBeVisible();
+  // The select is off while a choice is saved and back on once the second save is done.
+  await expect(typeSelect).toBeEnabled();
+  // The reopened panel shows the type changed back.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await expect(panel.getByLabel('Soort contract').locator('option:checked')).toHaveText(
+    'Contractueel',
+  );
 });
 
 /** Yesterday in the organisation time zone as `<input type="date">` writes it. */
@@ -668,7 +913,7 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
 
   const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
   expect(file.suggestedFilename()).toMatch(/^[^/\\]+\.(csv|xlsx)$/);
-  await expect(page.getByText(/Bestand gemaakt · controlegetal [0-9a-f]{12}$/)).toBeVisible();
+  await expect(page.getByText(/gedownload · \d+ rij(en)? · controlegetal [0-9a-f]{12}$/)).toBeVisible();
   await shot(page, '26-admin-export-done');
 
   // The history lists the export; checking it again gives the same checksum.
@@ -771,6 +1016,60 @@ test('7i. admin makes an API key, sees it once, uses it and revokes it', async (
   page.off('request', onRequest);
   expect(external, 'requests to other origins').toEqual([]);
   await shot(page, '30-api-docs');
+});
+
+test('7j. admin sets "Geen start na" to a time that has passed: an employee with contract time who did not start gets "Geen start"', async ({
+  browser,
+}) => {
+  const { page } = admin;
+  const noor = await enrollEmployee(browser, 'Noor Test', undefined);
+  early.push(noor);
+
+  // Contract time on today's weekday: only then a missing start counts.
+  await openPeople(page);
+  await row(page, 'Noor Test').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  const weekday = await page.evaluate(() =>
+    ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(
+      new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Brussels', weekday: 'short' }).format(new Date()),
+    ),
+  );
+  await panel.locator(`#contract-day-${weekday}`).fill('7:36');
+  await panel.getByRole('button', { name: 'Contract opslaan' }).click();
+  await expect(panel.getByText('Opgeslagen')).toBeVisible();
+
+  const openSignals = async () => {
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Organisatie', exact: true }).click();
+    return page.locator('section.st-signals');
+  };
+  let signals = await openSignals();
+  try {
+    await expect(signals.getByLabel('Geen start na', { exact: true })).toHaveValue('10:00');
+    await signals.getByLabel('Niet gestopt na', { exact: true }).fill('abc');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    // The message sits next to the field it is about and names the format.
+    await expect(signals.locator('#signal-stop-after-error')).toHaveText(
+      'Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.',
+    );
+    // "00:00" has passed at any moment of the day.
+    await signals.getByLabel('Geen start na', { exact: true }).fill('00:00');
+    await signals.getByLabel('Niet gestopt na', { exact: true }).fill('12:00');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+
+    await openToday(page);
+    await expect(row(page, 'Noor Test').getByText('Geen start sinds 00:00')).toBeVisible();
+    // The tab of "Vandaag" carries the number of signals, also for screen readers.
+    await expect(page.getByRole('link', { name: /^Vandaag, \d+ signa(al|len)$/ })).toBeVisible();
+    await shot(page, '31-admin-today-missing-start');
+  } finally {
+    // Back to the default, so nothing else is affected.
+    signals = await openSignals();
+    await signals.getByLabel('Geen start na', { exact: true }).fill('10:00');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  }
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {

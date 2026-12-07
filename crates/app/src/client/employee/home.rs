@@ -1,27 +1,40 @@
 //! `/`: E4 start, E5 working, E6 warning, E7 day summary.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
 use domain::EventKind;
 use uuid::Uuid;
 
-use super::env;
 use super::logic::{
-    Aftermath, Destination, ZoneNotice, after_accepted, after_zone_ok, destination_for,
-    elapsed_minutes, local_text, refusal_needs_message, server_message,
+    Aftermath, Cards, Destination, InstallHint, ZoneNotice, after_accepted, after_zone_ok,
+    card_after_read, destination_for, elapsed_minutes, install_hint, install_offer, local_text,
+    message_cards, refusal_needs_message, server_message,
 };
-use super::{go, use_org_name};
+use super::{InstallState, env, go, use_install_state, use_org_name};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
+use crate::api::messages::{InboxMessageDto, mark_messages_read, my_unread_messages};
 use crate::client::Route;
-use crate::client::components::StaffLinkVisible;
-use crate::client::screens::employee::{
-    Home, LoadFailed, Loading, NoteState, OutOfZone, Stopped, Working,
+use crate::client::components::{
+    StaffLinkVisible, install_hint_dismissed_at, store_install_hint_dismissed,
 };
+use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::screens::employee::{
+    Home, IosInstall, LoadFailed, Loading, Message, MessageList, NoteState, OutOfZone, Stopped,
+    Working, read_button_id,
+};
+use crate::client::staff::timing::{date_label, set_org_timezone, time_label};
+use i18n_embed_fl::fl;
 
 const TICK_MS: u32 = 30_000;
 const FIX_TIMEOUT_MS: u32 = 10_000;
 const VIBRATE_MS: u32 = 30;
+/// Where focus goes after the install hint closes or the last message card went away: the START
+/// or STOP button, or on the day summary the heading, since there is no button there.
+const MAIN_ACTION: &str = ".main-action";
+const SCREEN_TITLE: &str = ".screen-title";
 
 /// `/`: needs a session; sends everyone else to where they belong.
 #[component]
@@ -100,6 +113,64 @@ impl Phase {
     }
 }
 
+/// The unread messages of the day screens. Only the newest load may write them: a slow answer
+/// must not bring back a card that was marked read meanwhile.
+#[derive(Clone, Copy)]
+struct Inbox {
+    list: Signal<Vec<InboxMessageDto>>,
+    loads: Signal<u32>,
+}
+
+impl Inbox {
+    /// Loads again. Messages never hold up the clock screen: a failed load changes nothing.
+    async fn load(mut self) {
+        self.loads += 1;
+        let ticket = *self.loads.peek();
+        if let Ok(list) = my_unread_messages().await
+            && *self.loads.peek() == ticket
+        {
+            self.list.set(list);
+        }
+    }
+
+    /// Marks one message read. Its card goes away once the server confirmed. On success returns
+    /// the unread messages in their order as they were at that moment, the read one still among
+    /// them: the caller decides where the focus goes from the list as it is then, not as it was
+    /// at the tap. `None` when it failed, so the card stays and says so.
+    async fn read(mut self, id: Uuid) -> Option<Vec<Uuid>> {
+        if mark_messages_read(vec![id]).await.is_err() {
+            return None;
+        }
+        // Bumps the load ticket too: an inbox answer from before this confirmation must not
+        // bring the card back.
+        self.loads += 1;
+        let unread: Vec<Uuid> = self.list.peek().iter().map(|m| m.id).collect();
+        self.list.write().retain(|m| m.id != id);
+        Some(unread)
+    }
+}
+
+/// The card of an unread message: who wrote it and when, in the organisation time zone.
+fn card(m: &InboxMessageDto) -> Message {
+    Message {
+        id: m.id,
+        from: m.author_first_name.clone(),
+        at: fl!(
+            LANGUAGE_LOADER,
+            "msg-from-at",
+            name = m.author_first_name.as_str(),
+            date = date_label(m.created_at),
+            time = time_label(m.created_at)
+        ),
+        text: m.body.clone(),
+    }
+}
+
+/// Which message cards the day screens show now.
+fn cards(inbox: &Inbox) -> Cards<InboxMessageDto> {
+    message_cards(&inbox.list.read())
+}
+
 /// Reloads the own day. Returns false when that failed.
 async fn load(mut today: Signal<Option<TodayDto>>) -> bool {
     match my_today().await {
@@ -151,14 +222,70 @@ fn Clocking(me: Me) -> Element {
     let today = use_signal(|| None::<TodayDto>);
     let mut phase = use_signal(|| Phase::Loading);
     let mut now = use_signal(Utc::now);
+    // The install hint (E4, E7) is for a browser that is not the installed app. The device
+    // facts do not change while the page is open; whether the app is installed can.
+    let InstallState {
+        standalone,
+        mut can_prompt,
+    } = use_install_state();
+    let ios_safari = use_hook(env::is_ios_safari);
+    let mut dismissed_at = use_signal(install_hint_dismissed_at);
+    let mut ios_steps = use_signal(|| false);
+    // Counts the times the hint closed, to move focus after the DOM has changed.
+    let mut hint_closed = use_signal(|| 0u32);
+
+    // The hint's button, decided again at tap time: the browser's install dialog while one is
+    // waiting, else the iPhone steps on iOS Safari; Android and desktop browsers, where the
+    // prompt gets used up, get nothing rather than the iPhone steps.
+    let install =
+        move |_| match install_offer(env::is_standalone(), env::can_prompt_install(), ios_safari) {
+            Some(InstallHint::Prompt) => {
+                spawn(async move {
+                    env::prompt_install().await;
+                    can_prompt.set(env::can_prompt_install());
+                });
+            }
+            Some(InstallHint::IosSteps) => ios_steps.set(true),
+            None => {}
+        };
+    let install_later = move |_| {
+        let at = Utc::now().timestamp();
+        store_install_hint_dismissed(at);
+        dismissed_at.set(Some(at));
+        hint_closed += 1;
+    };
+
+    let inbox = Inbox {
+        list: use_signal(Vec::new),
+        loads: use_signal(|| 0u32),
+    };
+    // Per message, so finishing one card's "Gelezen" never enables or clears another's.
+    let mut reading = use_signal(HashSet::<Uuid>::new);
+    let mut read_failed = use_signal(HashSet::<Uuid>::new);
+    // Where focus goes after a message card went away, and how often it moved: the effect runs
+    // once that DOM change is applied. It moves the focus only when it went with the card, i.e.
+    // nothing has it now; the person may have moved on to something else meanwhile.
+    let mut focus_moves = use_signal(|| 0u32);
+    let mut focus_target = use_signal(String::new);
+    use_effect(move || {
+        if focus_moves() > 0 && env::focus_is_lost() {
+            env::focus(&focus_target.read());
+        }
+    });
+    // The message cards show their times in the organisation time zone, like the staff pages.
+    let timezone = me.timezone.clone();
+    use_effect(move || set_org_timezone(&timezone));
 
     let reload = move || {
+        let inbox = inbox;
         spawn(async move {
             phase.set(if load(today).await {
                 Phase::idle()
             } else {
                 Phase::LoadFailed
             });
+            // Only now: messages never delay the day state.
+            inbox.load().await;
         });
     };
 
@@ -172,6 +299,28 @@ fn Clocking(me: Me) -> Element {
         });
     });
 
+    // After "Niet nu", and after "Klaar" on the iPhone steps, focus moves on from the button
+    // that disappeared: to START, or on the day summary to the heading. The effect runs once the
+    // DOM change is applied.
+    use_effect(move || {
+        if hint_closed() > 0 {
+            let target = if matches!(*phase.peek(), Phase::Summary { .. }) {
+                SCREEN_TITLE
+            } else {
+                MAIN_ACTION
+            };
+            env::focus(target);
+        }
+    });
+
+    // Back from the background: a manager may have sent something meanwhile. The first run only
+    // subscribes; the day load brings the first messages.
+    use_effect(move || {
+        if env::foreground() > 0 && today.peek().is_some() {
+            spawn(async move { inbox.load().await });
+        }
+    });
+
     let mut tap = move |kind: EventKind| {
         if matches!(phase(), Phase::Ready { busy: true, .. }) {
             return;
@@ -181,6 +330,36 @@ fn Clocking(me: Me) -> Element {
             let fix = env::current_fix(FIX_TIMEOUT_MS).await;
             let result = clock(kind, fix, Some(Utc::now())).await;
             phase.set(settle(kind, result, today).await);
+            // After every registration, so a message that came in while working shows.
+            inbox.load().await;
+        });
+    };
+
+    let mut read = move |id: Uuid| {
+        // A second tap on a "Gelezen" that is already on its way does nothing.
+        if reading.peek().contains(&id) {
+            return;
+        }
+        reading.write().insert(id);
+        read_failed.write().remove(&id);
+        spawn(async move {
+            // Decided once the server confirmed, from the cards as they are then (another one
+            // may have been read or arrived meanwhile): the card that takes its place gets the
+            // focus, else the card before it, else the main action (the heading on the day
+            // summary).
+            if let Some(unread) = inbox.read(id).await {
+                let on_summary = matches!(*phase.peek(), Phase::Summary { .. });
+                let target = match card_after_read(&unread, id) {
+                    Some(next) => format!("#{}", read_button_id(next)),
+                    None if on_summary => SCREEN_TITLE.to_string(),
+                    None => MAIN_ACTION.to_string(),
+                };
+                focus_target.set(target);
+                focus_moves += 1;
+            } else {
+                read_failed.write().insert(id);
+            }
+            reading.write().remove(&id);
         });
     };
 
@@ -195,6 +374,17 @@ fn Clocking(me: Me) -> Element {
         });
     };
 
+    let shown = cards(&inbox);
+    let messages = rsx! {
+        MessageList {
+            messages: shown.shown.iter().map(card).collect(),
+            more: shown.more,
+            reading: reading(),
+            failed: read_failed(),
+            on_read: EventHandler::new(move |id: Uuid| read(id)),
+        }
+    };
+
     let person_name = me.first_name;
     let Some(day) = today.read().clone() else {
         return match phase() {
@@ -202,6 +392,27 @@ fn Clocking(me: Me) -> Element {
             _ => rsx! { Loading { org_name } },
         };
     };
+
+    // "Toon hoe" on the install hint (iOS Safari): the steps over the current screen, then back.
+    if ios_steps() {
+        return rsx! {
+            IosInstall {
+                org_name,
+                on_done: move |_| {
+                    ios_steps.set(false);
+                    hint_closed += 1;
+                },
+            }
+        };
+    }
+
+    let hint = install_hint(
+        standalone(),
+        can_prompt(),
+        ios_safari,
+        dismissed_at(),
+        now().timestamp(),
+    );
 
     match phase() {
         Phase::Loading | Phase::LoadFailed => rsx! { Loading { org_name } },
@@ -231,6 +442,10 @@ fn Clocking(me: Me) -> Element {
                 stopped: local_text(stopped),
                 break_minutes: day.break_minutes,
                 worked_minutes: day.worked_minutes,
+                messages,
+                install_hint: hint,
+                on_install: install,
+                on_install_later: install_later,
             }
         },
         Phase::Ready {
@@ -243,10 +458,14 @@ fn Clocking(me: Me) -> Element {
                     org_name,
                     person_name,
                     site_name: day.site_name,
-                    message: None,
+                    messages,
                     notice,
                     failed,
                     busy,
+                    // Not while a tap is being processed.
+                    install_hint: hint.filter(|_| !busy),
+                    on_install: install,
+                    on_install_later: install_later,
                     on_start: move |_| tap(EventKind::Start),
                 }
             },
@@ -258,6 +477,7 @@ fn Clocking(me: Me) -> Element {
                     elapsed_minutes: day.started_at.map_or(0, |s| elapsed_minutes(s, now())),
                     break_rule_minutes: day.break_rule_minutes,
                     break_after_minutes: day.break_after_minutes,
+                    messages,
                     notice,
                     failed,
                     busy,

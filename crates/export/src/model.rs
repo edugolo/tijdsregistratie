@@ -21,6 +21,8 @@ pub struct ExportRow {
     /// Payroll / contract number (e.g. the Acerta overeenkomstnummer). Must not be empty.
     pub person_key: String,
     pub person_name: String,
+    /// Code of the person's contract type; empty without one.
+    pub contract_type: String,
     pub site_code: Option<String>,
     pub date: NaiveDate,
     pub start: Option<NaiveTime>,

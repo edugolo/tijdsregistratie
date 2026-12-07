@@ -11,11 +11,11 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
-    Coverage, Issues, MAX_RANGE_DAYS, Preset, Sign, coverage, day_label, format_deviation,
-    format_duration, open_issues, parse_clock, parse_date, preset_range, range_is_valid,
-    reason_error, sign_of, validation_range,
+    Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, is_same_time, open_issues, parse_clock,
+    parse_date, preset_range, range_is_valid, reason_error, validation_range,
 };
 use super::icons::{Icon, IconKind};
+use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::matches_query;
 use super::people::Confirmable;
@@ -25,7 +25,7 @@ use crate::api::hours::{
     EffectiveEventDto, PersonHoursDto, ValidationDto, correct, day_detail, hours, period_status,
     reopen_period, validate_period,
 };
-use crate::api::staff::StaffContext;
+use crate::client::fmt::{Sign, day_label, format_deviation, format_duration, sign_of};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -60,7 +60,7 @@ struct Focus {
 /// `/beheer/uren`: the overview, and for HR and admins the export next to it.
 #[component]
 pub fn StaffHoursPage() -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let can_export = ctx.can_view_all_sites();
     let mut tab = use_signal(|| HoursTab::Overview);
     let mut focus = use_signal(|| None::<Focus>);
@@ -108,7 +108,7 @@ pub fn StaffHoursPage() -> Element {
 /// The period, the validation bar of a school and the hours of each person.
 #[component]
 fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let today = use_hook(today_date);
     // From the export the stretch of a problem opens, cut to what the overview shows.
     let focused = focus.map(|f| {
@@ -489,6 +489,12 @@ fn DayRow(
                             {fl!(LANGUAGE_LOADER, "hours-flag-missing-stop")}
                         }
                     }
+                    if flags.missing_start {
+                        span { class: "st-chip st-chip-error",
+                            Icon { kind: IconKind::Alert, size: 14 }
+                            {fl!(LANGUAGE_LOADER, "signal-flag-missing-start")}
+                        }
+                    }
                     if flags.corrected {
                         span { class: "st-chip st-chip-neutral",
                             Icon { kind: IconKind::Pencil, size: 14 }
@@ -514,6 +520,13 @@ fn issues_text(issues: Issues) -> Vec<String> {
             LANGUAGE_LOADER,
             "hours-issue-missing-stop",
             count = issues.missing_stop
+        ));
+    }
+    if issues.missing_start > 0 {
+        parts.push(fl!(
+            LANGUAGE_LOADER,
+            "signal-issue-missing-start",
+            count = issues.missing_start
         ));
     }
     if issues.out_of_zone > 0 {
@@ -712,12 +725,21 @@ enum Action {
 fn correction_text(c: &CorrectionDto) -> String {
     let kind = kind_label(c.event_kind);
     match c.change {
-        CorrectionKindDto::Replace => fl!(
-            LANGUAGE_LOADER,
-            "hours-corr-replace",
-            kind = kind,
-            time = time_label(c.at)
-        ),
+        CorrectionKindDto::Replace => match c.previous_at {
+            Some(from) => fl!(
+                LANGUAGE_LOADER,
+                "hours-corr-replace",
+                kind = kind,
+                from = time_label(from),
+                time = time_label(c.at)
+            ),
+            None => fl!(
+                LANGUAGE_LOADER,
+                "hours-corr-replace-unknown",
+                kind = kind,
+                time = time_label(c.at)
+            ),
+        },
         CorrectionKindDto::Add => fl!(
             LANGUAGE_LOADER,
             "hours-corr-add",
@@ -942,7 +964,14 @@ fn EffectiveRow(
     rsx! {
         li { class: "st-event st-event-column",
             span { class: "st-event-main",
-                strong { {time_label(event.at)} }
+                strong {
+                    {time_label(event.at)}
+                    if let Some(recorded) = event.original_at {
+                        s { class: "st-event-was",
+                            {fl!(LANGUAGE_LOADER, "hours-was", time = time_label(recorded))}
+                        }
+                    }
+                }
                 {kind_label(event.kind)}
                 if event.corrected {
                     span { class: "st-chip st-chip-neutral",
@@ -1054,6 +1083,9 @@ fn CorrectionForm(
                         Ok(_) => on_done.call(()),
                         Err(e) => match error_code(&e) {
                             Some(409) => message.set(Some(fl!(LANGUAGE_LOADER, "hours-locked"))),
+                            Some(400) if is_same_time(&e) => {
+                                message.set(Some(fl!(LANGUAGE_LOADER, "hours-err-same-time")))
+                            }
                             Some(400) => message.set(Some(fl!(LANGUAGE_LOADER, "hours-err-time"))),
                             _ => report_error(&e, message),
                         },

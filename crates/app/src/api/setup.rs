@@ -41,7 +41,16 @@ pub struct OrgSettingsInput {
     pub timezone: String,
 }
 
-/// When coordinates and clock notes were last purged. `None` while the purge never ran.
+/// A0 "Signalen": from when a missing start or stop needs attention. `missing_start_after` is a
+/// local time of day `HH:MM`; `None` switches the start signal off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalSettingsInput {
+    pub missing_start_after: Option<String>,
+    pub missing_stop_after_minutes: u32,
+}
+
+/// When coordinates, clock notes and message bodies were last purged. `None` while the purge
+/// never ran.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocationPurgeStatus {
     pub last: Option<LastLocationPurge>,
@@ -55,6 +64,8 @@ pub struct LastLocationPurge {
     pub locations: i64,
     /// Clock notes whose text was removed.
     pub notes: i64,
+    /// Messages whose text was removed.
+    pub messages: i64,
 }
 
 /// Everything the wizard collects. Sent once, at the end of step S4.
@@ -172,6 +183,26 @@ pub async fn org_settings() -> Result<OrgSettingsInput> {
     crate::server::setup::org_settings(&state.pool)
         .await
         .map_err(|e| ServerFnError::from(e).into())
+}
+
+/// A0: the signal settings. Admin only.
+#[get("/api/admin/signals")]
+pub async fn signal_settings() -> Result<SignalSettingsInput, ServerFnError> {
+    let scope = crate::server::auth::require_admin().await?;
+    let state = crate::server::app_state().await?;
+    crate::server::signals::settings(&crate::server::staff::StaffEnv::new(&state), &scope)
+        .await
+        .map_err(ServerFnError::from)
+}
+
+/// A0: saves the signal settings. Admin only; audited as `settings.updated`.
+#[post("/api/admin/signals")]
+pub async fn save_signal_settings(input: SignalSettingsInput) -> Result<(), ServerFnError> {
+    let scope = crate::server::auth::require_admin().await?;
+    let state = crate::server::app_state().await?;
+    crate::server::signals::save(&crate::server::staff::StaffEnv::new(&state), &scope, input)
+        .await
+        .map_err(ServerFnError::from)
 }
 
 /// A0: the last coordinate and clock note purge. Admin only.

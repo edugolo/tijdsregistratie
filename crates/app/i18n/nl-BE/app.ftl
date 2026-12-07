@@ -35,6 +35,11 @@ ios-step3-before = Tik op
 ios-step3-bold = Voeg toe
 ios-after = Open daarna de app via het nieuwe icoon.
 ios-done = Klaar
+install-hint-title = Zet de app op je gsm
+install-hint-body = Dan start je je dag sneller.
+install-hint-install = Installeer de app
+install-hint-ios = Toon hoe
+install-hint-later = Niet nu
 key-title = Maak je sleutel aan
 key-body = Je gebruikt je vingerafdruk of je gezicht. Een wachtwoord is niet nodig.
 key-create = Sleutel aanmaken
@@ -96,6 +101,8 @@ today-working-empty = Er is nog niemand aan het werk.
 today-view = Bekijk
 today-show-less = Minder tonen
 people-title = Mensen
+people-tabs-label = Mensen en berichten
+people-tab-overview = Overzicht
 people-search = Zoek op naam
 people-add = Persoon toevoegen
 people-add-name = Naam
@@ -187,7 +194,6 @@ today-working-title = Aan het werk ({ $count })
 people-no-device-hint = Nog geen toestel. Laat { $name } de QR-code scannen.
 enroll-countdown = Nog { $time } geldig
 enroll-for = Toestel koppelen voor { $name }
-home-message = Bericht van { $from }: { $text }
 
 # Staff screens
 more-others = { $count ->
@@ -356,6 +362,7 @@ hours-col-flags = Meldingen
 hours-flag-no-location = Geen locatie
 hours-flag-missing-stop = Niet gestopt
 hours-flag-corrected = Gecorrigeerd
+hours-was = (was { $time })
 hours-flag-validated = Gevalideerd
 hours-issue-missing-stop = { $count ->
     [one] 1 dag niet gestopt
@@ -381,7 +388,8 @@ hours-kind-start = Gestart
 hours-kind-stop = Gestopt
 hours-zone-in = Op school
 hours-zone-uncertain = Locatie onzeker
-hours-corr-replace = { $kind }: tijd aangepast naar { $time }
+hours-corr-replace = { $kind }: { $from } aangepast naar { $time }
+hours-corr-replace-unknown = { $kind }: tijd aangepast naar { $time }
 hours-corr-add = { $kind }: toegevoegd om { $time }
 hours-corr-void = { $kind } om { $time }: ongeldig gemaakt
 hours-corr-by = { $name }, { $date } om { $time }
@@ -404,6 +412,7 @@ hours-form-time = Tijdstip
 hours-form-reason = Reden
 hours-err-time-empty = Kies een tijdstip.
 hours-err-time = Dit tijdstip kan niet. Kies een tijdstip op deze dag, niet in de toekomst.
+hours-err-same-time = Dit is dezelfde tijd. Kies een andere tijd.
 hours-err-reason = Geef een reden van 3 tot 500 tekens.
 contract-title = Contract
 contract-week = Contracturen per weekdag
@@ -572,11 +581,14 @@ export-download-no-rows = Er zijn geen gevalideerde uren in deze periode.
 location-purge-last = Laatst opgeruimd op { $date } om { $time }: { $count ->
     [one] 1 locatie
     *[other] { $count } locaties
-} en { $notes ->
+}, { $notes ->
     [one] 1 toelichting
     *[other] { $notes } toelichtingen
+} en { $messages ->
+    [one] 1 bericht
+    *[other] { $messages } berichten
 }.
-location-purge-never = Locaties en toelichtingen zijn nog niet opgeruimd.
+location-purge-never = Locaties, toelichtingen en berichten zijn nog niet opgeruimd.
 
 # --- clock note ---
 clock-note-label = Wil je dit uitleggen? Dat hoeft niet.
@@ -604,3 +616,118 @@ free-text-invalid = Deze tekst bevat tekens die we niet kunnen bewaren. Typ hem 
 
 # --- free text display ---
 free-text-note-label = Uitleg:
+
+# --- internal messages: the cards on the employee day screens ---
+msg-from-at = { $name }, { $date } om { $time }
+msg-new-count = { $count ->
+    [one] Je hebt 1 nieuw bericht
+    *[other] Je hebt { $count } nieuwe berichten
+}
+msg-read = Gelezen
+msg-read-of = Gelezen: bericht van { $name }
+
+# --- internal messages: "Berichten" next to Mensen ---
+msg-view = Berichten
+msg-compose-title = Nieuw bericht
+msg-audience = Aan
+msg-to-person = Eén persoon
+msg-to-site = Een school
+msg-to-all = Iedereen
+msg-to-all-hint = Iedereen in deze organisatie krijgt dit bericht.
+msg-person-label = Persoon
+msg-person-change = Wijzigen
+msg-body-label = Bericht
+msg-char-count = { $used } / { $max }
+msg-send = Versturen
+msg-sent = Verstuurd.
+msg-err-person = Kies een persoon.
+msg-err-site = Kies een school.
+msg-pick-site = Kies een school
+msg-err-empty = Schrijf een bericht.
+msg-err-long = Je bericht is te lang.
+msg-send-person = Bericht sturen
+msg-sent-list = Verzonden berichten
+msg-sent-empty = Je hebt nog geen berichten verstuurd.
+msg-to-name = Aan { $name }
+msg-to-everyone = Aan iedereen
+msg-by = { $name }, { $date } om { $time }
+msg-read-count = { $read } van { $total } gelezen
+msg-withdraw = Intrekken
+msg-withdrawn = Ingetrokken op { $date } om { $time }
+msg-purged = Deze tekst is niet meer bewaard.
+
+# --- contract types (lastenboek 6.7) ---
+contract-type-title = Contracttypes
+contract-type-intro = Welke soorten contract komen voor in je organisatie, bijvoorbeeld contractueel, flexi-job of student? Je kiest ze daarna per persoon in het blok “Contract”. De code kan mee in een export.
+contract-type-empty = Er zijn nog geen contracttypes. Voeg er eerst een toe.
+contract-type-add = Toevoegen
+contract-type-new-title = Nieuw contracttype
+contract-type-edit-title = Contracttype bewerken
+contract-type-code = Code
+contract-type-code-placeholder = Bijv. contractueel
+contract-type-name = Naam
+contract-type-save = Opslaan
+contract-type-cancel = Annuleren
+contract-type-edit = Bewerken
+contract-type-deactivate = Uitschakelen
+contract-type-activate = Inschakelen
+contract-type-active = Actief
+contract-type-inactive = Uitgeschakeld
+contract-type-err-code = Vul een code in van hoogstens 20 letters, cijfers, underscores of koppeltekens, die begint met een letter of cijfer.
+contract-type-err-name = Vul een naam in van hoogstens 60 tekens, zonder speciale tekens.
+contract-type-err-taken = Deze code bestaat al.
+contract-type-err-load = Het lukt niet om de contracttypes te laden. Probeer het opnieuw.
+contract-type-label = Soort contract
+contract-type-none = Geen
+contract-type-inactive-option = { $name } (uitgeschakeld)
+
+# --- my hours (employee) ---
+my-hours-title = Mijn uren
+my-hours-link = Mijn uren
+my-hours-weeks-label = Weken
+my-hours-this-week = Deze week
+my-hours-last-week = Vorige week
+my-hours-earlier = Week ervoor
+my-hours-later = Week erna
+my-hours-week-range = { $from } – { $to }
+my-hours-day-times = { $start } – { $stop }
+# A day row ends in its duration, which is written apart so that it never breaks inside.
+my-hours-day-with-times = { $date } · { $times } ·
+my-hours-day-without-times = { $date } ·
+my-hours-totals = Gewerkt { $worked } · contract { $contract } · verschil { $difference }
+my-hours-so-far = (tot vandaag)
+my-hours-mark-corrected = aangepast
+my-hours-mark-no-start = geen start
+my-hours-mark-missing-stop = niet gestopt
+my-hours-mark-running = bezig
+my-hours-mark-out-of-zone = buiten de school
+my-hours-empty = Geen uren in deze week.
+my-hours-back = Terug
+
+# --- signals for missing registrations (Vandaag, Uren, Instellingen) ---
+signal-title = Signalen
+signal-intro = Vanaf wanneer krijgt een dag zonder start of zonder stop aandacht?
+signal-missing-start = Geen start sinds { $time }
+signal-missing-start-after = Geen start na
+signal-missing-start-hint = Iemand met contracturen die dan nog niet gestart is, krijgt aandacht.
+signal-missing-stop-after = Niet gestopt na
+signal-missing-stop-hint = Na zoveel tijd zonder stop krijgt de dag aandacht. Gebruik uren en minuten, bijvoorbeeld 12:00.
+signal-off = Uit
+signal-off-name = Startsignaal uit
+signal-inherit = Zoals de organisatie
+signal-own = Zelf instellen
+signal-start-time-name = Geen start na, tijdstip
+signal-stop-after-name = Niet gestopt na, uren en minuten
+signal-stop-placeholder = 12:00
+signal-site-hint = Zoals de organisatie: deze school volgt de waarden bij Organisatie.
+signal-err-start-time = Kies een tijdstip, bijvoorbeeld 09:30.
+signal-err-stop-after = Gebruik uren en minuten, bijvoorbeeld 12:00. Minstens 1 minuut, hoogstens 24:00.
+signal-flag-missing-start = Geen start
+signal-issue-missing-start = { $count ->
+    [one] 1 dag zonder start
+    *[other] { $count } dagen zonder start
+}
+signal-badge = , { $count ->
+    [one] 1 signaal
+    *[other] { $count } signalen
+}

@@ -1,21 +1,25 @@
 //! Hours: the per-day overview, day detail, corrections, period validation and contract data
-//! behind the `api::hours` server functions. Every function takes an explicit [`StaffScope`] and
-//! checks site and person scope itself. Mutations run in one transaction together with their
-//! audit row; audit rows hold ids and field names only, never a reason, a payroll number or a name.
-//! Errors are generic towards the client.
+//! behind the `api::hours` server functions, and the signed-in person's own hours behind
+//! `api::my_hours`. Every function takes an explicit [`StaffScope`] and checks site and person
+//! scope itself, except `my_hours`, which takes a person id and reads nobody else's data.
+//! Mutations run in one transaction together with their audit row; audit rows hold ids and field
+//! names only, never a reason, a payroll number or a name. Errors are generic towards the client.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    Anomaly, BreakRule, DaySummary, EffectiveEvent, Event, ZoneStatus, apply_corrections,
-    contract_minutes_on, deviation_minutes, free_text, summarize_day,
+    BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
+    SignalOverrides, SignalSettings, ZoneStatus, apply_corrections, contract_minutes_on,
+    correction_history, deviation_minutes, free_text, missing_signal, single_line_allowed,
+    summarize_day,
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
 use store::repo::contract::{self, Schedule};
+use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
 use store::repo::role::{self, Role, StaffScope};
 use store::repo::site::{self, Site};
@@ -24,11 +28,14 @@ use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
 
 use super::clock::today_bounds;
-use super::staff::StaffEnv;
+use super::signals::{self, rule_site};
+use super::staff::{self, StaffEnv};
 use crate::api::hours::{
-    ContractDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayFlagsDto,
-    DayHoursDto, EffectiveEventDto, HoursDto, PersonHoursDto, RawEventDto, ValidationDto,
+    ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
+    DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, HoursDto, PersonHoursDto,
+    RawEventDto, ValidationDto,
 };
+use crate::api::my_hours::{MyDayDto, MyHoursDto, MyWeekDto};
 
 /// Longest range of the overview, in days.
 pub const MAX_RANGE_DAYS: i64 = 62;
@@ -49,6 +56,9 @@ pub enum HoursError {
     /// The day lies in a validated period.
     #[error("period validated")]
     PeriodValidated,
+    /// A replacement to the minute its target already has: it would change nothing.
+    #[error("same time")]
+    SameTime,
     #[error("conflict: {0}")]
     Conflict(&'static str),
     #[error("internal error")]
@@ -76,6 +86,20 @@ impl From<sqlx::Error> for HoursError {
     }
 }
 
+impl From<staff::StaffError> for HoursError {
+    fn from(e: staff::StaffError) -> Self {
+        match e {
+            staff::StaffError::Forbidden => Self::Forbidden,
+            staff::StaffError::NotFound => Self::NotFound,
+            // Staff errors carry no personal data, so they may be logged.
+            e => {
+                tracing::error!(error = %e, "staff operation failed");
+                Self::Internal
+            }
+        }
+    }
+}
+
 impl From<HoursError> for ServerFnError {
     fn from(e: HoursError) -> Self {
         let (code, message) = match e {
@@ -83,6 +107,7 @@ impl From<HoursError> for ServerFnError {
             HoursError::NotFound => (404, "not found"),
             HoursError::Invalid(_) => (400, "invalid input"),
             HoursError::PeriodValidated => (409, "period validated"),
+            HoursError::SameTime => (400, "same-time"),
             HoursError::Conflict(_) => (409, "conflict"),
             HoursError::Internal => (500, "internal error"),
         };
@@ -183,6 +208,42 @@ pub(super) fn validate_code(value: &str, max: usize, what: &'static str) -> Resu
     Ok(value.to_string())
 }
 
+/// A contract type code: trimmed, 1 to 20 ASCII letters, digits, `_` or `-`, the first a letter
+/// or digit. The code ends up in exports and in the API, so nothing else is allowed (the database
+/// enforces the same).
+fn validate_contract_type_code(code: &str) -> Result<String> {
+    let code = code.trim();
+    let mut chars = code.chars();
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if plain {
+        validate_code(code, contract_type::CODE_MAX_CHARS, "code")
+    } else {
+        Err(HoursError::Invalid("code"))
+    }
+}
+
+/// A contract type label: trimmed, 1 to 60 characters on one line, with the character rule of
+/// free text (no control, bidi, zero-width or format character, no unassigned or private-use code
+/// point) and without a line break or tab.
+fn validate_contract_type_label(label: &str) -> Result<String> {
+    let label = label.trim();
+    let n = label.chars().count();
+    if n == 0 || n > contract_type::LABEL_MAX_CHARS || !single_line_allowed(label) {
+        return Err(HoursError::Invalid("label"));
+    }
+    Ok(label.to_string())
+}
+
+/// A contract type from the repository; a taken code is a conflict.
+fn stored(row: std::result::Result<ContractType, RepoError>) -> Result<ContractType> {
+    match row {
+        Ok(row) => Ok(row),
+        Err(RepoError::Taken(_)) => Err(HoursError::Conflict("code")),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// A time for a correction: a valid instant, not in the future, on the local day `date`.
 fn correction_time(tz: Tz, date: NaiveDate, ms: i64, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
     let at = DateTime::from_timestamp_millis(ms).ok_or(HoursError::Invalid("time"))?;
@@ -190,6 +251,13 @@ fn correction_time(tz: Tz, date: NaiveDate, ms: i64, now: DateTime<Utc>) -> Resu
         return Err(HoursError::Invalid("time"));
     }
     Ok(at)
+}
+
+/// Whether a correction time lies in the minute of `at`. Staff see and enter times as `HH:MM`,
+/// so a raw event with seconds (08:12:34) and a replacement on that minute (08:12) are the same
+/// time to them; a replacement that does not move the minute changes nothing.
+fn same_minute(new_time: i64, at: DateTime<Utc>) -> bool {
+    new_time.div_euclid(60_000) == ms(at).div_euclid(60_000)
 }
 
 pub(super) fn check_period(from: NaiveDate, to: NaiveDate, max_days: i64) -> Result<()> {
@@ -213,21 +281,6 @@ fn break_rule(site: Option<&Site>) -> BreakRule {
             applies_after_minutes: u32::try_from(s.break_after_minutes).unwrap_or(0),
         },
     )
-}
-
-/// The site whose break rule applies: the site of the day's first recorded event, otherwise the
-/// person's first employee site.
-fn rule_site<'a>(
-    events: &[EventRow],
-    person_sites: &[Uuid],
-    sites: &'a HashMap<Uuid, Site>,
-) -> Option<&'a Site> {
-    events
-        .iter()
-        .min_by_key(|e| e.server_ts)
-        .and_then(|e| e.site_id)
-        .or_else(|| person_sites.first().copied())
-        .and_then(|id| sites.get(&id))
 }
 
 /// The sites that can lock a person's day: where the day's events were recorded plus the
@@ -282,9 +335,12 @@ fn restrict_bucket(bucket: Bucket, allowed: &[Uuid], adds_visible: bool) -> Buck
 struct Computed {
     summary: DaySummary,
     flags: DayFlagsDto,
+    /// A start or stop that still stands was recorded strictly outside the zone; the flags above
+    /// also count an uncertain location as out of zone, for the staff overview.
+    outside: bool,
 }
 
-fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
+pub(super) fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
     events
         .iter()
         .map(|e| {
@@ -299,11 +355,27 @@ fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
         .collect()
 }
 
-/// Effective events, totals and flags of one person's day. `validated` is left false.
+/// What the signal decision needs to know about a person's day besides its events.
+#[derive(Clone, Copy)]
+struct SignalDay<'a> {
+    date: NaiveDate,
+    /// The person's employee schools and every school's overrides, to pick the settings that apply.
+    person_sites: &'a [Uuid],
+    overrides: &'a HashMap<Uuid, SignalOverrides>,
+    organisation: &'a SignalSettings,
+    /// Local date the person was created; no start signal before it.
+    enrolled_on: Option<NaiveDate>,
+    contract_minutes: u32,
+    local_time: chrono::NaiveTime,
+}
+
+/// Effective events, totals and flags of one person's day. `final_day` is whether the day lies in
+/// the past; `validated` is left false.
 fn compute_day(
     events: &[EventRow],
     corrections: &[CorrectionRow],
     rule: &BreakRule,
+    signal: SignalDay<'_>,
     now: DateTime<Utc>,
     final_day: bool,
 ) -> Computed {
@@ -311,16 +383,37 @@ fn compute_day(
     let effective = apply_corrections(&raw_pairs(events), &domain_corrections);
     let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
     let summary = summarize_day(&plain, rule, now, final_day);
+    let settings = signals::settings_for(
+        events,
+        &effective,
+        signal.person_sites,
+        signal.overrides,
+        signal.organisation,
+    );
+    // Nobody can have a missing registration from before they existed as a person.
+    let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
+    let signal = missing_signal(
+        &plain,
+        if existed { signal.contract_minutes } else { 0 },
+        now,
+        signal.local_time,
+        &settings,
+        final_day,
+    );
     // Zone flags only count for events as they were recorded; a corrected time has no zone check.
     let zones: HashMap<Uuid, ZoneStatus> = events.iter().map(|e| (e.id, e.zone_status)).collect();
     let recorded = effective
         .iter()
         .filter(|e| !e.corrected)
         .filter_map(|e| zones.get(&e.key));
-    let (mut out_of_zone, mut no_location) = (false, false);
+    let (mut out_of_zone, mut no_location, mut outside) = (false, false, false);
     for zone in recorded {
         match zone {
-            ZoneStatus::OutOfZone | ZoneStatus::Uncertain => out_of_zone = true,
+            ZoneStatus::OutOfZone => {
+                out_of_zone = true;
+                outside = true;
+            }
+            ZoneStatus::Uncertain => out_of_zone = true,
             ZoneStatus::NoLocation => no_location = true,
             ZoneStatus::InZone => {}
         }
@@ -328,15 +421,21 @@ fn compute_day(
     let flags = DayFlagsDto {
         out_of_zone,
         no_location,
-        missing_stop: summary.anomalies.contains(&Anomaly::MissingStop),
+        missing_stop: matches!(signal, Some(MissingSignal::Stop { .. })),
+        missing_start: matches!(signal, Some(MissingSignal::Start { .. })),
         corrected: !corrections.is_empty(),
         validated: false,
     };
-    Computed { summary, flags }
+    Computed {
+        summary,
+        flags,
+        outside,
+    }
 }
 
 // --- overview ---
 
+/// One person's recorded events and corrections of one local day.
 #[derive(Default)]
 struct Bucket {
     events: Vec<EventRow>,
@@ -346,7 +445,7 @@ struct Bucket {
 pub(super) async fn employee_sites_of(
     pool: &PgPool,
     person_ids: &[Uuid],
-) -> Result<HashMap<Uuid, Vec<Uuid>>> {
+) -> std::result::Result<HashMap<Uuid, Vec<Uuid>>, RepoError> {
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT person_id, site_id FROM role_assignment \
          WHERE role = 'employee' AND site_id IS NOT NULL AND person_id = ANY($1) \
@@ -452,26 +551,56 @@ pub(super) async fn hours_of(
     hours_of_sites(env, tz, people, from, to, now, None).await
 }
 
-/// Like [`hours_of`]. With `restrict` only what was recorded at those sites is returned: events
-/// and days elsewhere, and what depends on them, are left out, and `validated` looks at those
-/// sites only. A day without anything recorded there is only listed for a contract day of a
-/// person who works exclusively at those sites.
-pub(super) async fn hours_of_sites(
+/// One day as computed, before the choice what to show.
+struct DayFacts {
+    date: NaiveDate,
+    summary: DaySummary,
+    contract_minutes: u32,
+    /// The flags of the staff overview: an uncertain location also counts as out of zone, and
+    /// `validated` is filled in.
+    flags: DayFlagsDto,
+    /// A start or stop that still stands was recorded strictly outside the zone.
+    outside: bool,
+}
+
+impl From<DayFacts> for DayHoursDto {
+    fn from(day: DayFacts) -> Self {
+        Self {
+            date: day.date,
+            start: day.summary.first_start.map(ms),
+            stop: day.summary.last_stop.map(ms),
+            break_minutes: day.summary.break_minutes,
+            worked_minutes: day.summary.net_minutes,
+            contract_minutes: day.contract_minutes,
+            deviation_minutes: deviation_minutes(day.summary.net_minutes, day.contract_minutes),
+            flags: day.flags,
+        }
+    }
+}
+
+/// One person's days over `[from, to]`, as computed.
+struct PersonDays {
+    person_id: Uuid,
+    has_contract: bool,
+    days: Vec<DayFacts>,
+}
+
+/// The days of each person in `ids` over `[from, to]`, in that order and without the people who
+/// have none: days with events or corrections, plus contract days up to today. With `restrict`
+/// only what was recorded at those sites counts: events and days elsewhere, and what depends on
+/// them, are left out, and `validated` looks at those sites only. A day without anything recorded
+/// there is only listed for a contract day of a person who works exclusively at those sites.
+async fn day_facts(
     env: &StaffEnv<'_>,
     tz: Tz,
-    people: Vec<person::Person>,
+    ids: &[Uuid],
     from: NaiveDate,
     to: NaiveDate,
     now: DateTime<Utc>,
     restrict: Option<&[Uuid]>,
-) -> Result<HoursDto> {
-    let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
+) -> Result<Vec<PersonDays>> {
     if ids.is_empty() {
-        return Ok(HoursDto {
-            from,
-            to,
-            people: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
 
     let (from_utc, _) = day_bounds(tz, from)?;
@@ -481,10 +610,13 @@ pub(super) async fn hours_of_sites(
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
-    let person_sites = employee_sites_of(env.pool, &ids).await?;
-    let schedules = contract::schedules(env.pool, &ids).await?;
-    let events = time_event::events_between(env.pool, &ids, from_utc, to_utc).await?;
-    let corrections = correction::between(env.pool, &ids, from_utc, to_utc).await?;
+    let org_signals = settings::get_settings(env.pool).await?.signals;
+    let overrides = site::signal_overrides(env.pool).await?;
+    let created = person::created_at(env.pool, ids).await?;
+    let person_sites = employee_sites_of(env.pool, ids).await?;
+    let schedules = contract::schedules(env.pool, ids).await?;
+    let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
+    let corrections = correction::between(env.pool, ids, from_utc, to_utc).await?;
     let all_site_ids: Vec<Uuid> = events
         .iter()
         .filter_map(|e| e.site_id)
@@ -495,10 +627,11 @@ pub(super) async fn hours_of_sites(
     let validations = validation::active_between(env.pool, &all_site_ids, from, to).await?;
     let mut buckets = bucket_by_day(tz, events, corrections);
     let today = local_date(tz, now);
+    let local_time = now.with_timezone(&tz).time();
 
     let mut out = Vec::new();
-    for p in people {
-        let all_own = person_sites.get(&p.id).map_or(&[][..], Vec::as_slice);
+    for id in ids {
+        let all_own = person_sites.get(id).map_or(&[][..], Vec::as_slice);
         let own_sites: Vec<Uuid> = match restrict {
             Some(allowed) => all_own
                 .iter()
@@ -508,12 +641,12 @@ pub(super) async fn hours_of_sites(
             None => all_own.to_vec(),
         };
         let only_allowed = own_sites.len() == all_own.len();
-        let schedule = schedules.get(&p.id).copied();
+        let schedule = schedules.get(id).copied();
         let mut days = Vec::new();
         let mut date = from;
         while date <= to {
             let contract_minutes = schedule.map_or(0, |s| contract_minutes_on(&s, date));
-            let bucket = buckets.remove(&(p.id, date)).map(|b| match restrict {
+            let bucket = buckets.remove(&(*id, date)).map(|b| match restrict {
                 Some(allowed) => restrict_bucket(b, allowed, only_allowed),
                 None => b,
             });
@@ -529,6 +662,15 @@ pub(super) async fn hours_of_sites(
                     &bucket.events,
                     &bucket.corrections,
                     &rule,
+                    SignalDay {
+                        date,
+                        person_sites: &own_sites,
+                        overrides: &overrides,
+                        organisation: &org_signals,
+                        enrolled_on: created.get(id).map(|t| t.with_timezone(&tz).date_naive()),
+                        contract_minutes,
+                        local_time,
+                    },
                     now,
                     date < today,
                 );
@@ -536,18 +678,12 @@ pub(super) async fn hours_of_sites(
                 flags.validated = validations.iter().any(|v| {
                     relevant.contains(&v.site_id) && v.period_start <= date && date <= v.period_end
                 });
-                days.push(DayHoursDto {
+                days.push(DayFacts {
                     date,
-                    start: computed.summary.first_start.map(ms),
-                    stop: computed.summary.last_stop.map(ms),
-                    break_minutes: computed.summary.break_minutes,
-                    worked_minutes: computed.summary.net_minutes,
+                    summary: computed.summary,
                     contract_minutes,
-                    deviation_minutes: deviation_minutes(
-                        computed.summary.net_minutes,
-                        contract_minutes,
-                    ),
                     flags,
+                    outside: computed.outside,
                 });
             }
             date = date.succ_opt().ok_or(HoursError::Internal)?;
@@ -555,23 +691,55 @@ pub(super) async fn hours_of_sites(
         if days.is_empty() {
             continue;
         }
-        let worked: u32 = days.iter().map(|d| d.worked_minutes).sum();
-        let contracted: u32 = days.iter().map(|d| d.contract_minutes).sum();
-        out.push(PersonHoursDto {
-            person_id: p.id,
-            name: p.display_name,
+        out.push(PersonDays {
+            person_id: *id,
             has_contract: schedule.is_some(),
             days,
-            worked_minutes: worked,
-            contract_minutes: contracted,
-            deviation_minutes: deviation_minutes(worked, contracted),
         });
     }
-    Ok(HoursDto {
-        from,
-        to,
-        people: out,
-    })
+    Ok(out)
+}
+
+/// Like [`hours_of`]. With `restrict` only what was recorded at those sites is returned: events
+/// and days elsewhere, and what depends on them, are left out, and `validated` looks at those
+/// sites only (see [`day_facts`]).
+pub(super) async fn hours_of_sites(
+    env: &StaffEnv<'_>,
+    tz: Tz,
+    people: Vec<person::Person>,
+    from: NaiveDate,
+    to: NaiveDate,
+    now: DateTime<Utc>,
+    restrict: Option<&[Uuid]>,
+) -> Result<HoursDto> {
+    let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
+    let mut facts: HashMap<Uuid, PersonDays> = day_facts(env, tz, &ids, from, to, now, restrict)
+        .await?
+        .into_iter()
+        .map(|p| (p.person_id, p))
+        .collect();
+    let people = people
+        .into_iter()
+        .filter_map(|p| facts.remove(&p.id).map(|days| (p, days)))
+        .map(|(p, facts)| {
+            let PersonDays {
+                has_contract, days, ..
+            } = facts;
+            let days: Vec<DayHoursDto> = days.into_iter().map(DayHoursDto::from).collect();
+            let worked: u32 = days.iter().map(|d| d.worked_minutes).sum();
+            let contracted: u32 = days.iter().map(|d| d.contract_minutes).sum();
+            PersonHoursDto {
+                person_id: p.id,
+                name: p.display_name,
+                has_contract,
+                days,
+                worked_minutes: worked,
+                contract_minutes: contracted,
+                deviation_minutes: deviation_minutes(worked, contracted),
+            }
+        })
+        .collect();
+    Ok(HoursDto { from, to, people })
 }
 
 // --- day detail ---
@@ -580,6 +748,7 @@ struct DayData {
     raw: Vec<EventRow>,
     corrections: Vec<CorrectionRow>,
     effective: Vec<EffectiveEvent>,
+    history: CorrectionHistory,
 }
 
 async fn load_day(
@@ -591,12 +760,15 @@ async fn load_day(
     let (start, end) = day_bounds(tz, date)?;
     let raw = time_event::events_between(&mut *conn, &[person_id], start, end).await?;
     let corrections = correction::between(&mut *conn, &[person_id], start, end).await?;
+    let pairs = raw_pairs(&raw);
     let domain_corrections: Vec<_> = corrections.iter().map(CorrectionRow::to_domain).collect();
-    let effective = apply_corrections(&raw_pairs(&raw), &domain_corrections);
+    let effective = apply_corrections(&pairs, &domain_corrections);
+    let history = correction_history(&pairs, &domain_corrections);
     Ok(DayData {
         raw,
         corrections,
         effective,
+        history,
     })
 }
 
@@ -636,6 +808,7 @@ async fn detail(
             },
             event_kind: c.kind,
             at: ms(c.corrected_ts),
+            previous_at: data.history.previous_at.get(&c.id).copied().map(ms),
             reason: correction::reason(&mut *conn, env.keys, c.id).await?,
             created_by: c.created_by,
             created_by_name: names.get(&c.created_by).cloned().unwrap_or_default(),
@@ -671,6 +844,14 @@ async fn detail(
                 kind: e.event.kind,
                 at: ms(e.event.at),
                 corrected: e.corrected,
+                // Only a time that differs from the recorded one has something to strike through.
+                original_at: data
+                    .history
+                    .original_at
+                    .get(&e.key)
+                    .copied()
+                    .filter(|recorded| *recorded != e.event.at)
+                    .map(ms),
             })
             .collect(),
     })
@@ -739,6 +920,11 @@ pub async fn correct(
     let (target, kind, corrected_ts, voids_event, field) = match change {
         CorrectionChangeDto::Replace { event_id, new_time } => {
             let e = effective(event_id)?;
+            // A replacement in the minute the event already has (as far as the client can see
+            // it) changes nothing: refuse it, with a reason of its own.
+            if same_minute(new_time, e.event.at) {
+                return Err(HoursError::SameTime);
+            }
             (
                 target_of(event_id),
                 e.event.kind,
@@ -874,6 +1060,23 @@ pub async fn reopen_period(
 
 // --- contract data ---
 
+/// The transaction of a change to a person's contract data (type, minutes or payroll number):
+/// under the admin-change lock, with the person scope of the staff screens checked on freshly
+/// read roles, so HR does not change the contract of an admin, an HR member or themselves. The
+/// caller checks the role (HR or admin) first.
+async fn contract_change(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = env.pool.begin().await?;
+    role::lock_admin_changes(&mut tx).await?;
+    staff::roles_for_change(env, scope, &mut tx, person_id).await?;
+    Ok(tx)
+}
+
+/// HR and admins, on people they may manage (see [`contract_change`]). Monday first, each day
+/// at most 1440 minutes.
 pub async fn set_contract(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -887,10 +1090,7 @@ pub async fn set_contract(
     {
         return Err(HoursError::Invalid("minutes"));
     }
-    let mut tx = env.pool.begin().await?;
-    person::get_person(&mut *tx, env.keys, person_id)
-        .await?
-        .ok_or(HoursError::NotFound)?;
+    let mut tx = contract_change(env, scope, person_id).await?;
     contract::set_schedule(&mut tx, person_id, &minutes_per_weekday).await?;
     audit::record(
         &mut *tx,
@@ -905,6 +1105,8 @@ pub async fn set_contract(
     Ok(())
 }
 
+/// HR and admins, on people they may manage (see [`contract_change`]). A taken number is a
+/// conflict.
 pub async fn set_payroll_number(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -915,7 +1117,7 @@ pub async fn set_payroll_number(
     let number = payroll_number
         .map(|n| validate_code(n, PAYROLL_NUMBER_MAX_CHARS, "payroll_number"))
         .transpose()?;
-    let mut tx = env.pool.begin().await?;
+    let mut tx = contract_change(env, scope, person_id).await?;
     // A taken number aborts the statement; the transaction is dropped (rolled back) then.
     if !person::set_payroll_number(&mut *tx, env.keys, env.blind, person_id, number.as_deref())
         .await?
@@ -977,10 +1179,174 @@ pub async fn person_contract(
     let payroll_number = person::payroll_numbers(env.pool, env.keys, &[person_id])
         .await?
         .remove(&person_id);
+    let contract_type_id = person::contract_type_ids(env.pool, &[person_id])
+        .await?
+        .remove(&person_id);
     Ok(ContractDto {
         minutes_per_weekday,
         payroll_number,
+        contract_type_id,
     })
+}
+
+// --- contract types (lastenboek 6.7) ---
+
+impl From<ContractType> for ContractTypeDto {
+    fn from(t: ContractType) -> Self {
+        Self {
+            id: t.id,
+            code: t.code,
+            label: t.label,
+            active: t.active,
+        }
+    }
+}
+
+/// Every contract type by label, deactivated ones included. Any staff member: managers show the
+/// labels too.
+pub async fn list_contract_types(env: &StaffEnv<'_>) -> Result<Vec<ContractTypeDto>> {
+    Ok(contract_type::list(env.pool, false)
+        .await?
+        .into_iter()
+        .map(ContractTypeDto::from)
+        .collect())
+}
+
+/// Admins only. The code is unique without regard to case (`Conflict` when taken).
+pub async fn create_contract_type(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    code: &str,
+    label: &str,
+) -> Result<ContractTypeDto> {
+    require_admin(scope)?;
+    let code = validate_contract_type_code(code)?;
+    let label = validate_contract_type_label(label)?;
+    let mut tx = env.pool.begin().await?;
+    // A taken code aborts the statement; the transaction is dropped (rolled back) then.
+    let made = stored(contract_type::create(&mut *tx, &code, &label).await)?;
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        "contract_type.created",
+        "contract_type",
+        Some(made.id),
+        &["code", "label"],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(made.into())
+}
+
+/// Admins only. Replaces the code and the label; only the fields that really change reach the
+/// audit log, and an identical request writes nothing.
+pub async fn update_contract_type(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    id: Uuid,
+    code: &str,
+    label: &str,
+) -> Result<ContractTypeDto> {
+    require_admin(scope)?;
+    let code = validate_contract_type_code(code)?;
+    let label = validate_contract_type_label(label)?;
+    let mut tx = env.pool.begin().await?;
+    let current = contract_type::get(&mut *tx, id)
+        .await?
+        .ok_or(HoursError::NotFound)?;
+    let mut changed = Vec::new();
+    if current.code != code {
+        changed.push("code");
+    }
+    if current.label != label {
+        changed.push("label");
+    }
+    if changed.is_empty() {
+        return Ok(current.into());
+    }
+    let updated = stored(contract_type::update(&mut *tx, id, &code, &label).await)?;
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        "contract_type.updated",
+        "contract_type",
+        Some(id),
+        &changed,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(updated.into())
+}
+
+/// Admins only. People keep a deactivated type; it only cannot be chosen any more.
+pub async fn set_contract_type_active(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    id: Uuid,
+    active: bool,
+) -> Result<ContractTypeDto> {
+    require_admin(scope)?;
+    let mut tx = env.pool.begin().await?;
+    if !contract_type::set_active(&mut *tx, id, active).await? {
+        return Err(HoursError::NotFound);
+    }
+    let action = if active {
+        "contract_type.activated"
+    } else {
+        "contract_type.deactivated"
+    };
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        action,
+        "contract_type",
+        Some(id),
+        &["active"],
+    )
+    .await?;
+    let saved = contract_type::get(&mut *tx, id)
+        .await?
+        .ok_or(HoursError::NotFound)?;
+    tx.commit().await?;
+    Ok(saved.into())
+}
+
+/// HR and admins only, with the person scope of the staff screens: HR does not change the type
+/// of an admin or HR member. Only an active type can be assigned; `None` clears it, also when
+/// the current type is deactivated. Everything is checked again inside the transaction, under
+/// the admin-change lock (see [`contract_change`]); the type is read with a share lock, so it
+/// cannot be deactivated before the assignment commits.
+pub async fn set_person_contract_type(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+    contract_type_id: Option<Uuid>,
+) -> Result<()> {
+    require_org_wide(scope)?;
+    let mut tx = contract_change(env, scope, person_id).await?;
+    if let Some(id) = contract_type_id {
+        let active = contract_type::get_for_share(&mut tx, id)
+            .await?
+            .ok_or(HoursError::NotFound)?
+            .active;
+        if !active {
+            return Err(HoursError::Conflict("contract_type"));
+        }
+    }
+    if !person::set_contract_type_id(&mut *tx, person_id, contract_type_id).await? {
+        return Err(HoursError::NotFound);
+    }
+    audit::record(
+        &mut *tx,
+        Some(scope.person_id),
+        "person.contract_type_set",
+        "person",
+        Some(person_id),
+        &["contract_type_id"],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn period_status(
@@ -1006,6 +1372,101 @@ pub async fn period_status(
         });
     }
     Ok(out)
+}
+
+// --- own hours ("Mijn uren") ---
+
+fn monday_of(date: NaiveDate) -> NaiveDate {
+    date.checked_sub_days(chrono::Days::new(u64::from(
+        date.weekday().num_days_from_monday(),
+    )))
+    .unwrap_or(date)
+}
+
+/// `HH:MM` on the wall clock of the organisation time zone.
+fn clock_text(at: Option<DateTime<Utc>>, tz: Tz) -> Option<String> {
+    at.map(|at| at.with_timezone(&tz).format("%H:%M").to_string())
+}
+
+/// What an employee sees of a day: no zone details beyond "buiten de school", which is only for
+/// a registration strictly outside the zone.
+fn my_day(day: &DayFacts, tz: Tz) -> MyDayDto {
+    MyDayDto {
+        date: day.date,
+        start: clock_text(day.summary.first_start, tz),
+        stop: clock_text(day.summary.last_stop, tz),
+        break_minutes: day.summary.break_minutes,
+        worked_minutes: day.summary.net_minutes,
+        contract_minutes: day.contract_minutes,
+        corrected: day.flags.corrected,
+        missing_stop: day.flags.missing_stop,
+        out_of_zone: day.outside,
+    }
+}
+
+/// Every week (Monday to Sunday) with a day in `[from, to]`, oldest first, with the totals of
+/// the days it holds.
+fn my_weeks(from: NaiveDate, to: NaiveDate, days: &[MyDayDto]) -> Vec<MyWeekDto> {
+    let mut out = Vec::new();
+    let mut monday = monday_of(from);
+    while monday <= to {
+        let next = monday.checked_add_days(chrono::Days::new(7));
+        let in_week = |day: &MyDayDto| monday <= day.date && next.is_none_or(|end| day.date < end);
+        let (worked, contract) = days
+            .iter()
+            .filter(|day| in_week(day))
+            .fold((0u32, 0u32), |(w, c), day| {
+                (w + day.worked_minutes, c + day.contract_minutes)
+            });
+        out.push(MyWeekDto {
+            monday,
+            worked_minutes: worked,
+            contract_minutes: contract,
+            deviation_minutes: deviation_minutes(worked, contract),
+        });
+        match next {
+            Some(next) => monday = next,
+            None => break,
+        }
+    }
+    out
+}
+
+/// The own hours of `person_id` over `[from, to]`, for "Mijn uren". Computed like the Uren
+/// overview of that one person and reduced to what an employee sees: effective start and stop
+/// on the wall clock of the organisation time zone, totals and three marks. No coordinates, no
+/// correction reasons or authors, and nothing of anyone else; no name is decrypted for it. The
+/// screen asks for whole weeks up to next Sunday, so the asked period may count at most 62 days,
+/// its end is cut at today (organisation time zone), which the answer names, and only a start
+/// after today is refused.
+pub async fn my_hours(
+    env: &StaffEnv<'_>,
+    person_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<MyHoursDto> {
+    check_period(from, to, MAX_RANGE_DAYS)?;
+    let tz = settings::get_settings(env.pool).await?.timezone;
+    let today = local_date(tz, now);
+    if from > today {
+        return Err(HoursError::Invalid("range"));
+    }
+    let to = to.min(today);
+    let days: Vec<MyDayDto> = day_facts(env, tz, &[person_id], from, to, now, None)
+        .await?
+        .into_iter()
+        .next()
+        .map(|p| p.days.iter().map(|d| my_day(d, tz)).collect())
+        .unwrap_or_default();
+    let weeks = my_weeks(from, to, &days);
+    Ok(MyHoursDto {
+        from,
+        to,
+        today,
+        days,
+        weeks,
+    })
 }
 
 #[cfg(test)]
@@ -1067,7 +1528,108 @@ mod tests {
         applies_after_minutes: 360,
     };
 
+    fn hms(h: u32, m: u32) -> chrono::NaiveTime {
+        chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
     // --- pure logic ---
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn days_flag_a_missing_start_and_a_missing_stop_by_the_signal_settings(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        // Today (10 March) Eva started at 07:00 local time and did not stop yet.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(10, 6, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        // now() is 13:00 local time: six hours open, and past the start signal time of 10:00.
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days.len(), 2);
+        // Yesterday: a contract day without a start.
+        assert!(days[0].flags.missing_start && !days[0].flags.missing_stop);
+        // Today: started, open for six hours: no signal yet.
+        assert!(!days[1].flags.missing_start && !days[1].flags.missing_stop);
+        // At 19:00 local time the open start counts as not stopped.
+        let out = hours(&e, &s.admin, d(10), d(10), None, None, at(10, 18, 0))
+            .await
+            .unwrap();
+        assert!(out.people[0].days[0].flags.missing_stop);
+        // A school may set its own times: school A stops after 10 hours, school B starts after
+        // 13:30. Bob has no events today.
+        set_contract(&e, &s.hr, s.emp_b, [456; 7]).await.unwrap();
+        site::set_signals(
+            &pool,
+            s.site_a,
+            SignalOverrides {
+                missing_stop_after_minutes: Some(600),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+        site::set_signals(
+            &pool,
+            s.site_b,
+            SignalOverrides {
+                missing_start_after: Some(hms(13, 30)),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+        let out = hours(&e, &s.admin, d(10), d(10), None, None, now())
+            .await
+            .unwrap();
+        let flags = |out: &HoursDto, id: Uuid| {
+            out.people.iter().find(|p| p.person_id == id).unwrap().days[0].flags
+        };
+        assert!(!flags(&out, s.emp_a).missing_stop, "six hours open");
+        assert!(!flags(&out, s.emp_b).missing_start, "13:00 is before 13:30");
+        let out = hours(&e, &s.admin, d(10), d(10), None, None, at(10, 16, 30))
+            .await
+            .unwrap();
+        assert!(
+            flags(&out, s.emp_a).missing_stop,
+            "ten and a half hours open"
+        );
+        assert!(flags(&out, s.emp_b).missing_start);
+        // With the start signal off, a contract day without a start gets no flag.
+        settings::update_signals(
+            &pool,
+            &SignalSettings {
+                missing_start_after: None,
+                missing_stop_after_minutes: 720,
+            },
+        )
+        .await
+        .unwrap();
+        site::set_signals(&pool, s.site_b, SignalOverrides::default())
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        assert!(!flags(&out, s.emp_b).missing_start);
+        let eva = &out
+            .people
+            .iter()
+            .find(|p| p.person_id == s.emp_a)
+            .unwrap()
+            .days;
+        assert!(!eva[0].flags.missing_start && !eva[1].flags.missing_start);
+    }
 
     #[test]
     fn reason_is_trimmed_and_bounded() {
@@ -1089,6 +1651,69 @@ mod tests {
         assert!(validate_code(&"1".repeat(21), 20, "x").is_err());
         assert!(validate_code(&"1".repeat(20), 20, "x").is_ok());
         assert!(validate_code("a\nb", 20, "x").is_err());
+    }
+
+    #[test]
+    fn contract_type_codes_and_labels_are_trimmed_short_and_plain() {
+        assert_eq!(
+            validate_contract_type_code(" Contractueel-26 ").unwrap(),
+            "Contractueel-26"
+        );
+        assert_eq!(
+            validate_contract_type_code(&"a".repeat(20)).unwrap().len(),
+            20
+        );
+        for bad in ["", "  ", "-1", "_x", "met spatie", "bevé", "a.b", "a\nb"] {
+            assert_eq!(
+                validate_contract_type_code(bad).unwrap_err(),
+                HoursError::Invalid("code"),
+                "{bad:?}"
+            );
+        }
+        // The first character is a letter or digit; the rest may also be `_` or `-`.
+        assert_eq!(validate_contract_type_code("A-1").unwrap(), "A-1");
+        assert_eq!(validate_contract_type_code("7").unwrap(), "7");
+        assert!(validate_contract_type_code(&"1".repeat(21)).is_err());
+        assert_eq!(
+            validate_contract_type_label(" Contractueel ").unwrap(),
+            "Contractueel"
+        );
+        assert_eq!(
+            validate_contract_type_label("").unwrap_err(),
+            HoursError::Invalid("label")
+        );
+        // One line: a line break is refused like a tab.
+        for bad in ["a\tb", "a\nb", "a\r\nb", "a\nb\nc"] {
+            assert_eq!(
+                validate_contract_type_label(bad).unwrap_err(),
+                HoursError::Invalid("label"),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(validate_contract_type_label("café").unwrap(), "café");
+        assert_eq!(
+            validate_contract_type_label("Flexi-job 👩\u{200D}🏫").unwrap(),
+            "Flexi-job 👩\u{200D}🏫"
+        );
+        // Bidi controls, zero-width and format characters are refused, like in free text.
+        for bad in [
+            "abc\u{202E}def",
+            "abc\u{200B}",
+            "a\u{FEFF}",
+            "abc\u{061C}def",
+            "abc\u{00AD}def",
+            "abc\u{3164}",
+            "\u{0301}abc",
+            "abc\u{2065}",
+        ] {
+            assert_eq!(
+                validate_contract_type_label(bad).unwrap_err(),
+                HoursError::Invalid("label"),
+                "{bad:?}"
+            );
+        }
+        assert!(validate_contract_type_label(&"x".repeat(61)).is_err());
+        assert!(validate_contract_type_label(&"x".repeat(60)).is_ok());
     }
 
     #[test]
@@ -1126,11 +1751,38 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_in_the_minute_of_an_event_is_the_same_time() {
+        // The raw event carries seconds; the form sends the minute it shows.
+        let recorded = at(2, 7, 0) + chrono::Duration::milliseconds(34_567);
+        let sent = |t: DateTime<Utc>| t.timestamp_millis();
+        assert!(same_minute(sent(at(2, 7, 0)), recorded));
+        assert!(same_minute(sent(recorded), recorded));
+        // Up to the last millisecond of the minute, not one millisecond further.
+        assert!(same_minute(sent(at(2, 7, 0)) + 59_999, recorded));
+        assert!(!same_minute(sent(at(2, 7, 1)), recorded));
+        assert!(!same_minute(sent(at(2, 6, 59)) + 59_999, recorded));
+    }
+
+    #[test]
     fn compute_day_applies_corrections_and_flags() {
         let start = row(EventKind::Start, at(2, 7, 0), ZoneStatus::OutOfZone);
         let events = vec![start.clone()];
-        let plain = compute_day(&events, &[], &RULE, now(), true);
+        // No contract time, the default settings, judged at 12:00 local time.
+        let settings = SignalSettings::default();
+        let overrides = HashMap::new();
+        let no_sites: [Uuid; 0] = [];
+        let no_contract = SignalDay {
+            date: d(2),
+            person_sites: &no_sites,
+            overrides: &overrides,
+            organisation: &settings,
+            enrolled_on: None,
+            contract_minutes: 0,
+            local_time: hms(12, 0),
+        };
+        let plain = compute_day(&events, &[], &RULE, no_contract, now(), true);
         assert!(plain.flags.out_of_zone && plain.flags.missing_stop && !plain.flags.corrected);
+        assert!(plain.outside, "recorded outside the zone");
 
         let add = CorrectionRow {
             id: Uuid::new_v4(),
@@ -1142,7 +1794,14 @@ mod tests {
             created_by: Uuid::nil(),
             created_at: at(3, 9, 0),
         };
-        let fixed = compute_day(&events, std::slice::from_ref(&add), &RULE, now(), true);
+        let fixed = compute_day(
+            &events,
+            std::slice::from_ref(&add),
+            &RULE,
+            no_contract,
+            now(),
+            true,
+        );
         assert_eq!(fixed.summary.net_minutes, 480);
         assert!(fixed.flags.corrected && !fixed.flags.missing_stop && fixed.flags.out_of_zone);
 
@@ -1153,17 +1812,40 @@ mod tests {
             corrected_ts: at(2, 7, 5),
             ..add
         };
-        let moved = compute_day(&events, &[replace], &RULE, now(), true);
+        let moved = compute_day(&events, &[replace], &RULE, no_contract, now(), true);
         assert!(!moved.flags.out_of_zone && moved.flags.corrected);
+        assert!(!moved.outside);
 
-        let none = compute_day(
-            &[row(EventKind::Start, at(2, 7, 0), ZoneStatus::NoLocation)],
+        // Too inaccurate to tell: out of zone for the staff overview, not "outside the school".
+        let unsure = compute_day(
+            &[row(EventKind::Start, at(2, 7, 0), ZoneStatus::Uncertain)],
             &[],
             &RULE,
+            no_contract,
             now(),
-            false,
+            true,
         );
+        assert!(unsure.flags.out_of_zone && !unsure.outside);
+
+        // Today's open start counts as not stopped only once the configured time (720 minutes)
+        // has passed: half an hour after the start it does not, twelve hours later it does.
+        let today = |h: u32, m: u32| {
+            compute_day(
+                &[row(EventKind::Start, at(10, h, m), ZoneStatus::NoLocation)],
+                &[],
+                &RULE,
+                SignalDay {
+                    date: d(10),
+                    local_time: hms(13, 0),
+                    ..no_contract
+                },
+                now(),
+                false,
+            )
+        };
+        let none = today(11, 30);
         assert!(none.flags.no_location && !none.flags.missing_stop);
+        assert!(today(0, 0).flags.missing_stop);
     }
 
     // --- database ---
@@ -1227,6 +1909,11 @@ mod tests {
         let mgr_b = mk_person(pool, k, "Max Manager", Role::Manager, Some(site_b)).await;
         let emp_a = mk_person(pool, k, "Eva Employee", Role::Employee, Some(site_a)).await;
         let emp_b = mk_person(pool, k, "Bob Employee", Role::Employee, Some(site_b)).await;
+        // The tests work on fixed dates in the past: the people were created long before those.
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(pool)
+            .await
+            .unwrap();
         Seed {
             site_a,
             site_b,
@@ -1507,6 +2194,134 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn day_detail_shows_what_each_replacement_replaced(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (start, stop) = eva_monday(&pool, &k, &s).await;
+        let ms_of = |t: DateTime<Utc>| t.timestamp_millis();
+        let replace = |event_id, t: DateTime<Utc>| CorrectionChangeDto::Replace {
+            event_id,
+            new_time: t.timestamp_millis(),
+        };
+        // The start is moved twice: the second line shows the time of the first.
+        for (who, t) in [(&s.mgr_a, at(2, 7, 12)), (&s.hr, at(2, 7, 5))] {
+            correct(&e, who, s.emp_a, d(2), replace(start, t), REASON, now())
+                .await
+                .unwrap();
+        }
+        // A second stop is added, then moved once.
+        let det = correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Add {
+                kind: EventKind::Stop,
+                time: at(2, 16, 0).timestamp_millis(),
+            },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let added = det.corrections.last().unwrap().id;
+        correct(
+            &e,
+            &s.hr,
+            s.emp_a,
+            d(2),
+            replace(added, at(2, 16, 30)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        // The recorded stop is voided.
+        correct(
+            &e,
+            &s.admin,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Void { event_id: stop },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let lines: Vec<(&CorrectionKindDto, Option<i64>, i64)> = det
+            .corrections
+            .iter()
+            .map(|c| (&c.change, c.previous_at, c.at))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    &CorrectionKindDto::Replace,
+                    Some(ms_of(at(2, 7, 0))),
+                    ms_of(at(2, 7, 12))
+                ),
+                (
+                    &CorrectionKindDto::Replace,
+                    Some(ms_of(at(2, 7, 12))),
+                    ms_of(at(2, 7, 5))
+                ),
+                (&CorrectionKindDto::Add, None, ms_of(at(2, 16, 0))),
+                (
+                    &CorrectionKindDto::Replace,
+                    Some(ms_of(at(2, 16, 0))),
+                    ms_of(at(2, 16, 30))
+                ),
+                (&CorrectionKindDto::Void, None, ms_of(at(2, 15, 30))),
+            ]
+        );
+        // The moved start shows what it was recorded as, an addition has no original, and
+        // the voided stop is gone.
+        let effective: Vec<(Uuid, i64, bool, Option<i64>)> = det
+            .effective
+            .iter()
+            .map(|x| (x.key, x.at, x.corrected, x.original_at))
+            .collect();
+        assert_eq!(
+            effective,
+            vec![
+                (start, ms_of(at(2, 7, 5)), true, Some(ms_of(at(2, 7, 0)))),
+                (added, ms_of(at(2, 16, 30)), true, None),
+            ]
+        );
+        // Back to the recorded time: nothing is left to strike through, the history still tells it.
+        correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            replace(start, at(2, 7, 0)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let last = det.corrections.last().unwrap();
+        assert_eq!(
+            (&last.change, last.previous_at, last.at),
+            (
+                &CorrectionKindDto::Replace,
+                Some(ms_of(at(2, 7, 5))),
+                ms_of(at(2, 7, 0))
+            )
+        );
+        let first = &det.effective[0];
+        assert_eq!(
+            (first.key, first.at, first.corrected, first.original_at),
+            (start, ms_of(at(2, 7, 0)), true, None)
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn correct_replace_add_and_void_change_the_hours(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
@@ -1644,7 +2459,8 @@ mod tests {
                 .map(drop),
             Ok(())
         );
-        // Not on the day, in the future, unknown event, future day.
+        // Not on the day, in the future (another minute than the event has), unknown event,
+        // future day.
         assert_eq!(
             go(replace(at(3, 7, 5)), REASON, d(2), now())
                 .await
@@ -1652,7 +2468,7 @@ mod tests {
             HoursError::Invalid("time")
         );
         assert_eq!(
-            go(replace(at(2, 7, 5)), REASON, d(2), at(2, 6, 0))
+            go(replace(at(2, 8, 0)), REASON, d(2), at(2, 6, 0))
                 .await
                 .unwrap_err(),
             HoursError::Invalid("time")
@@ -1687,6 +2503,108 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn correct_refuses_a_replacement_in_the_minute_the_event_already_has(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // A raw event carries seconds: 08:00:34.567 reads as 08:00, and the replace form opens
+        // with 08:00 filled in.
+        let recorded = at(2, 7, 0) + chrono::Duration::milliseconds(34_567);
+        let start = clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            recorded,
+            ZoneStatus::InZone,
+        )
+        .await;
+        let before = audit_count(&pool).await;
+        let replace = |event_id, t: DateTime<Utc>| CorrectionChangeDto::Replace {
+            event_id,
+            new_time: t.timestamp_millis(),
+        };
+        // What the client gets to know of a refusal.
+        async fn refusal(
+            e: &StaffEnv<'_>,
+            scope: &StaffScope,
+            person_id: Uuid,
+            change: CorrectionChangeDto,
+        ) -> ServerFnError {
+            correct(e, scope, person_id, d(2), change, REASON, now())
+                .await
+                .map_err(ServerFnError::from)
+                .unwrap_err()
+        }
+        fn same_time(error: &ServerFnError) -> bool {
+            matches!(error, ServerFnError::ServerError { code: 400, message, .. } if message == "same-time")
+        }
+        // The minute the event was recorded with, up to its last millisecond.
+        assert!(same_time(
+            &refusal(&e, &s.mgr_a, s.emp_a, replace(start, at(2, 7, 0))).await
+        ));
+        let last = at(2, 7, 0) + chrono::Duration::milliseconds(59_999);
+        assert!(same_time(
+            &refusal(&e, &s.mgr_a, s.emp_a, replace(start, last)).await
+        ));
+        // The next minute is another time.
+        correct(
+            &e,
+            &s.mgr_a,
+            s.emp_a,
+            d(2),
+            replace(start, at(2, 7, 1)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        // The time an earlier replacement set.
+        assert!(same_time(
+            &refusal(&e, &s.hr, s.emp_a, replace(start, at(2, 7, 1))).await
+        ));
+        // The time an addition was added with.
+        let det = correct(
+            &e,
+            &s.hr,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Add {
+                kind: EventKind::Stop,
+                time: at(2, 16, 0).timestamp_millis(),
+            },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let added = det.corrections.last().unwrap().id;
+        assert!(same_time(
+            &refusal(&e, &s.admin, s.emp_a, replace(added, at(2, 16, 0))).await
+        ));
+        // Only the two real changes were written, each with its audit row.
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM correction")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(audit_count(&pool).await, before + 2);
+        // A different time still goes through.
+        correct(
+            &e,
+            &s.admin,
+            s.emp_a,
+            d(2),
+            replace(added, at(2, 16, 5)),
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn correct_scope_matrix(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
@@ -1703,8 +2621,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
-        for who in [&s.mgr_a, &s.hr, &s.admin] {
-            correct(&e, who, s.emp_a, d(2), change.clone(), REASON, now())
+        // Each scope moves the start once: a second replacement to the same time changes nothing
+        // and is refused.
+        for (who, t) in [
+            (&s.mgr_a, at(2, 7, 5)),
+            (&s.hr, at(2, 7, 10)),
+            (&s.admin, at(2, 7, 15)),
+        ] {
+            let change = CorrectionChangeDto::Replace {
+                event_id: start,
+                new_time: t.timestamp_millis(),
+            };
+            correct(&e, who, s.emp_a, d(2), change, REASON, now())
                 .await
                 .unwrap();
         }
@@ -1952,6 +2880,273 @@ mod tests {
         );
         assert!(!audit_dump(&pool).await.contains("P-100"));
         let r = set_payroll_number(&e, &s.hr, Uuid::new_v4(), Some("X1")).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+    }
+
+    /// `changed_fields` of the newest audit row with this action.
+    async fn last_fields(pool: &PgPool, action: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT changed_fields FROM audit_log WHERE action = $1 ORDER BY at DESC LIMIT 1",
+        )
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn contract_types_are_admin_configuration(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Only admins create, change, activate and deactivate types.
+        for who in [&s.mgr_a, &s.hr] {
+            let r = create_contract_type(&e, who, "Contractueel", "Contractueel").await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+            let r = update_contract_type(&e, who, Uuid::new_v4(), "x", "y").await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+            let r = set_contract_type_active(&e, who, Uuid::new_v4(), false).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        }
+        assert!(list_contract_types(&e).await.unwrap().is_empty());
+        // The code is short and plain; the label is short and plain.
+        for bad in [
+            "",
+            "  ",
+            "met spatie",
+            "bevé",
+            "a.b",
+            "a\nb",
+            &"1".repeat(21),
+        ] {
+            let r = create_contract_type(&e, &s.admin, bad, "Naam").await;
+            assert_eq!(r.unwrap_err(), HoursError::Invalid("code"), "{bad:?}");
+        }
+        for bad in ["", "  ", "a\tb", "a\nb", "a\r\nb", &"x".repeat(61)] {
+            let r = create_contract_type(&e, &s.admin, "ok", bad).await;
+            assert_eq!(r.unwrap_err(), HoursError::Invalid("label"), "{bad:?}");
+        }
+        let made = create_contract_type(&e, &s.admin, " Contractueel-26 ", " Contractueel ")
+            .await
+            .unwrap();
+        assert!((made.code.as_str(), made.label.as_str()) == ("Contractueel-26", "Contractueel"));
+        assert!(made.active);
+        // Taken, also in another case; nothing written.
+        let audits = audit_count(&pool).await;
+        let r = create_contract_type(&e, &s.admin, "contractueel-26", "Tweede").await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("code"));
+        assert_eq!(audit_count(&pool).await, audits);
+        let flexi = create_contract_type(&e, &s.admin, "Flexi_job", "Flexi-job")
+            .await
+            .unwrap();
+        // Any staff member sees the list, sorted by label.
+        assert_eq!(
+            list_contract_types(&e).await.unwrap(),
+            vec![made.clone(), flexi.clone()]
+        );
+        // A change records only the fields that changed.
+        let renamed =
+            update_contract_type(&e, &s.admin, flexi.id, "Flexi_job", "Flexi-job student")
+                .await
+                .unwrap();
+        assert_eq!(renamed.label, "Flexi-job student");
+        assert_eq!(last_fields(&pool, "contract_type.updated").await, ["label"]);
+        let recoded = update_contract_type(&e, &s.admin, flexi.id, "Flexi", "Flexi-job student")
+            .await
+            .unwrap();
+        assert_eq!(last_fields(&pool, "contract_type.updated").await, ["code"]);
+        let r = update_contract_type(&e, &s.admin, flexi.id, "CONTRACTUEEL-26", "x").await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("code"));
+        let r = update_contract_type(&e, &s.admin, Uuid::new_v4(), "x", "y").await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        let r = update_contract_type(&e, &s.admin, flexi.id, "x", "").await;
+        assert_eq!(r.unwrap_err(), HoursError::Invalid("label"));
+        // Deactivated types stay in the list and come back.
+        let off = set_contract_type_active(&e, &s.admin, made.id, false)
+            .await
+            .unwrap();
+        assert!(!off.active);
+        assert_eq!(
+            list_contract_types(&e).await.unwrap(),
+            vec![off.clone(), recoded.clone()]
+        );
+        let on = set_contract_type_active(&e, &s.admin, made.id, true)
+            .await
+            .unwrap();
+        assert!(on.active);
+        let r = set_contract_type_active(&e, &s.admin, Uuid::new_v4(), true).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        // Ids and field names only: no code or label in the audit log.
+        let dump = audit_dump(&pool).await;
+        for (action, times) in [
+            ("contract_type.created", 2),
+            ("contract_type.updated", 2),
+            ("contract_type.deactivated", 1),
+            ("contract_type.activated", 1),
+        ] {
+            assert_eq!(dump.matches(action).count(), times, "{action}");
+        }
+        assert!(
+            !dump.contains("Flexi") && !dump.contains("Contractueel"),
+            "{dump}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_persons_contract_type_is_hr_work_with_active_types_only(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let other_hr = mk_person(&pool, &k, "Henny Hr", Role::Hr, None).await;
+        let t = create_contract_type(&e, &s.admin, "Contractueel", "Contractueel")
+            .await
+            .unwrap();
+        // Managers never set it.
+        let r = set_person_contract_type(&e, &s.mgr_a, s.emp_a, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        // An unknown person or type.
+        let r = set_person_contract_type(&e, &s.hr, Uuid::new_v4(), Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        let r = set_person_contract_type(&e, &s.hr, s.emp_a, Some(Uuid::new_v4())).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        // HR sets it, clears it and sets it again; the contract block shows it.
+        set_person_contract_type(&e, &s.hr, s.emp_a, Some(t.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            Some(t.id)
+        );
+        set_person_contract_type(&e, &s.hr, s.emp_a, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            None
+        );
+        set_person_contract_type(&e, &s.hr, s.emp_a, Some(t.id))
+            .await
+            .unwrap();
+        // HR does not change the type of an admin or of HR; admins do.
+        let r = set_person_contract_type(&e, &s.hr, s.admin.person_id, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        let r = set_person_contract_type(&e, &s.hr, other_hr, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        set_person_contract_type(&e, &s.admin, other_hr, Some(t.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.admin, other_hr)
+                .await
+                .unwrap()
+                .contract_type_id,
+            Some(t.id)
+        );
+        // A deactivated type is not for new assignments; existing ones stay and can be cleared.
+        set_contract_type_active(&e, &s.admin, t.id, false)
+            .await
+            .unwrap();
+        let r = set_person_contract_type(&e, &s.admin, s.emp_b, Some(t.id)).await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("contract_type"));
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            Some(t.id)
+        );
+        set_person_contract_type(&e, &s.hr, s.emp_a, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            person_contract(&e, &s.hr, s.emp_a)
+                .await
+                .unwrap()
+                .contract_type_id,
+            None
+        );
+        set_contract_type_active(&e, &s.admin, t.id, true)
+            .await
+            .unwrap();
+        set_person_contract_type(&e, &s.hr, s.emp_a, Some(t.id))
+            .await
+            .unwrap();
+        // Every successful change left a row with the field name only; refused ones none.
+        let dump = audit_dump(&pool).await;
+        assert_eq!(dump.matches("person.contract_type_set").count(), 6);
+        assert_eq!(
+            last_fields(&pool, "person.contract_type_set").await,
+            ["contract_type_id"]
+        );
+    }
+
+    /// HR changes the contract minutes and the payroll number only of people they may manage:
+    /// not of an admin, an HR member or themselves (the same rule as for the contract type).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn minutes_and_payroll_number_follow_the_person_rule_of_the_contract_type(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let other_hr = mk_person(&pool, &k, "Henny Hr", Role::Hr, None).await;
+        let week = [456, 456, 228, 456, 456, 0, 0];
+        let untouchable = [s.admin.person_id, s.hr.person_id, other_hr];
+        let audits = audit_count(&pool).await;
+        for who in untouchable {
+            let r = set_contract(&e, &s.hr, who, week).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+            let r = set_payroll_number(&e, &s.hr, who, Some("P-1")).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        }
+        // Nothing was written, also no audit row.
+        assert!(
+            contract::schedules(&pool, &untouchable)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            person::payroll_numbers(&pool, &k.0, &untouchable)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(audit_count(&pool).await, audits);
+        // Admins change anyone's, their own included.
+        for (n, who) in untouchable.iter().enumerate() {
+            set_contract(&e, &s.admin, *who, week).await.unwrap();
+            set_payroll_number(&e, &s.admin, *who, Some(&format!("P-{}", n + 2)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            contract::schedules(&pool, &untouchable)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            person::payroll_numbers(&pool, &k.0, &untouchable)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(audit_count(&pool).await, audits + 6);
+        // HR still changes those of an employee; an unknown person is not found.
+        set_contract(&e, &s.hr, s.emp_a, week).await.unwrap();
+        set_payroll_number(&e, &s.hr, s.emp_a, Some("P-9"))
+            .await
+            .unwrap();
+        let r = set_contract(&e, &s.hr, Uuid::new_v4(), week).await;
+        assert_eq!(r.unwrap_err(), HoursError::NotFound);
+        let r = set_payroll_number(&e, &s.hr, Uuid::new_v4(), Some("P-8")).await;
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
     }
 
@@ -2207,5 +3402,390 @@ mod tests {
         correct(&e, &s.mgr_a, s.emp_a, d(2), change, REASON, now())
             .await
             .unwrap();
+    }
+
+    // --- own hours ("Mijn uren") ---
+
+    fn own_day(dto: &MyHoursDto, date: NaiveDate) -> &MyDayDto {
+        dto.days.iter().find(|d| d.date == date).unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_shows_only_the_own_days(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        eva_monday(&pool, &k, &s).await;
+        clock(
+            &pool,
+            &k,
+            s.emp_b,
+            s.site_b,
+            EventKind::Start,
+            at(2, 8, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_b,
+            s.site_b,
+            EventKind::Stop,
+            at(2, 17, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        let mine = my_hours(&e, s.emp_a, d(2), d(8), now()).await.unwrap();
+        assert_eq!(mine.days.len(), 1, "only the own Monday");
+        assert_eq!((mine.from, mine.to), (d(2), d(8)));
+        let mon = &mine.days[0];
+        assert_eq!(mon.date, d(2));
+        // Brussels is on CET (UTC+1) in March: 07:00 UTC reads 08:00 on the wall clock.
+        assert_eq!(
+            (mon.start.as_deref(), mon.stop.as_deref()),
+            (Some("08:00"), Some("16:30"))
+        );
+        assert_eq!(
+            (mon.break_minutes, mon.worked_minutes, mon.contract_minutes),
+            (30, 480, 0)
+        );
+        // Eva's stop was recorded outside the school.
+        assert!(mon.out_of_zone && !mon.corrected && !mon.missing_stop);
+        // Bob only sees his own Monday.
+        let his = my_hours(&e, s.emp_b, d(2), d(8), now()).await.unwrap();
+        assert_eq!(his.days.len(), 1);
+        assert_eq!(
+            (his.days[0].start.as_deref(), his.days[0].stop.as_deref()),
+            (Some("09:00"), Some("18:00"))
+        );
+        assert!(!his.days[0].out_of_zone);
+        // Without events or contract there are no days, but the weeks of the period are there:
+        // two, since the period starts on a Sunday.
+        let none = my_hours(&e, s.mgr_a.person_id, d(1), d(8), now())
+            .await
+            .unwrap();
+        assert!(none.days.is_empty());
+        assert_eq!(
+            none.weeks.iter().map(|w| w.monday).collect::<Vec<_>>(),
+            [d(2) - chrono::Duration::days(7), d(2)]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_shows_the_wall_clock_of_the_organisation_time_zone(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Tuesday 9 June 2026: Brussels is on CEST (UTC+2) then.
+        let june = |day: u32, h: u32| Utc.with_ymd_and_hms(2026, 6, day, h, 42, 0).unwrap();
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            june(9, 5),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            june(9, 13),
+            ZoneStatus::InZone,
+        )
+        .await;
+        let date = NaiveDate::from_ymd_opt(2026, 6, 9).unwrap();
+        let mine = my_hours(&e, s.emp_a, date, date, june(10, 12))
+            .await
+            .unwrap();
+        assert_eq!(
+            (mine.days[0].start.as_deref(), mine.days[0].stop.as_deref()),
+            (Some("07:42"), Some("15:42"))
+        );
+        assert_eq!(mine.days[0].worked_minutes, 480 - 30);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_applies_corrections_and_says_so(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (_, stop) = eva_monday(&pool, &k, &s).await;
+        correct(
+            &e,
+            &s.hr,
+            s.emp_a,
+            d(2),
+            CorrectionChangeDto::Replace {
+                event_id: stop,
+                new_time: at(2, 15, 0).timestamp_millis(),
+            },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let mine = my_hours(&e, s.emp_a, d(2), d(2), now()).await.unwrap();
+        let mon = &mine.days[0];
+        assert_eq!(mon.stop.as_deref(), Some("16:00"));
+        assert_eq!(mon.worked_minutes, 480 - 30);
+        assert!(mon.corrected);
+        // The moved stop no longer counts as recorded outside the school.
+        assert!(!mon.out_of_zone);
+
+        // A start without a stop on a day that is over is flagged; a missing location is not
+        // "outside the school".
+        clock(
+            &pool,
+            &k,
+            s.emp_b,
+            s.site_b,
+            EventKind::Start,
+            at(3, 7, 0),
+            ZoneStatus::NoLocation,
+        )
+        .await;
+        let before = my_hours(&e, s.emp_b, d(3), d(3), now()).await.unwrap();
+        let tue = &before.days[0];
+        assert_eq!(
+            (tue.start.as_deref(), tue.stop.as_deref()),
+            (Some("08:00"), None)
+        );
+        assert!(tue.missing_stop && !tue.out_of_zone && !tue.corrected);
+        // The added stop closes the day; the day is then "aangepast".
+        correct(
+            &e,
+            &s.hr,
+            s.emp_b,
+            d(3),
+            CorrectionChangeDto::Add {
+                kind: EventKind::Stop,
+                time: at(3, 16, 0).timestamp_millis(),
+            },
+            REASON,
+            now(),
+        )
+        .await
+        .unwrap();
+        let closed = my_hours(&e, s.emp_b, d(3), d(3), now()).await.unwrap();
+        let after = own_day(&closed, d(3));
+        assert_eq!(after.stop.as_deref(), Some("17:00"));
+        assert!(!after.missing_stop && after.corrected);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_refuses_long_periods_and_a_start_after_today(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // now() is Tuesday 10 March, 13:00 in Brussels.
+        let today = d(10);
+        assert!(
+            my_hours(
+                &e,
+                s.emp_a,
+                today - chrono::Duration::days(61),
+                today,
+                now()
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            my_hours(
+                &e,
+                s.emp_a,
+                today - chrono::Duration::days(62),
+                today,
+                now()
+            )
+            .await
+            .unwrap_err(),
+            HoursError::Invalid("range")
+        );
+        // The 62 days count the asked period, before it is cut at today.
+        assert_eq!(
+            my_hours(
+                &e,
+                s.emp_a,
+                NaiveDate::from_ymd_opt(2026, 1, 9).unwrap(),
+                d(17),
+                now()
+            )
+            .await
+            .unwrap_err(),
+            HoursError::Invalid("range")
+        );
+        // The end is cut at today, also for a period that reaches into next week.
+        let cut = my_hours(&e, s.emp_a, d(3), d(17), now()).await.unwrap();
+        assert_eq!((cut.from, cut.to, cut.today), (d(3), d(10), d(10)));
+        assert!(cut.weeks.last().unwrap().monday <= d(10));
+        // Only a start after today is refused.
+        assert_eq!(
+            my_hours(&e, s.emp_a, d(11), d(17), now())
+                .await
+                .unwrap_err(),
+            HoursError::Invalid("range")
+        );
+        // Today is decided in the organisation time zone: 23:30 UTC on 10 March is 11 March
+        // in Brussels.
+        let late = at(10, 23, 30);
+        let evening = my_hours(&e, s.emp_a, d(5), d(11), late).await.unwrap();
+        assert_eq!((evening.to, evening.today), (d(11), d(11)));
+        assert_eq!(
+            my_hours(&e, s.emp_a, d(12), d(14), late).await.unwrap_err(),
+            HoursError::Invalid("range")
+        );
+    }
+
+    /// What the screen asks for: the four weeks around the date of the device, up to the day
+    /// after it (the client's `request`).
+    fn screen_request(today: NaiveDate) -> (NaiveDate, NaiveDate) {
+        (
+            monday_of(today - chrono::Duration::days(1)) - chrono::Duration::days(21),
+            today + chrono::Duration::days(1),
+        )
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_cuts_the_screen_period_at_today(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        eva_monday(&pool, &k, &s).await;
+        // Wednesday 11 March 2026, 13:00 in Brussels; Eva worked this morning.
+        for (kind, h) in [(EventKind::Start, 7), (EventKind::Stop, 11)] {
+            clock(
+                &pool,
+                &k,
+                s.emp_a,
+                s.site_a,
+                kind,
+                at(11, h, 0),
+                ZoneStatus::InZone,
+            )
+            .await;
+        }
+        set_contract(&e, &s.hr, s.emp_a, [456, 456, 228, 456, 456, 0, 0])
+            .await
+            .unwrap();
+        let wednesday = d(11);
+        let (from, to) = screen_request(wednesday);
+        assert_eq!(
+            (from, to),
+            (NaiveDate::from_ymd_opt(2026, 2, 16).unwrap(), d(12))
+        );
+        let mine = my_hours(&e, s.emp_a, from, to, at(11, 12, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            (mine.from, mine.to, mine.today),
+            (from, wednesday, wednesday)
+        );
+        assert!(mine.days.iter().all(|day| day.date <= wednesday));
+        // Four weeks; this week only counts Monday to today.
+        assert_eq!(
+            mine.weeks.iter().map(|w| w.monday).collect::<Vec<_>>(),
+            [from, d(2) - chrono::Duration::days(7), d(2), d(9)]
+        );
+        assert_eq!(mine.weeks[3].contract_minutes, 456 + 456 + 228);
+        let this_week: Vec<NaiveDate> = mine
+            .days
+            .iter()
+            .map(|day| day.date)
+            .filter(|date| *date >= d(9))
+            .collect();
+        assert_eq!(this_week, [d(9), d(10), d(11)]);
+        assert_eq!(own_day(&mine, d(11)).stop.as_deref(), Some("12:00"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_does_not_flag_an_uncertain_location_as_outside(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Monday starts from a reading that is too inaccurate to tell; Tuesday clearly elsewhere.
+        for (day, zone) in [(2, ZoneStatus::Uncertain), (3, ZoneStatus::OutOfZone)] {
+            for (kind, h) in [(EventKind::Start, 7), (EventKind::Stop, 15)] {
+                clock(
+                    &pool,
+                    &k,
+                    s.emp_a,
+                    s.site_a,
+                    kind,
+                    at(day, h, 0),
+                    if kind == EventKind::Start {
+                        zone
+                    } else {
+                        ZoneStatus::InZone
+                    },
+                )
+                .await;
+            }
+        }
+        let mine = my_hours(&e, s.emp_a, d(2), d(3), now()).await.unwrap();
+        assert!(
+            !own_day(&mine, d(2)).out_of_zone,
+            "uncertain is not outside"
+        );
+        assert!(own_day(&mine, d(3)).out_of_zone);
+        // The staff overview keeps counting an uncertain location as out of zone.
+        let staff = hours(&e, &s.admin, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        assert!(staff.people[0].days[0].flags.out_of_zone);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn my_hours_totals_each_week(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        eva_monday(&pool, &k, &s).await;
+        // Tuesday 08:00 to 13:00 local: 300 minutes, under the 360 of the break rule.
+        for (kind, h) in [(EventKind::Start, 7), (EventKind::Stop, 12)] {
+            clock(
+                &pool,
+                &k,
+                s.emp_a,
+                s.site_a,
+                kind,
+                at(3, h, 0),
+                ZoneStatus::InZone,
+            )
+            .await;
+        }
+        set_contract(&e, &s.hr, s.emp_a, [456, 456, 228, 456, 456, 0, 0])
+            .await
+            .unwrap();
+        // The period ends today (10 March), the latest day the server allows.
+        let mine = my_hours(&e, s.emp_a, d(2), d(10), now()).await.unwrap();
+        // The worked days, plus the contract days up to today.
+        assert_eq!(
+            mine.days.iter().map(|d| d.date).collect::<Vec<_>>(),
+            [d(2), d(3), d(4), d(5), d(6), d(9), d(10)]
+        );
+        let week = |monday: u32, worked: u32, contract: u32| MyWeekDto {
+            monday: d(monday),
+            worked_minutes: worked,
+            contract_minutes: contract,
+            deviation_minutes: i32::try_from(worked).unwrap() - i32::try_from(contract).unwrap(),
+        };
+        assert_eq!(
+            mine.weeks,
+            [
+                week(2, 780, 2052),
+                // Today's contract counts, the rest of the week does not yet.
+                week(9, 0, 912),
+            ]
+        );
+        // A period that starts mid-week only counts the days it holds.
+        let part = my_hours(&e, s.emp_a, d(4), d(8), now()).await.unwrap();
+        assert_eq!(part.weeks, [week(2, 0, 1140)]);
     }
 }

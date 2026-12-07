@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use dioxus::core::Runtime;
 use js_sys::{Function, Reflect};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -101,6 +102,37 @@ pub fn is_standalone() -> bool {
     media || ios
 }
 
+/// Moves the keyboard and screen reader focus to the first element that matches `selector`.
+/// Does nothing when there is none, or when it cannot be focused.
+pub fn focus(selector: &str) {
+    let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(selector).ok().flatten())
+    else {
+        return;
+    };
+    let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let _ = element.focus();
+}
+
+/// True when nothing has the focus: `document.activeElement` is the body or null, as after the
+/// element that had it was removed. A screen that moves the focus on after its own DOM change
+/// checks this, so it does not take the focus away from wherever the person put it meanwhile.
+pub fn focus_is_lost() -> bool {
+    let active = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+        .map(|element| element.tag_name());
+    focus_lost_on(active.as_deref())
+}
+
+/// [`focus_is_lost`] for the tag name of `document.activeElement`, `None` when there is none.
+pub fn focus_lost_on(active_tag: Option<&str>) -> bool {
+    active_tag.is_none_or(|tag| tag.eq_ignore_ascii_case("body"))
+}
+
 /// Best-effort haptic feedback; silently does nothing where unsupported (e.g. iOS).
 pub fn vibrate(ms: u32) {
     if let Some(window) = web_sys::window() {
@@ -108,10 +140,44 @@ pub fn vibrate(ms: u32) {
     }
 }
 
+/// Whether the page is on screen, from what `document.visibilityState` says. Hidden, prerendered
+/// and anything unknown count as "not on screen".
+pub fn page_is_visible(visibility_state: Option<&str>) -> bool {
+    visibility_state == Some("visible")
+}
+
+/// Calls `on_visible` whenever the page becomes visible again (the app returns to the
+/// foreground). Call it once, early, from inside the Dioxus runtime: the callback then runs
+/// there too, through `Runtime::wrap_closure`. Listens for as long as the page lives.
+pub fn on_visible(on_visible: impl Fn() + 'static) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let page = document.clone();
+    let on_change = Runtime::wrap_closure(move |_: web_sys::Event| {
+        let state: String = Reflect::get(page.as_ref(), &"visibilityState".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        if page_is_visible(Some(state.as_str())) {
+            on_visible();
+        }
+    });
+    let handler = Closure::<dyn FnMut(web_sys::Event)>::new(on_change);
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", handler.as_ref().unchecked_ref());
+    // Lives for the whole page.
+    handler.forget();
+}
+
 thread_local! {
     /// The deferred `beforeinstallprompt` event, once captured.
     static INSTALL_EVENT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
     static LISTENING: RefCell<bool> = const { RefCell::new(false) };
+    /// The `(display-mode: standalone)` query, kept alive for its change listener.
+    static STANDALONE_QUERY: RefCell<Option<web_sys::MediaQueryList>> = const { RefCell::new(None) };
+    /// The one listener of [`on_install_change`].
+    static INSTALL_CHANGE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -120,6 +186,21 @@ pub enum InstallError {
     Unavailable,
     #[error("install prompt failed: {0}")]
     Failed(String),
+}
+
+/// Runs `on_change` whenever the install state may have changed while the page is open: a prompt
+/// was captured, the app was installed, or the display mode changed. One listener at a time; the
+/// screen that registers it reads the state again on every call.
+pub fn on_install_change(on_change: impl Fn() + 'static) {
+    INSTALL_CHANGE.with(|listener| *listener.borrow_mut() = Some(Box::new(on_change)));
+}
+
+fn install_changed() {
+    INSTALL_CHANGE.with(|listener| {
+        if let Some(on_change) = &*listener.borrow() {
+            on_change();
+        }
+    });
 }
 
 /// Starts capturing `beforeinstallprompt`. Call once, early at startup; repeated calls are no-ops.
@@ -133,6 +214,7 @@ pub fn init_install_prompt() {
     let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
         event.prevent_default();
         INSTALL_EVENT.with(|e| *e.borrow_mut() = Some(event.into()));
+        install_changed();
     });
     let _ = window
         .add_event_listener_with_callback("beforeinstallprompt", on_event.as_ref().unchecked_ref());
@@ -140,10 +222,18 @@ pub fn init_install_prompt() {
     on_event.forget();
     let on_installed = Closure::<dyn FnMut()>::new(|| {
         INSTALL_EVENT.with(|e| *e.borrow_mut() = None);
+        install_changed();
     });
     let _ = window
         .add_event_listener_with_callback("appinstalled", on_installed.as_ref().unchecked_ref());
     on_installed.forget();
+    // Installing can also switch the display mode without an `appinstalled` event.
+    if let Ok(Some(query)) = window.match_media("(display-mode: standalone)") {
+        let on_mode = Closure::<dyn FnMut()>::new(install_changed);
+        query.set_onchange(Some(on_mode.as_ref().unchecked_ref()));
+        on_mode.forget();
+        STANDALONE_QUERY.with(|slot| *slot.borrow_mut() = Some(query));
+    }
 }
 
 /// True when a captured install prompt is available (Android Chrome and similar).
@@ -198,5 +288,22 @@ mod tests {
         assert_eq!(platform_from_user_agent(mac, 0), Platform::Other);
         assert_eq!(platform_from_user_agent(linux, 0), Platform::Other);
         assert_eq!(platform_from_user_agent("", 0), Platform::Other);
+    }
+
+    #[test]
+    fn only_a_visible_page_is_on_screen() {
+        assert!(page_is_visible(Some("visible")));
+        assert!(!page_is_visible(Some("hidden")));
+        assert!(!page_is_visible(Some("prerender")));
+        assert!(!page_is_visible(None));
+    }
+
+    #[test]
+    fn the_focus_is_lost_on_the_body_or_on_nothing() {
+        assert!(focus_lost_on(None));
+        assert!(focus_lost_on(Some("BODY")), "the tag name as HTML gives it");
+        assert!(focus_lost_on(Some("body")));
+        assert!(!focus_lost_on(Some("BUTTON")));
+        assert!(!focus_lost_on(Some("H1")), "a heading that took it");
     }
 }

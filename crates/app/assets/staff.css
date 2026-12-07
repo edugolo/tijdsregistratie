@@ -11,6 +11,7 @@
   --st-tertiary-container: var(--md-tertiary-container, #ffdcc2);
   --st-on-tertiary-container: var(--md-on-tertiary-container, #2f1500);
   --st-error: var(--md-error, #b3261e);
+  --st-on-error: var(--md-on-error, #ffffff);
   --st-error-container: var(--md-error-container, #ffdad6);
   --st-on-error-container: var(--md-on-error-container, #410002);
   --st-surface: var(--md-surface, #fbf8ff);
@@ -62,6 +63,12 @@
 .st-tab:hover { background: var(--st-high); }
 .st-tab-active, .st-tab-active:hover {
   background: var(--st-secondary-container); color: var(--st-on-secondary-container);
+}
+/* Count of signals (not stopped, no start) on the "Vandaag" tab. */
+.st-tab-badge {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  min-width: 20px; height: 20px; margin-left: 6px; padding: 0 6px; border-radius: 999px;
+  background: var(--st-error); color: var(--st-on-error); font-size: 12px; font-weight: 700;
 }
 .st-account { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .st-nav + .st-account { margin-left: 0; }
@@ -164,7 +171,7 @@
   background: var(--st-primary); color: var(--st-on-primary);
   font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer;
 }
-.st-btn:disabled { opacity: .5; cursor: default; }
+.st-btn:disabled, .st-btn[aria-disabled="true"] { opacity: .5; cursor: default; }
 .st-btn-tonal { background: var(--st-secondary-container); color: var(--st-on-secondary-container); }
 .st-btn-ghost, .st-btn-text { background: transparent; color: var(--st-primary); padding: 0 12px; }
 .st-btn-ghost { border: 1px solid var(--st-outline); padding: 0 24px; }
@@ -193,11 +200,24 @@
 }
 .st-input[aria-invalid="true"] { border-color: var(--st-error); }
 .st-search { flex: 1 1 240px; max-width: 360px; border-radius: 999px; background: var(--st-container); border-color: transparent; }
+/* In a field (a column) the search box keeps its own height; its flex basis is meant for a row. */
+.st-field > .st-search { flex: none; }
 .st-error { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 600; color: var(--st-error); }
 .st-form, .st-form-inline { display: flex; flex-direction: column; gap: 12px; }
+/* A status region stays in the page (so its text is announced when it appears); empty, it takes no room. */
+.st-form > .st-status:empty { margin-bottom: -12px; }
 .st-inline { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .st-inline > .st-input { flex: 1 1 220px; width: auto; }
 .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+/* Signal settings: a time next to "Uit", or a select next to the school's own value. */
+.st-signals { display: flex; flex-direction: column; gap: 12px; }
+.st-signals h2, .st-signals p { margin: 0; }
+.st-signal-start, .st-signal-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.st-signal-start .st-input, .st-signal-row .st-input { flex: 1 1 120px; width: auto; min-width: 0; }
+.st-check-inline { display: inline-flex; align-items: center; gap: 8px; min-height: 48px; cursor: pointer; }
+.st-check-inline input { width: 20px; height: 20px; flex: none; accent-color: var(--st-primary); }
+.st-check-inline input:focus-visible { outline: 3px solid var(--st-primary); outline-offset: 2px; }
+.st-input:disabled { opacity: .5; }
 .st-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .st-radios { display: flex; flex-direction: column; gap: 4px; }
 .st-radio { display: flex; align-items: center; gap: 10px; min-height: 40px; }
@@ -306,6 +326,8 @@
 .st-event-column { flex-direction: column; align-items: flex-start; }
 .st-event-column > .st-inline { align-self: stretch; gap: 4px 8px; }
 .st-event-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+/* The recorded time next to a corrected one, struck through. */
+.st-event-was { margin-left: 6px; color: var(--st-on-variant); font-size: 14px; font-weight: 400; }
 .st-reason { overflow-wrap: anywhere; font-size: 14px; }
 .st-free-text { unicode-bidi: isolate; }
 .st-textarea { padding: 12px 16px; min-height: 88px; resize: vertical; }
@@ -358,6 +380,12 @@
 @media (prefers-reduced-motion: reduce) {
   .st-shell * { transition: none !important; animation: none !important; }
 }
+
+/* Berichten: the compose card and the sent messages */
+.st-count { align-self: flex-end; }
+.st-sent { flex-direction: column; align-items: stretch; gap: 6px; }
+.st-sent-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.st-sent-text { font-size: 16px; color: var(--st-on-surface); }
 
 /* Uren tabs, export, profiles and integrations */
 .st-subnav { display: flex; flex-wrap: wrap; gap: 8px; }

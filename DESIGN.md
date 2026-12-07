@@ -1,6 +1,6 @@
 # DESIGN.md
 
-Design guide for the time registration app. Mockups: `docs/design/flows-and-screens.{html,pdf,png}`.
+Design guide for the time registration app. Mockups: `docs/design/flows-and-screens.{html,pdf,png}` (original, historical) and `docs/design/screens.figcraft` (the screens as built, FigCraft file; `screens.png` is an overview).
 The organisation name and logo in the mockups are placeholders; branding is configurable per deployment.
 
 ## 1. Who we design for
@@ -125,11 +125,12 @@ Employee (mobile first):
 | E1b | Zet de app op je iPhone | 3 illustrated steps; shown in Safari when not installed |
 | E2 | Maak je sleutel aan | passkey registration |
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
-| E4 | Startscherm | greeting, site chip, START, optional message card |
-| E5 | Bezig | "Gestart om …", elapsed time, STOP |
+| E4 | Startscherm | greeting, site chip, START, optional install hint, unread messages as notice cards with "Gelezen" |
+| E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
 | E6 | Niet op school | warning after an out-of-zone registration; never blocks |
-| E7 | Gestopt | day summary |
+| E7 | Gestopt | day summary, unread messages; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
+| E9 | Mijn uren | own hours of this week and the three before, one week at a time; quiet link at the bottom of E4 and E7 |
 
 Manager (laptop and mobile):
 
@@ -142,9 +143,9 @@ Admin:
 
 | Id | Screen | Notes |
 |---|---|---|
-| A1 | Scholen | name, address, map pin + radius, break length, active |
+| A1 | Scholen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
 | A2 | Personen en rollen | assign manager to sites, make admin, deactivate |
-| A0 | Organisatie | name, short name, colour, logo, time zone |
+| A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count |
 
 First-run setup (only when there is no admin yet; laptop first, works on phone):
 
@@ -167,6 +168,11 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
 - Double tap protection: the button is disabled until the server answers or the action is queued.
 - Haptic feedback on success where supported.
 - Errors are shown in place, in one sentence, with one action ("Probeer opnieuw").
+- Missing registrations: "Vandaag" lists a day without a start (from the configured time, only
+  with contract time that weekday) as "Geen start sinds 10:00" and a start without a stop (from
+  the configured time, or the next day) as "Niet gestopt sinds 08:00" under "Aandacht nodig";
+  the "Vandaag" tab shows how many there are. Never colour alone: icon and word, like the other
+  chips.
 
 ## 8. Accessibility
 
@@ -181,4 +187,11 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
 
 - Standalone display, brand colour as theme colour, maskable icon.
 - Install guidance is part of enrollment (E1/E1b), not a separate help page.
+- People who skip it get the offer again on E4 and E7 as a compact, dismissible card (Android with an
+  install prompt: "Installeer de app"; iOS Safari: "Toon hoe" opens E1b). Only when the app is not
+  installed; never on E5 or while a tap is being processed. "Niet nu" hides it for 30 days on that
+  device (`localStorage`). The card's button is a secondary (outlined) button, so START stays the
+  only primary action on the screen. The card goes away the moment the app is installed, also while
+  the page is open; after "Niet nu" and after "Klaar" on E1b, focus moves to START, or on E7 to the
+  heading.
 - Opening the installed app goes straight to E4/E5 when the session is valid.

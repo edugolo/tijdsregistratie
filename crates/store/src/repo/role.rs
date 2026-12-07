@@ -1,5 +1,8 @@
 //! Role assignments: employee and manager are per site, admin and hr (personeelsdienst) are
-//! organisation-wide.
+//! organisation-wide. The `created_at` and `created_by` of a site role are when and by whom the
+//! person joined the site; a change between employee and manager at the same site keeps both,
+//! also when the person holds the two rows (then those of the earlier row)
+//! ([`swap_role_at_site`]), and the role change itself is in `audit_log`.
 
 use std::str::FromStr;
 
@@ -69,6 +72,65 @@ pub async fn assign<'e>(
     Ok(done.rows_affected() > 0)
 }
 
+/// Changes the role `from` into `to` at one site in place, so the row keeps when and by whom
+/// the person joined the site (`created_at` and `created_by`): a site message from before a
+/// promotion from employee to manager (or back) still reaches them. The role change itself is
+/// not stored on the row; the caller writes it to `audit_log`. Who ends with which role is
+/// exactly as with [`revoke`] and [`assign`]: someone who has no `from` there or `to` already
+/// gets that too. With both rows, the `to` row that stays takes the earlier of the two starts,
+/// and with it by whom the person was added then, so the membership start never moves later.
+///
+/// Both roles must be employee or manager, and different: anything else is
+/// [`RepoError::InvalidArgument`] and changes nothing.
+pub async fn swap_role_at_site(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    site_id: Uuid,
+    from: Role,
+    to: Role,
+    by: Option<Uuid>,
+) -> Result<()> {
+    let is_site_role = |role: Role| matches!(role, Role::Employee | Role::Manager);
+    if !is_site_role(from) || !is_site_role(to) || from == to {
+        return Err(RepoError::InvalidArgument("site role swap"));
+    }
+    let moved = sqlx::query(
+        "UPDATE role_assignment SET role = $4 \
+         WHERE person_id = $1 AND site_id = $2 AND role = $3 \
+           AND NOT EXISTS (SELECT 1 FROM role_assignment other \
+                           WHERE other.person_id = $1 AND other.site_id = $2 \
+                             AND other.role = $4)",
+    )
+    .bind(person_id)
+    .bind(site_id)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .execute(&mut *conn)
+    .await?;
+    if moved.rows_affected() == 0 {
+        // The person has `to` already: when the `from` row is the older one, the row that stays
+        // takes its start and its maker, then `from` goes. (Without a `from` this changes
+        // nothing and `assign` starts the membership now.)
+        sqlx::query(
+            "UPDATE role_assignment AS staying \
+             SET created_at = leaving.created_at, created_by = leaving.created_by \
+             FROM role_assignment AS leaving \
+             WHERE staying.person_id = $1 AND staying.site_id = $2 AND staying.role = $4 \
+               AND leaving.person_id = $1 AND leaving.site_id = $2 AND leaving.role = $3 \
+               AND leaving.created_at < staying.created_at",
+        )
+        .bind(person_id)
+        .bind(site_id)
+        .bind(from.as_str())
+        .bind(to.as_str())
+        .execute(&mut *conn)
+        .await?;
+        revoke(&mut *conn, person_id, from, Some(site_id)).await?;
+        assign(&mut *conn, person_id, to, Some(site_id), by).await?;
+    }
+    Ok(())
+}
+
 /// Returns false if the person did not have this role.
 pub async fn revoke<'e>(
     executor: impl PgExecutor<'e>,
@@ -125,6 +187,16 @@ pub async fn employee_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>>
 
 pub async fn managed_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>> {
     sites_with_role(pool, person_id, Role::Manager).await
+}
+
+/// Every site the person has a role at, employee or manager (admin and HR have no site).
+pub async fn role_sites(pool: &PgPool, person_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT site_id FROM role_assignment WHERE person_id = $1 AND site_id IS NOT NULL",
+    )
+    .bind(person_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn is_admin(pool: &PgPool, person_id: Uuid) -> Result<bool> {

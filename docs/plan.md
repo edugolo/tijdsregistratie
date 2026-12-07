@@ -188,6 +188,8 @@ Goal: a leaked database dump or backup, or an SQL-injection read, yields no usab
 - Service worker: cache app shell + WASM; network-first for server functions.
 - Android: Chrome installs a WebAPK; capture `beforeinstallprompt` → own "Installeer de app" button.
 - iOS: no install prompt; detect Safari + not standalone → 3-step "Deel → Zet op beginscherm" screen.
+- After enrollment the offer returns on E4 and E7 as a dismissible hint when the app is not installed
+  and the browser can install (captured prompt, or iOS Safari); "Niet nu" hides it for 30 days per device.
 - Offline clocking: action queued in IndexedDB with client timestamp + location, sent on reconnect;
   UI shows "Bewaard, wordt verstuurd".
 - **Passkeys are bound to the domain (RP ID).** The domain must be final before real enrollment;
@@ -196,7 +198,7 @@ Goal: a leaked database dump or backup, or an SQL-injection read, yields no usab
 ## 8. Screens
 
 Employee: E1 welcome/install, E1b iPhone steps, E2 create passkey, E3 location explanation, E4 START,
-E5 started/STOP, E6 out of zone, E7 day summary, E8 passkey login.
+E5 started/STOP, E6 out of zone, E7 day summary, E8 passkey login, E9 own hours ("Mijn uren").
 Manager: M1 Mijn team (add employee, link device, status today), M2 QR code (countdown, switches to
 "Gekoppeld").
 Admin: A0 organisation settings (name, short name, colour, logo, time zone), A1 sites, A2 people
@@ -209,19 +211,33 @@ UI strings in one i18n module: nl-BE first, fr-BE and en next.
 Encrypted columns marked 🔒.
 
 - `organisation_settings` — single row: display name, short name, brand colour, logo (bytea, nullable),
-  time zone, retention days, zone defaults, setup_completed_at
+  time zone, retention days (`location_retention_days` for coordinates and clock notes,
+  `message_retention_days` for message bodies), zone defaults, setup_completed_at, signal settings
+  (`missing_start_after` time of day, NULL = off; `missing_stop_after_minutes`)
 - `setup_code` — code_hash, created_at, used_at (only while in setup mode)
-- `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text)
+- `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text),
+  optional signal overrides `missing_start_after` and `missing_stop_after_minutes` (NULL = as the organisation)
   *(site location is not personal data and is needed in plaintext for the zone check)*
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
-  `payroll_number_index`, unique when present, for API lookups), active, created_by, created_at
-- `role_assignment` — person_id, role, site_id (nullable), created_by, created_at
+  `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
+  created_by, created_at
+- `role_assignment` — person_id, role, site_id (nullable), created_by, created_at (for a site role: when
+  and by whom the person joined the site; a change between employee and manager at the same site keeps
+  both, and when someone holds both roles there the row that stays takes the earlier start and by whom
+  the person was added then, so site messages from before a promotion still reach them; the role change
+  itself is only in `audit_log`)
 - `enrollment_token` — token_hash, person_id, issued_by, expires_at, used_at
 - `passkey` — id, person_id, credential (JSONB), label (coarse device description from the User-Agent, max 60 chars), created_at, last_used_at, revoked_at, revoked_by
 - `session` — managed by the `tower-sessions` store
 - `time_event` — id, person_id, kind (start|stop), server_ts, client_ts, site_id, location 🔒
   (lat, lng, accuracy as one encrypted blob, nullable after purge), zone_status, source, created_at
   — **append-only**
+- `message` — id, author_id → person, audience (`person` | `site` | `organisation`; the database checks
+  that exactly the matching one of person_id → person, site_id → site is set), body 🔒 (NULL after the
+  retention purge), created_at, withdrawn_at, withdrawn_by → person (both NULL or both set). Rows are
+  never deleted: a trigger only allows withdrawing once and the purge (see "v0.0.1: internal messages").
+- `message_receipt` — message_id → message, person_id → person, read_at; primary key (message_id,
+  person_id); append-only.
 - `audit_log` — id, actor_id, action, entity, entity_id, changed_fields, at (no plaintext personal data)
 - `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday
 - `correction` — id, time_event_id | target_correction_id | neither, person_id, kind, corrected_ts,
@@ -229,6 +245,14 @@ Encrypted columns marked 🔒.
   event, voids it, or (no target) adds a missing event; an addition can itself be replaced or voided
   through `target_correction_id`. The latest correction per target wins; `time_event` is never touched.
   A correction keeps its target on the same local day. Audit rows never contain the reason.
+  A replacement in the minute its target already has changes nothing and is refused with an
+  error of its own (400 `same-time`): staff see and enter times as `HH:MM`, so a raw event with
+  seconds (08:12:34) and its replacement on 08:12 are the same time to them. `created_at` is the time of the insert, taken under the person lock, so concurrent
+  corrections are ordered as they were applied. The day detail also says what each replacement
+  replaced (`previous_at`: the time its target had just before, as recorded, set by an earlier
+  correction or added with) and shows the recorded time of a moved event next to its effective
+  time (`original_at`); both come from `domain::correction_history`, which walks the corrections
+  of a day in the order they win.
 - `period_validation` — id, site_id, period_start, period_end (inclusive), validated_by, validated_at,
   reopened_by, reopened_at. Rows are never deleted; reopening only fills the `reopened_*` columns
   (trigger). The repository refuses overlapping active validations of a site (per-site advisory lock).
@@ -242,7 +266,16 @@ Encrypted columns marked 🔒.
   validation that overlaps an active one of the same site. A manager cannot correct their own
   hours (HR and admins can). Night shifts crossing midnight are split per local day (known
   limitation): each day is computed, corrected and validated on its own.
-- Reserved for next steps: `contract_type`, `export_batch`, `message`.
+- `contract_type` — id, code (1 to 20 chars `A-Za-z0-9_-`, the first a letter or digit; unique
+  without regard to case), label (1 to 60 chars on one line, free-text character rule), active,
+  created_at. What kind of contract a person has (lastenboek 6.7): organisation configuration in
+  plaintext, not personal data. `person.contract_type_id` points at it. Admins manage the list
+  under Instellingen › Contracttypes; HR and admins set a person's type, contract minutes and
+  payroll number only on people they may manage (not admins, HR members or themselves), each
+  change under the admin-change lock. Deactivating a type keeps every assignment; only active
+  types can be assigned. The code is exported (`contract_type` export field) and returned by the
+  API (`GET /people`).
+- Reserved for next steps: `export_batch`.
 
 ## 10. Repository layout
 
@@ -375,7 +408,8 @@ instance skips the run), reads `location_retention_days`, nulls `time_event.loca
 (`last_location_purge_at`, `last_location_purge_count`, `last_note_purge_count`) in one transaction.
 Logs hold only the counts and the cutoff. A failed run is logged and retried at the next interval.
 Admins see the last run on the organisation settings screen. `admin purge-locations` stays for manual
-use and runs the same function (with an optional `--before` cutoff).
+use and runs the same function (with an optional `--before` cutoff for coordinates and clock notes;
+message texts always follow `message_retention_days`).
 
 ## v0.0.1: clock note
 
@@ -452,3 +486,128 @@ same link.
   `X-Forwarded-For`, set `TRUST_PROXY_HEADERS=true`, or every client shares one per-client bucket of
   50. Every failure is one generic `token-invalid`, and the database holds only a keyed hash of the
   short-lived code.
+
+## v0.0.1: internal messages
+
+A manager, HR member or admin sends a short text to one person, one site or the whole organisation
+(lastenboek 6.6); the recipients see the unread messages the next time they open the app. Version 1
+is one-way (staff to employees); replies, push and e-mail are later roadmap items.
+
+- **Data model**: `message` (`id`, `author_id`, `audience`, `person_id` | `site_id`, `body_enc`,
+  `created_at`, `withdrawn_at`, `withdrawn_by`) and `message_receipt` (`message_id`, `person_id`,
+  `read_at`, primary key over both). The body is free text, so it is encrypted with associated data
+  `message || body || id`. Rows are never deleted: the trigger `message_guard` only allows setting
+  `withdrawn_at`/`withdrawn_by` together once, and setting `body_enc` to NULL with every other column
+  unchanged; `TRUNCATE` is refused and receipts are append-only. Like locations and clock notes,
+  message bodies are not part of key rotation; keep older key versions until the messages written
+  with them are purged.
+- **Recipients are resolved at read time** (SQL function `message_reaches`): only active people
+  are recipients. A person message reaches that person; a site message reaches everyone whose
+  earliest employee or manager role at the site existed when the message was sent (so nobody gets
+  messages from before they joined the site, and a promotion at the same site keeps the older
+  ones); an organisation message reaches every active person who existed when it was sent. The author never receives their own message. The same rule decides
+  the inbox (`/api/messages/inbox`: after an indexable prefilter on the audience, unread, not
+  withdrawn, not purged, oldest first, at most 20), what `mark_messages_read` may mark (ids
+  outside the caller's inbox change nothing; idempotent; at most 100 ids per call) and the
+  recipient and read counts of the "sent" list.
+- **Retention**: the daily retention purge also nulls `body_enc` of messages older than
+  `message_retention_days` (default 365), in its own statement and with its own cutoff, in the same
+  transaction and recorded run (`last_message_purge_count`). An explicit cutoff (`admin
+  purge-locations --before`) applies to coordinates and clock notes only; messages always use
+  `message_retention_days`. Purged messages stay listed without their text and leave the inbox.
+- **Rules (server)**: a body is 1 to 1000 characters once trimmed, with the character rules of
+  correction reasons and clock notes (`domain::check_message`; the client uses
+  `domain::MESSAGE_MAX_CHARS`). A manager sends to one person or one site only when that person has
+  a role at one of their sites, or the site is one of theirs; never to `organisation`. HR and admins
+  reach any person, any active site and the organisation. Nobody sends to an inactive person or
+  site, or to themselves. Withdrawing (`message.withdrawn`) is for the author, HR and admins; a
+  withdrawn message is no longer shown and a second withdrawal changes nothing. `message.sent`
+  records the audience kind (`changed_fields` `["audience:site"]`); the body never reaches the audit
+  log. The "sent" list shows managers the site messages to their sites (of any author) and the
+  person messages they wrote themselves, HR and admins everything, newest first (at most 100);
+  names and bodies are decrypted only there and in the inbox of the recipient.
+- **Screens**: on the employee day screens (E4, E5, E7) the unread messages stand under the START
+  or STOP button as notice cards, oldest first, at most three; "Je hebt N nieuwe berichten" only
+  when more are waiting. A card shows the author's first name, the date and time in the
+  organisation time zone (`Me.timezone`), the text as it was typed (never HTML, line breaks kept)
+  and "Gelezen", which removes the card once the server confirmed (the focus then moves to the
+  button of the card that takes its place, to the card before it when it was the last one shown,
+  or else to the main button, on the day summary to the heading; decided from the cards as they
+  are when the server confirms, and only when the focus went with the card, so it is never taken
+  from wherever the person moved on meanwhile); a failed "Gelezen" keeps the card and says so.
+  The cards sit in a polite live region, so cards that arrive are announced. The messages load
+  after the day state and never delay a registration, again after every registration and
+  whenever the app returns to the foreground (`visibilitychange`).
+  On Mensen, a second view `?view=berichten` holds the compose card (Eén persoon via the name
+  search, Een school, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
+  and the server's rule checked client-side; submitting shows every problem at once, and
+  "Verstuurd." is a status region that is always in the page) and the sent list (audience, author,
+  date and time, "x van y gelezen", the text or "Deze tekst is niet meer bewaard.", "Ingetrokken
+  op" and "Intrekken" for the author, HR and admins). "Bericht sturen" in the person panel opens that
+  view with the person chosen (`&to=<id>`).
+
+## v0.0.1: own hours ("Mijn uren")
+
+Employees consult their own history (lastenboek 6.5) on `/mijn-uren`: a quiet text link at the
+bottom of E4 and E7 opens a screen with this week and the three weeks before it, one week at a
+time ("Week ervoor" / "Week erna", no date pickers). One row per day with events or contract
+time (`ma 24 nov · 07:42 – 15:30 · 7 u 18`) with the marks "aangepast", "geen start", "niet
+gestopt", "bezig" (today, started and not stopped) and "buiten de school", and the totals of the
+week (worked, contract, difference; the current week says "(tot vandaag)").
+
+- **Server**: `POST /api/hours/my` (`my_hours(from, to)`) is for any signed-in person and reads
+  only that person: the person comes from the session, no request can name another one. It reuses
+  the day computation of the Uren overview (`server::hours`: effective events after corrections,
+  the break rule of the site of the day's first event, contract minutes per weekday) over at most
+  62 asked days. The screen asks for the four weeks around the date of the device up to the day
+  after, so the end is usually cut at today in the organisation time zone; only a start after
+  today is refused. The answer names that today and
+  holds no coordinates, no correction reasons or authors (only that a day was corrected) and
+  nothing of other people; start and stop are `HH:MM` on the wall clock of the organisation time
+  zone. "Buiten de school" is only for a registration strictly outside the zone; an inaccurate
+  location reading is not flagged here (the staff overview keeps counting it). Reading writes no
+  audit row.
+- **Days and weeks**: a day is listed when it has events or corrections, or (up to and including
+  today) contract minutes, exactly as in Uren. So the contract of today already counts in the
+  totals of the running week, and a start on a past day without a stop counts minutes until now
+  (marked "niet gestopt") until a manager corrects it. Every week (Monday to Sunday) of the period
+  has its totals. The weeks on screen follow the organisation's today, not the date of the device.
+
+## v0.0.1: signals for missing registrations (lastenboek 6.1)
+
+Staff already saw "Nog niet gestart" and "Niet gestopt"; from when a missing start or stop is a
+problem is now configurable, and the app draws attention to it.
+
+- **Settings**: `organisation_settings.missing_start_after` (local time of day in the organisation
+  time zone, default 10:00, NULL = signal off) and `missing_stop_after_minutes` (default 720,
+  1 to 1440). A school may override either value or switch the start signal off
+  (`site.missing_start_after`, `site.missing_stop_after_minutes`, `site.missing_start_off`; NULL =
+  as the organisation; off and a time together is refused). The settings that apply to a person's
+  day (`domain::settings_at`, `domain::most_lenient`) come from the school of the day's first
+  recorded effective event; without events, the most lenient of the person's employee schools
+  (off as soon as one school is off, else the latest start time, the largest stop time); without
+  schools, the organisation. Configuration, not personal data, so plaintext. Admins change them
+  under Instellingen › Organisatie ("Signalen") and › Scholen; the audit rows (`settings.updated`,
+  `site.updated`) name the changed fields only, and an unchanged save writes nothing.
+- **Decision** (`domain::missing_signal`, pure): a day with an open start is "niet gestopt" once
+  the day is over, or today once `missing_stop_after_minutes` have passed since the open start; a
+  day with contract minutes for that weekday and no start is "geen start" once the local time has
+  reached `missing_start_after` (also on a day that is over). A missing stop wins: whoever never
+  stopped cannot have started again. Corrections count: the effective events decide.
+- **Vandaag**: the day's status comes from its effective events, so a start added by a correction
+  shows as started. Both signals appear under "Aandacht nodig" with a chip ("Geen start sinds
+  10:00", "Niet gestopt sinds 08:00") and are counted (`not_started`, `not_stopped`, `signals`);
+  the "Vandaag" tab of the staff app bar shows the number of signals in the scope
+  (`POST /api/staff/today/signal-count`: the same decision as the overview, decrypting nothing).
+  Same scope as the rest of the page (managers their schools, HR and admins all). The forgotten
+  stop of an earlier day is decided on that day's effective events, so a correction fixes it.
+- **Uren**: the day flag "Geen start" next to "Niet gestopt" (today's "Niet gestopt" now also
+  appears once the configured time has passed, not only the next day); both count as open points
+  before a period is validated.
+- **Limits**: the signals do not know holidays or absences yet (the absence model is on the
+  roadmap), so a day off with contract time shows as "Geen start" until the contract or the day is
+  corrected. A night shift that crosses midnight is flagged by the earlier-day rule (the previous
+  day's start is still open), not by the minutes setting. Nobody gets a missing start from before
+  the person was created (`person.created_at`; moving someone to another school does not change
+  that).
+- No push or e-mail (roadmap); the API gets nothing new.

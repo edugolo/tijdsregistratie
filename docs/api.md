@@ -77,14 +77,17 @@ curl -H "Authorization: Bearer $TIJD_API_KEY" \
     "active": true,
     "roles": ["employee"],
     "sites": ["3f1d6a52-6c1e-4f6e-8a3f-0b8c5d2e9a11"],
-    "device_linked": true
+    "device_linked": true,
+    "contract_type": "contractueel"
   }
 ]
 ```
 
 `roles` lists `employee`, `manager`, `hr` and `admin`; `sites` the sites the person has a role at
-(admin and HR have none). A key restricted to sites sees the employees of those sites, and of each
-only the roles and sites within the key's sites; an unrestricted key sees everyone.
+(admin and HR have none). `contract_type` is the code of the person's contract type (under
+Instellingen > Contracttypes), `null` without one; it stays when the type is deactivated. The API
+does not change contract types. A key restricted to sites sees the employees of those sites, and
+of each only the roles and sites within the key's sites; an unrestricted key sees everyone.
 
 ### `PUT /api/v1/people/{external_id}`
 

@@ -19,6 +19,7 @@ use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use export::{ExportKind, ExportOutput, ExportPeriod, ExportRow, Profile, SourceMode, TimeBasis};
 use sqlx::PgPool;
+use store::repo::contract_type;
 use store::repo::export_batch::{self, Batch, NewBatch};
 use store::repo::export_profile::{self, StoredProfile};
 use store::repo::role::StaffScope;
@@ -124,6 +125,7 @@ impl From<HoursError> for ExportError {
             HoursError::Forbidden => Self::Forbidden,
             HoursError::NotFound => Self::NotFound,
             HoursError::Invalid(what) => Self::Invalid(what),
+            HoursError::SameTime => Self::Invalid("time"),
             HoursError::PeriodValidated | HoursError::Conflict(_) | HoursError::Internal => {
                 Self::Internal
             }
@@ -566,6 +568,7 @@ pub async fn export_rows(
     let overview = hours_of(env, tz, people, from, to, now).await?;
     let ids: Vec<Uuid> = overview.people.iter().map(|p| p.person_id).collect();
     let payroll = person::payroll_numbers(env.pool, env.keys, &ids).await?;
+    let contract_types = contract_type::codes_for(env.pool, &ids).await?;
 
     let (from_utc, _) = day_bounds(tz, from)?;
     let (_, to_utc) = day_bounds(tz, to)?;
@@ -617,6 +620,11 @@ pub async fn export_rows(
             rows.push(ExportRow {
                 person_key: key.cloned().unwrap_or_default(),
                 person_name: p.name.clone(),
+                // Also the code of a deactivated type: the person keeps it.
+                contract_type: contract_types
+                    .get(&p.person_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 site_code: site.and_then(|s| s.cost_centre.clone()),
                 date: day.date,
                 start: day.start.and_then(|ms| local_time(tz, ms)),
@@ -1334,6 +1342,54 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ExportError::Blocked(ref pr) if pr.missing_payroll.len() == 1));
         assert_eq!(batch_count(&pool).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rows_carry_the_contract_type_code(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let ct = hours::create_contract_type(&e, &s.admin, "contractueel", "Contractueel")
+            .await
+            .unwrap();
+        hours::set_person_contract_type(&e, &s.hr, s.eva, Some(ct.id))
+            .await
+            .unwrap();
+        // Deactivated in the meantime: Eva keeps it, so her rows keep the code.
+        hours::set_contract_type_active(&e, &s.admin, ct.id, false)
+            .await
+            .unwrap();
+        let sites = [s.site_a, s.site_b];
+        let p = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        let of = |key: &str| -> Vec<&str> {
+            p.rows
+                .iter()
+                .filter(|r| r.person_key == key)
+                .map(|r| r.contract_type.as_str())
+                .collect()
+        };
+        assert_eq!(of("P001"), ["contractueel"; 5]);
+        assert_eq!(of("P002"), [""]);
+        // A column of a custom profile hands the code to the payroll software; the shipped
+        // profiles are unchanged.
+        let toml = "profile_version = 1\nname = \"Types\"\nformat = \"csv\"\n\
+                     [[columns]]\nheader = \"k\"\nfield = \"person_key\"\n\
+                     [[columns]]\nheader = \"t\"\nfield = \"contract_type\"\n";
+        let stored = save_profile(&pool, &s.admin, None, "Types", toml)
+            .await
+            .unwrap();
+        let out = file(&e, &s.hr, &stored.key, &sel(&sites), now())
+            .await
+            .unwrap();
+        let text = decode(&out);
+        assert!(
+            text.contains("P001;contractueel\r\n") && text.contains("P002;\r\n"),
+            "{text}"
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

@@ -1,5 +1,6 @@
 //! People. The display name is stored encrypted; `name_index` is a blind index for exact lookups.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -198,6 +199,37 @@ pub async fn is_active<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<bool> {
     Ok(active.unwrap_or(false))
 }
 
+/// When each of the given people was created (absent people are not in the map), without
+/// decrypting anything. The person, not a role row: moving someone to another school replaces
+/// the role rows, not the person.
+pub async fn created_at(
+    pool: &PgPool,
+    person_ids: &[Uuid],
+) -> Result<HashMap<Uuid, DateTime<Utc>>> {
+    Ok(
+        sqlx::query_as("SELECT id, created_at FROM person WHERE id = ANY($1)")
+            .bind(person_ids)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// The ids of the active employees of any of `site_ids`, without decrypting anything.
+pub async fn ids_for_sites(pool: &PgPool, site_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if site_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT p.id FROM person p WHERE p.active AND p.id IN \
+         (SELECT person_id FROM role_assignment WHERE role = 'employee' AND site_id = ANY($1))",
+    )
+    .bind(site_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Employees of any of `site_ids`, sorted by name.
 pub async fn list_people_for_sites(
     pool: &PgPool,
@@ -216,6 +248,32 @@ pub async fn list_people_for_sites(
     .fetch_all(pool)
     .await?;
     decrypt_sorted(rows, keys)
+}
+
+/// Display names of the given people, by id; people without a row are left out. Meant for a
+/// page's worth of ids (the authors of a list). Never log the result.
+pub async fn display_names<'e>(
+    executor: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, PersonRow>(concat!(
+        "SELECT ",
+        person_columns!(),
+        " FROM person WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(executor)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            let p = r.decrypt(keys)?;
+            Ok((p.id, p.display_name))
+        })
+        .collect()
 }
 
 pub async fn list_all_people(pool: &PgPool, keys: &DataKeys) -> Result<Vec<Person>> {
@@ -296,4 +354,37 @@ pub async fn find_by_payroll_number<'e>(
             .fetch_optional(db)
             .await?,
     )
+}
+
+/// Sets (`Some`) or clears (`None`) the person's contract type, an id so no encryption is needed.
+/// The caller checks that the type exists and is active. Returns false if the person does not
+/// exist; an unknown type is refused by the database.
+pub async fn set_contract_type_id<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    contract_type_id: Option<Uuid>,
+) -> Result<bool> {
+    let done = sqlx::query("UPDATE person SET contract_type_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(contract_type_id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The contract type of the given people, also of a deactivated type (people without one are
+/// absent).
+pub async fn contract_type_ids<'e>(
+    db: impl PgExecutor<'e>,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Uuid>> {
+    Ok(sqlx::query_as(
+        "SELECT id, contract_type_id FROM person \
+         WHERE id = ANY($1) AND contract_type_id IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect())
 }

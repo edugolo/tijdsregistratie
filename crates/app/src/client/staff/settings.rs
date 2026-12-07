@@ -1,19 +1,22 @@
-//! "Instellingen": organisation, schools, export profiles, integrations and appearance for admins; HR sees appearance. Every
-//! staff member has "Mijn toestellen".
+//! "Instellingen": organisation, schools, contract types, export profiles, integrations and
+//! appearance for admins; HR sees appearance. Every staff member has "Mijn toestellen".
 
 use dioxus::prelude::*;
 
+use super::contract_types::ContractTypesSection;
 use super::devices::MyDevices;
 use super::flow::{ErrorNotice, report_error};
 use super::integrations::IntegrationsSection;
+use super::layout::{use_staff_context, use_staff_reload};
 use super::load::{Skeleton, use_loaded};
 use super::map::{site_form_to_dto, site_from_dto};
 use super::profiles::ProfilesSection;
+use super::signals::SignalsCard;
 use super::sites::{SaveRequest, SitesPage};
 use super::timing::{date_label, time_label};
 use crate::api::hours::set_site_cost_centre;
-use crate::api::setup::{LocationPurgeStatus, location_purge_status};
-use crate::api::staff::{StaffContext, list_sites, save_site, set_site_active};
+use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_status};
+use crate::api::staff::{list_sites, save_site, set_site_active};
 use crate::client::components::AppearancePicker;
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::setup::OrgSettingsPage;
@@ -23,6 +26,7 @@ use i18n_embed_fl::fl;
 enum Section {
     Organisation,
     Sites,
+    ContractTypes,
     Export,
     Integrations,
     Appearance,
@@ -30,9 +34,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Organisation,
         Self::Sites,
+        Self::ContractTypes,
         Self::Export,
         Self::Integrations,
         Self::Appearance,
@@ -54,6 +59,7 @@ impl Section {
         match self {
             Self::Organisation => fl!(LANGUAGE_LOADER, "settings-org"),
             Self::Sites => fl!(LANGUAGE_LOADER, "settings-sites"),
+            Self::ContractTypes => fl!(LANGUAGE_LOADER, "contract-type-title"),
             Self::Export => fl!(LANGUAGE_LOADER, "settings-export"),
             Self::Integrations => fl!(LANGUAGE_LOADER, "settings-integrations"),
             Self::Appearance => fl!(LANGUAGE_LOADER, "settings-appearance"),
@@ -65,7 +71,7 @@ impl Section {
 /// `/beheer/instellingen`.
 #[component]
 pub fn StaffSettingsPage() -> Element {
-    let ctx = use_context::<StaffContext>();
+    let ctx = use_staff_context();
     let available = Section::available(ctx.is_admin, ctx.is_hr);
     let mut section = use_signal(|| available[0]);
     // The server refuses the other sections; they are also never rendered for this role.
@@ -94,9 +100,11 @@ pub fn StaffSettingsPage() -> Element {
                     match current {
                         Section::Organisation => rsx! {
                             OrgSettingsPage {}
+                            SignalsCard {}
                             LocationPurgeLine {}
                         },
                         Section::Sites => rsx! { SitesSection {} },
+                        Section::ContractTypes => rsx! { ContractTypesSection {} },
                         Section::Export => rsx! { ProfilesSection {} },
                         Section::Integrations => rsx! { IntegrationsSection {} },
                         Section::Appearance => rsx! {
@@ -113,7 +121,8 @@ pub fn StaffSettingsPage() -> Element {
     }
 }
 
-/// One line under the organisation form: when coordinates and clock notes were last removed.
+/// One line under the organisation form: when coordinates, clock notes and message texts were
+/// last removed.
 #[component]
 fn LocationPurgeLine() -> Element {
     let status = use_loaded(location_purge_status);
@@ -125,22 +134,29 @@ fn LocationPurgeLine() -> Element {
 
 fn purge_line(status: &LocationPurgeStatus) -> String {
     match &status.last {
-        Some(last) => fl!(
-            LANGUAGE_LOADER,
-            "location-purge-last",
-            date = date_label(last.at_ms),
-            time = time_label(last.at_ms),
-            count = last.locations,
-            notes = last.notes
-        ),
+        Some(last) => purge_text(&date_label(last.at_ms), &time_label(last.at_ms), last),
         None => fl!(LANGUAGE_LOADER, "location-purge-never"),
     }
+}
+
+/// What the last run removed; `date` and `time` are preformatted in the organisation time zone.
+fn purge_text(date: &str, time: &str, last: &LastLocationPurge) -> String {
+    fl!(
+        LANGUAGE_LOADER,
+        "location-purge-last",
+        date = date,
+        time = time,
+        count = last.locations,
+        notes = last.notes,
+        messages = last.messages
+    )
 }
 
 #[component]
 fn SitesSection() -> Element {
     let message = use_signal(|| None::<String>);
     let sites = use_loaded(list_sites);
+    let staff = use_staff_reload();
     let Some(list) = sites.get() else {
         return if sites.failed() {
             rsx! { p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} } }
@@ -174,6 +190,7 @@ fn SitesSection() -> Element {
                     match saved {
                         Ok(()) => {
                             sites.reload();
+                            staff.request();
                             request.done.call(true);
                         }
                         Err(e) => {
@@ -190,7 +207,10 @@ fn SitesSection() -> Element {
                 let active = !site.active;
                 spawn(async move {
                     match set_site_active(id, active).await {
-                        Ok(()) => sites.reload(),
+                        Ok(()) => {
+                            sites.reload();
+                            staff.request();
+                        }
                         Err(e) => report_error(&e, message),
                     }
                 });
@@ -211,5 +231,27 @@ mod tests {
             vec![Section::Appearance, Section::Devices]
         );
         assert_eq!(Section::available(false, false), vec![Section::Devices]);
+    }
+
+    fn line(locations: i64, notes: i64, messages: i64) -> String {
+        purge_text(
+            "di 2 dec",
+            "04:00",
+            &LastLocationPurge {
+                at_ms: 0,
+                locations,
+                notes,
+                messages,
+            },
+        )
+    }
+
+    #[test]
+    fn the_purge_line_also_counts_the_removed_message_texts() {
+        assert_eq!(
+            line(12, 1, 3),
+            "Laatst opgeruimd op di 2 dec om 04:00: 12 locaties, 1 toelichting en 3 berichten."
+        );
+        assert!(line(1, 2, 1).ends_with(": 1 locatie, 2 toelichtingen en 1 bericht."));
     }
 }

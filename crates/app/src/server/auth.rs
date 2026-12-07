@@ -54,7 +54,10 @@ pub async fn current_user() -> Result<SessionUser, ServerFnError> {
         .ok_or_else(unauthorized)
 }
 
-async fn staff_scope_of(pool: &PgPool, user: &SessionUser) -> Result<StaffScope, ServerFnError> {
+pub(super) async fn staff_scope_of(
+    pool: &PgPool,
+    user: &SessionUser,
+) -> Result<StaffScope, ServerFnError> {
     if user.kind != SessionKind::Staff {
         return Err(forbidden());
     }
