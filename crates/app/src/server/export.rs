@@ -1571,8 +1571,13 @@ mod tests {
         }
 
         assert!(verify(&e, &s.hr, first.batch_id, now()).await.unwrap());
-        // Reopening the period makes the export unreproducible.
-        hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+        // A plain reopen is refused now the period was exported; an admin reopen with a reason
+        // makes the export unreproducible.
+        assert!(matches!(
+            hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7)).await,
+            Err(hours::HoursError::Exported { .. })
+        ));
+        hours::reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), "Correctie na de export")
             .await
             .unwrap();
         assert!(!verify(&e, &s.hr, first.batch_id, now()).await.unwrap());
@@ -1581,6 +1586,7 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].profile_name.as_deref(), Some("Generic CSV"));
         assert!(history.iter().all(|b| !b.via_api));
+        assert!(history.iter().all(|b| b.superseded.is_some()));
         assert!(
             history
                 .iter()
