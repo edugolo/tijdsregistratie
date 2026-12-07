@@ -150,6 +150,7 @@ mod tests {
     use store::repo::role::{self, Role};
     use store::repo::site::{SiteInput, ZonePolicy};
     use store::repo::{contract, day_off, person, site};
+    use uuid::Uuid;
 
     use super::*;
     use crate::server::push as channel;
