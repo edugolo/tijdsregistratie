@@ -103,8 +103,10 @@ pub fn ContractTypesSection() -> Element {
                 key: "{current.id:?}",
                 draft: current,
                 on_saved: move |_| {
-                    editing.set(None);
-                    types.reload();
+                    spawn(async move {
+                        types.refresh(contract_types()).await;
+                        editing.set(None);
+                    });
                 },
                 on_cancel: move |_| editing.set(None),
             }

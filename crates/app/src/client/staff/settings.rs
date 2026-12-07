@@ -189,12 +189,7 @@ fn SitesSection() -> Element {
                     };
                     match saved {
                         Ok(()) => {
-                            // The list must be current before the editor can be opened again,
-                            // or it would show (and could save back) the values from before.
-                            match list_sites().await {
-                                Ok(fresh) => sites.set(fresh),
-                                Err(_) => sites.reload(),
-                            }
+                            sites.refresh(list_sites()).await;
                             staff.request();
                             request.done.call(true);
                         }
