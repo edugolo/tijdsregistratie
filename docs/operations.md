@@ -335,6 +335,8 @@ What is stored and sent:
   only travels in the encrypted payload; it is not stored. The follow-up notice carries a count and
   the period only. There is one switch per person; staff switch it on under Instellingen, Mijn
   toestellen.
+- A notice is claimed before it is sent, so it goes at most once: a send still running when the
+  server stops keeps its claim and that notice is not sent afterwards.
 - The scheduler checks every 5 minutes. "Forgot to stop" fires when the open day has worked the
   contract of that day plus the margin plus 30 minutes, or when "Niet gestopt na" is reached
   (the moment "Niet gestopt" shows on Vandaag), whichever comes first. On a day off, or without

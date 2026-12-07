@@ -285,13 +285,15 @@ pub async fn subscribed_hr<'e>(db: impl PgExecutor<'e>) -> Result<Vec<Uuid>> {
     .await?)
 }
 
-/// Claims the notice `kind` for each `(person, event)` pair in one statement and returns the pairs
-/// whose insert succeeded: the caller sends exactly those. A pair claimed before (also by another
-/// instance) is left out.
+/// Claims the notice `kind` for the `(person, event)` pairs that are not claimed yet, at most
+/// `limit` of them (in a fixed order), in one statement, and returns the pairs claimed: the caller
+/// sends exactly those. Pairs claimed before (also by another instance) do not count against the
+/// limit, so old pairs never starve new ones.
 pub async fn claim_event_notices<'e>(
     db: impl PgExecutor<'e>,
     pairs: &[(Uuid, Uuid)],
     kind: &str,
+    limit: usize,
 ) -> Result<Vec<(Uuid, Uuid)>> {
     if pairs.is_empty() {
         return Ok(Vec::new());
@@ -300,11 +302,16 @@ pub async fn claim_event_notices<'e>(
     Ok(sqlx::query_as(
         "INSERT INTO push_event_notice (person_id, event_id, kind) \
          SELECT t.person_id, t.event_id, $3 FROM unnest($1::uuid[], $2::uuid[]) \
-         AS t(person_id, event_id) ON CONFLICT DO NOTHING RETURNING person_id, event_id",
+         AS t(person_id, event_id) \
+         WHERE NOT EXISTS (SELECT 1 FROM push_event_notice n WHERE n.person_id = t.person_id \
+             AND n.event_id = t.event_id AND n.kind = $3) \
+         ORDER BY t.event_id, t.person_id LIMIT $4 \
+         ON CONFLICT DO NOTHING RETURNING person_id, event_id",
     )
     .bind(&people)
     .bind(&events)
     .bind(kind)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(db)
     .await?)
 }
@@ -662,18 +669,30 @@ mod tests {
         let q = person_id(&pool, &f, "Els").await;
         let event = Uuid::new_v4();
         let other = Uuid::new_v4();
-        let claimed = claim_event_notices(&pool, &[(p, event), (q, event), (p, other)], "stop")
+        let claimed = claim_event_notices(&pool, &[(p, event), (q, event), (p, other)], "stop", 10)
             .await
             .unwrap();
         assert_eq!(claimed.len(), 3);
         // The same pairs again: nothing new, also with one new pair in the batch.
-        let again = claim_event_notices(&pool, &[(p, event), (q, other)], "stop")
+        let again = claim_event_notices(&pool, &[(p, event), (q, other)], "stop", 10)
             .await
             .unwrap();
         assert_eq!(again, vec![(q, other)]);
+        // The limit counts unclaimed pairs only: with the cap full of old pairs, the new one is
+        // still claimed.
+        let fresh = Uuid::new_v4();
+        let capped = claim_event_notices(
+            &pool,
+            &[(p, event), (q, event), (p, other), (q, other), (q, fresh)],
+            "stop",
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped, vec![(q, fresh)]);
         release_event_notice(&pool, p, event, "stop").await.unwrap();
         assert_eq!(
-            claim_event_notices(&pool, &[(p, event)], "stop")
+            claim_event_notices(&pool, &[(p, event)], "stop", 10)
                 .await
                 .unwrap(),
             vec![(p, event)]
@@ -693,6 +712,6 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(left, 3);
+        assert_eq!(left, 4);
     }
 }

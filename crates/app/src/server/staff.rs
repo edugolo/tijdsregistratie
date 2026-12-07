@@ -491,12 +491,11 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         .collect();
     let roles = role::roles_of(env.pool, scope.person_id).await?;
     let has = |wanted: Role| roles.iter().any(|r| r.role == wanted);
-    let notices = if has(Role::Manager) {
-        NoticeAudience::Manager
-    } else if has(Role::Hr) {
-        NoticeAudience::Hr
-    } else {
-        NoticeAudience::None
+    let notices = match (has(Role::Manager), has(Role::Hr)) {
+        (true, true) => NoticeAudience::ManagerAndHr,
+        (true, false) => NoticeAudience::Manager,
+        (false, true) => NoticeAudience::Hr,
+        (false, false) => NoticeAudience::None,
     };
     Ok(StaffContext {
         person_id: me.id,
@@ -4148,6 +4147,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn hr_who_also_manages_a_school_hears_about_both_notices(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let id = mk_person(&pool, &k, "Hanne Personeel").await;
+        role::assign(&pool, id, Role::Hr, None, None).await.unwrap();
+        role::assign(&pool, id, Role::Manager, Some(s.site_a), None)
+            .await
+            .unwrap();
+        let scope = role::scope_from_roles(id, &role::roles_of(&pool, id).await.unwrap()).unwrap();
+        let ctx = staff_context(&env(&pool, &k), &scope).await.unwrap();
+        assert_eq!(ctx.notices, NoticeAudience::ManagerAndHr);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

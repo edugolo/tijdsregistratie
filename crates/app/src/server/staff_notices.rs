@@ -40,7 +40,7 @@ use crate::client::fmt::{day_label, month_name};
 use crate::client::i18n::{LANGUAGE_LOADER, format_duration};
 
 /// The kind of the stop notice in `push_event_notice`.
-pub const STOP_KIND: &str = "stop-deviation";
+const STOP_KIND: &str = "stop-deviation";
 const RUN_EVERY: Duration = Duration::from_secs(60);
 const FIRST_RUN_AFTER: Duration = Duration::from_secs(45);
 /// A stop is told about this long after it happened, so its reason can be mentioned.
@@ -74,7 +74,7 @@ pub fn spawn(state: &AppState) {
 }
 
 /// One run at `now`: both kinds. Returns how many notices were delivered to at least one browser.
-pub async fn run<T: Transport + 'static>(
+async fn run<T: Transport + 'static>(
     ctx: &StaffEnv<'_>,
     sender: &Sender<T>,
     now: DateTime<Utc>,
@@ -88,7 +88,7 @@ pub async fn run<T: Transport + 'static>(
 
 /// The notice for a stop of `name`, which left the day outside the margin. `has_reason` says that
 /// the employee gave one; its text never travels. Tapping it opens Vandaag.
-pub fn stop_notice(name: &str, deviation: StopDeviation, has_reason: bool, event: Uuid) -> Notice {
+fn stop_notice(name: &str, deviation: StopDeviation, has_reason: bool, event: Uuid) -> Notice {
     let duration = format_duration(deviation.minutes());
     let (title, mut body) = match deviation {
         StopDeviation::Early(_) => (
@@ -145,7 +145,7 @@ async fn release_stops(pool: &PgPool, claimed: &[(Uuid, Uuid)]) {
 }
 
 /// The names of the employees and the events that have a reason, for the claimed notices. A name
-/// that cannot be decrypted is missing from the result.
+/// that cannot be decrypted is missing from the result (that notice is skipped, claim kept).
 async fn stop_texts(
     ctx: &StaffEnv<'_>,
     news: &[&StopNews],
@@ -235,13 +235,9 @@ async fn run_stop_notices<T: Transport + 'static>(
         }
     }
 
-    // One statement claims all pairs of the run, at most MAX_PER_RUN of them.
-    let pairs: Vec<(Uuid, Uuid)> = news
-        .iter()
-        .map(|n| (n.manager, n.event))
-        .take(MAX_PER_RUN)
-        .collect();
-    let claimed = repo::claim_event_notices(ctx.pool, &pairs, STOP_KIND).await?;
+    // One statement claims the pairs not claimed yet, at most MAX_PER_RUN of them.
+    let pairs: Vec<(Uuid, Uuid)> = news.iter().map(|n| (n.manager, n.event)).collect();
+    let claimed = repo::claim_event_notices(ctx.pool, &pairs, STOP_KIND, MAX_PER_RUN).await?;
     if claimed.is_empty() {
         return Ok(0);
     }
@@ -262,12 +258,14 @@ async fn run_stop_notices<T: Transport + 'static>(
     let mut deliveries = Deliveries::default();
     for item in items {
         let (manager, event) = (item.manager, item.event);
-        let pool = ctx.pool.clone();
-        let release = async move { release_stop(&pool, manager, event).await };
         let Some(name) = names.get(&item.employee) else {
-            release.await;
+            // A name that cannot be decrypted will not decrypt next time either: the claim stays,
+            // so this is logged once and not every minute.
+            tracing::warn!(person_id = %item.employee, "stop notice skipped: name unreadable");
             continue;
         };
+        let pool = ctx.pool.clone();
+        let release = async move { release_stop(&pool, manager, event).await };
         let notice = stop_notice(name, item.deviation, with_reason.contains(&event), event);
         deliveries.add(sender, manager, notice, release);
     }
@@ -309,12 +307,7 @@ fn period_label(period: FollowUpPeriod, from: NaiveDate, to: NaiveDate) -> Strin
 
 /// The notice that `count` people were outside the margin in the period `from` to `to`. Tapping
 /// it opens the follow-up tab of Uren.
-pub fn follow_up_notice(
-    count: u32,
-    period: FollowUpPeriod,
-    from: NaiveDate,
-    to: NaiveDate,
-) -> Notice {
+fn follow_up_notice(count: u32, period: FollowUpPeriod, from: NaiveDate, to: NaiveDate) -> Notice {
     Notice {
         title: fl!(LANGUAGE_LOADER, "push-follow-up-title"),
         body: fl!(
@@ -827,8 +820,8 @@ mod tests {
         let e = env(&pool, &f);
         assert_eq!(run_stop_notices(&e, &sender, at(15, 30)).await.unwrap(), 1);
         assert!(payloads(&transport)[0].contains("Jan Peeters"));
-        // Els's notice could not be written: its claim was given back, Jan's stays.
-        assert_eq!(event_claims(&pool, manager).await, 1);
+        // Els's notice cannot be written and never will: her claim stays (logged once), Jan's too.
+        assert_eq!(event_claims(&pool, manager).await, 2);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

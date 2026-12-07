@@ -17,12 +17,13 @@ pub struct SiteOption {
 
 /// Which Web Push notices the signed-in staff member can get, and so which text the
 /// notifications card has: a manager (with or without HR) hears about early and late stops and
-/// closed follow-up periods, HR only about closed periods, an admin without either role about
-/// nothing (no card).
+/// closed follow-up periods, HR only about closed periods (of all schools), somebody who is both
+/// about both for all schools, an admin without either role about nothing (no card).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum NoticeAudience {
     Manager,
     Hr,
+    ManagerAndHr,
     None,
 }
 

@@ -210,7 +210,8 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   and as wide as the settings cards, the button at its own width. Managers (also with HR) read
   "Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een
   opvolgingsperiode afloopt."; HR only "Krijg een melding wanneer een opvolgingsperiode afloopt.";
-  an admin without a manager or HR role gets no card (no notices). It is the same subscription
+  somebody who is both reads the manager text ending "... afloopt voor alle vestigingen."; an
+  admin without a manager or HR role gets no card (no notices). It is the same subscription
   whatever the roles, one switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
   stopte 25 min vroeger dan het contract." (plus "Er is een reden." when there is one) and open
   Vandaag, and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt

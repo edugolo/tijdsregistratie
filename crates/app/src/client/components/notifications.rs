@@ -31,6 +31,8 @@ pub enum NotificationsAudience {
     Employee,
     Manager,
     Hr,
+    /// Both roles: the same notices, for all schools.
+    ManagerAndHr,
 }
 
 #[component]
@@ -48,6 +50,7 @@ pub fn NotificationsCard(
         NotificationsAudience::Employee => fl!(LANGUAGE_LOADER, "notifications-body"),
         NotificationsAudience::Manager => fl!(LANGUAGE_LOADER, "notifications-body-staff"),
         NotificationsAudience::Hr => fl!(LANGUAGE_LOADER, "notifications-body-hr"),
+        NotificationsAudience::ManagerAndHr => fl!(LANGUAGE_LOADER, "notifications-body-staff-hr"),
     };
     rsx! {
         div {

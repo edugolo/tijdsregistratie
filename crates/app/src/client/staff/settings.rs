@@ -121,6 +121,7 @@ pub fn StaffSettingsPage() -> Element {
                             MyDevices { person_id: ctx.person_id, first_name: ctx.first_name.clone() }
                             match ctx.notices {
                                 NoticeAudience::Manager => rsx! { Notifications { audience: NotificationsAudience::Manager } },
+                                NoticeAudience::ManagerAndHr => rsx! { Notifications { audience: NotificationsAudience::ManagerAndHr } },
                                 NoticeAudience::Hr => rsx! { Notifications { audience: NotificationsAudience::Hr } },
                                 NoticeAudience::None => rsx! {},
                             }

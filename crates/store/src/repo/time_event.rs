@@ -180,7 +180,8 @@ pub async fn people_with_stop_since<'e>(
 ) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT DISTINCT person_id FROM time_event \
-         WHERE kind = 'stop' AND person_id = ANY($1) AND server_ts >= $2",
+         WHERE kind = 'stop' AND person_id = ANY($1) AND server_ts >= $2 \
+         ORDER BY person_id",
     )
     .bind(person_ids)
     .bind(since)
