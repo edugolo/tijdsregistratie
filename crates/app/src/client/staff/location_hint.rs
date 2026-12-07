@@ -125,7 +125,7 @@ pub fn LocationHint(location: Option<LocationHintDto>, purged: bool, days: u32) 
                 class: "st-loc-svg",
                 view_box: "0 0 160 160",
                 role: "img",
-                aria_label: "{text}",
+                "aria-label": "{text}",
                 circle { class: "st-loc-zone", cx: "{CENTRE}", cy: "{CENTRE}", r: "{d.zone_r}" }
                 if d.halo_r > 2.0 {
                     circle { class: "st-loc-halo", cx: "{d.x}", cy: "{d.y}", r: "{d.halo_r}" }
