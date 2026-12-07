@@ -88,6 +88,9 @@ impl WebPush {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .https_only(true)
+            // No proxy from HTTP(S)_PROXY/ALL_PROXY: a proxy resolves names itself and would
+            // bypass the public-address resolver below.
+            .no_proxy()
             // A redirect could lead the server to an internal address.
             .redirect(reqwest::redirect::Policy::none())
             // A name may resolve to an internal address: only public ones are connected to.
@@ -100,35 +103,54 @@ impl WebPush {
         })
     }
 
-    /// The encrypted, signed request, or `None` when the subscription's own data is unusable.
-    fn request(&self, target: &Target, payload: &[u8]) -> Option<reqwest::Request> {
-        let uri: http::Uri = target.endpoint.parse().ok()?;
+    /// The encrypted, signed request. A subscription whose own data is unusable is
+    /// [`RequestError::BadSubscription`]; a failure of ours (signing, encryption, building the
+    /// request) is [`RequestError::Ours`] and must never cost anybody their subscription.
+    fn request(&self, target: &Target, payload: &[u8]) -> Result<reqwest::Request, RequestError> {
+        let bad = RequestError::BadSubscription;
+        let uri: http::Uri = target.endpoint.parse().map_err(|_| bad)?;
         let point = URL_SAFE_NO_PAD
             .decode(target.p256dh.trim_end_matches('='))
-            .ok()?;
-        let public = PublicKey::from_sec1_bytes(&point).ok()?;
+            .map_err(|_| bad)?;
+        let public = PublicKey::from_sec1_bytes(&point).map_err(|_| bad)?;
         let auth: [u8; 16] = URL_SAFE_NO_PAD
             .decode(target.auth.trim_end_matches('='))
-            .ok()?
+            .map_err(|_| bad)?
             .try_into()
-            .ok()?;
+            .map_err(|_| bad)?;
         let mut request = WebPushBuilder::new(uri, public, auth)
             .with_valid_duration(TTL)
             .with_vapid(self.vapid.pair(), &self.subject)
             .build(payload)
-            .ok()?;
+            .map_err(|_| RequestError::Ours("sign or encrypt"))?;
         request.headers_mut().insert(
             HeaderName::from_static("urgency"),
             HeaderValue::from_static("normal"),
         );
-        reqwest::Request::try_from(request).ok()
+        reqwest::Request::try_from(request).map_err(|_| RequestError::Ours("build request"))
     }
 }
 
+/// Why no request could be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestError {
+    /// The stored endpoint or keys are not usable: the subscription is worthless.
+    BadSubscription,
+    /// Our side failed, with a fixed description (never data).
+    Ours(&'static str),
+}
+
+// The resolver below only guards names. An endpoint that is an IP literal does not go through it,
+// so `validate_subscription` must stay the only way a subscription gets stored.
 impl Transport for WebPush {
     async fn deliver(&self, target: &Target, payload: &[u8]) -> Outcome {
-        let Some(request) = self.request(target, payload) else {
-            return Outcome::Gone;
+        let request = match self.request(target, payload) {
+            Ok(request) => request,
+            Err(RequestError::BadSubscription) => return Outcome::Gone,
+            Err(RequestError::Ours(stage)) => {
+                tracing::error!(stage, "push request could not be made");
+                return Outcome::Failed;
+            }
         };
         match self.client.execute(request).await {
             Ok(response) => classify_status(response.status().as_u16()),
@@ -196,6 +218,50 @@ mod tests {
             String::from_utf8(notice.to_bytes()).unwrap(),
             r#"{"title":"Titel","body":"Tekst","url":"/","tag":"forgot-stop"}"#
         );
+    }
+
+    const POINT: &str =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+    const AUTH: &str = "_ordMnz7uTCmrpBTeUV4Bw";
+
+    fn sender() -> WebPush {
+        WebPush::new(VapidKey::generate(), "mailto:ict@example.org".to_string()).unwrap()
+    }
+
+    fn target(endpoint: &str, p256dh: &str, auth: &str) -> Target {
+        Target {
+            endpoint: endpoint.to_string(),
+            p256dh: p256dh.to_string(),
+            auth: auth.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_good_subscription_makes_a_signed_encrypted_request() {
+        let t = target("https://push.example.org/send/x", POINT, AUTH);
+        let request = sender().request(&t, b"{}").unwrap();
+        let h = request.headers();
+        assert!(h["authorization"].to_str().unwrap().starts_with("vapid t="));
+        assert_eq!(h["content-encoding"], "aes128gcm");
+        assert_eq!(h["urgency"], "normal");
+        assert_eq!(h["ttl"], "14400");
+    }
+
+    #[tokio::test]
+    async fn only_bad_subscription_data_counts_as_gone() {
+        let s = sender();
+        for t in [
+            target("not a uri", POINT, AUTH),
+            target("https://push.example.org/x", "AAAA", AUTH),
+            target("https://push.example.org/x", POINT, "AAAA"),
+            target("https://push.example.org/x", "!!", AUTH),
+        ] {
+            assert_eq!(
+                s.request(&t, b"{}").unwrap_err(),
+                RequestError::BadSubscription
+            );
+            assert_eq!(s.deliver(&t, b"{}").await, Outcome::Gone);
+        }
     }
 
     #[tokio::test]

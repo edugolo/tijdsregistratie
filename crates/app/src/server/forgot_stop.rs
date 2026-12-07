@@ -8,16 +8,17 @@
 //! A person gets the notice at most once per day: the `push_notice_sent` row is claimed first, so
 //! several app instances never both send it.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use i18n_embed_fl::fl;
-use push::{Notice, Transport};
+use push::{Notice, Outcome, Transport};
 use store::repo::push as repo;
 use store::repo::settings;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
-use uuid::Uuid;
 
 use super::hours::local_date;
 use super::push::Sender;
@@ -31,6 +32,9 @@ use crate::client::i18n::LANGUAGE_LOADER;
 pub const KIND: &str = "forgot-stop";
 const RUN_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_RUN_AFTER: Duration = Duration::from_secs(30);
+/// People handled at the same time, and at most per run (the rest follows five minutes later).
+const CONCURRENT_PEOPLE: usize = 8;
+const MAX_PER_RUN: usize = 200;
 
 /// Starts the background task when Web Push is configured; otherwise logs that it is off. Must be
 /// called inside the tokio runtime.
@@ -47,11 +51,22 @@ pub fn spawn(state: &AppState) {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let env = StaffEnv::new(&state);
-            match run_once(&env, &service.sender, Utc::now()).await {
-                Ok(0) => {}
-                Ok(sent) => tracing::info!(sent, "forgot-stop notices sent"),
-                Err(e) => tracing::warn!(error = ?e, "forgot-stop run failed; retrying next time"),
+            // Each run in a task of its own: a panic ends that run, not the scheduler.
+            let run = tokio::spawn({
+                let state = state.clone();
+                let sender = service.sender.clone();
+                async move {
+                    let env = StaffEnv::new(&state);
+                    run_once(&env, &sender, Utc::now()).await
+                }
+            });
+            match run.await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(sent)) => tracing::info!(sent, "forgot-stop notices sent"),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = ?e, "forgot-stop run failed; retrying next time")
+                }
+                Err(e) => tracing::error!(panicked = e.is_panic(), "forgot-stop run aborted"),
             }
         }
     });
@@ -67,8 +82,10 @@ pub fn notice(start: &str) -> Notice {
     }
 }
 
-/// One run at `now`: sends the notice to everybody who should get it and has not got it today.
-/// Returns how many people were notified (claimed and sent, whatever the push services answered).
+/// One run at `now`: sends the notice to everybody who should get it and has not got it today, at
+/// most [`MAX_PER_RUN`] people (the rest follow in the next run). A claim is given back when
+/// nothing could be delivered, so the next run tries again. Returns how many people had it
+/// delivered to at least one of their browsers.
 pub async fn run_once<T: Transport + 'static>(
     env: &StaffEnv<'_>,
     sender: &Sender<T>,
@@ -78,32 +95,48 @@ pub async fn run_once<T: Transport + 'static>(
     let statuses = day_statuses(env, &people, now).await?;
     let tz = settings::get_settings(env.pool).await?.timezone;
     let today = local_date(tz, now);
-    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+    // Every task takes a permit before it touches the database or the network, so a run never
+    // holds more than this many connections.
+    let permits = Arc::new(Semaphore::new(CONCURRENT_PEOPLE));
+    let mut tasks: JoinSet<bool> = JoinSet::new();
     let mut claimed = 0;
     for (person, status) in people.into_iter().zip(statuses) {
         let Some(since) = status.forgot_stop else {
             continue;
         };
+        if claimed >= MAX_PER_RUN {
+            break;
+        }
         if !repo::claim_notice(env.pool, person, KIND, today).await? {
             continue;
         }
         claimed += 1;
         let notice = notice(&signals::clock(since, tz));
-        let sender = sender.clone();
-        tasks.spawn(async move { send_one(&sender, person, &notice).await });
+        let (sender, permits, pool) = (sender.clone(), permits.clone(), env.pool.clone());
+        tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await.ok();
+            let delivered = match sender.send(person, &notice).await {
+                Ok(outcomes) => outcomes.iter().any(|(_, o)| *o == Outcome::Delivered),
+                Err(e) => {
+                    tracing::warn!(error = ?e, "forgot-stop notice not sent");
+                    false
+                }
+            };
+            if !delivered && let Err(e) = repo::release_notice(&pool, person, KIND, today).await {
+                tracing::warn!(error = %e, "forgot-stop claim not released");
+            }
+            delivered
+        });
     }
+    let mut delivered = 0;
     while let Some(done) = tasks.join_next().await {
         match done {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = ?e, "forgot-stop notice not sent"),
-            Err(e) => tracing::warn!(error = %e, "forgot-stop task failed"),
+            Ok(true) => delivered += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(panicked = e.is_panic(), "forgot-stop task failed"),
         }
     }
-    Ok(claimed)
-}
-
-async fn send_one<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &Notice) -> Result<()> {
-    sender.send(person, notice).await.map(drop)
+    Ok(delivered)
 }
 
 #[cfg(test)]
@@ -246,7 +279,7 @@ mod tests {
         assert_eq!(n.title, "Nog aan het werk?");
         assert_eq!(
             n.body,
-            "Je bent sinds 07:42 gestart en nog niet gestopt. Vergeten te stoppen?"
+            "Je bent om 07:42 gestart en nog niet gestopt. Vergeten te stoppen?"
         );
         assert_eq!((n.url.as_str(), n.tag.as_str()), ("/", "forgot-stop"));
     }
@@ -348,17 +381,32 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_gone_subscription_is_deleted_when_the_notice_is_sent(pool: PgPool) {
+    async fn a_gone_subscription_is_deleted_and_the_claim_given_back(pool: PgPool) {
         let f = fixture();
         let site_id = mk_site(&pool, &f).await;
         let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
         let (sender, _) = recording_sender(&pool, &f, Outcome::Gone);
         assert_eq!(
             run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
-            1
+            0
         );
         assert!(!channel::status(&env(&pool, &f), p).await.unwrap());
-        // The day's notice is spent: even a new subscription gets nothing more today.
+        assert!(sent_rows(&pool).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_delivery_leaves_no_claim_so_the_next_run_retries(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        let (failing, _) = recording_sender(&pool, &f, Outcome::Failed);
+        let e = env(&pool, &f);
+        assert_eq!(run_once(&e, &failing, at(16, 0)).await.unwrap(), 0);
+        assert!(sent_rows(&pool).await.is_empty());
+        // The push service is back: the next run delivers, and that claim stays.
+        let (working, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(run_once(&e, &working, at(16, 5)).await.unwrap(), 1);
         assert_eq!(sent_rows(&pool).await, vec![p]);
+        assert_eq!(transport.endpoints().len(), 1);
     }
 }

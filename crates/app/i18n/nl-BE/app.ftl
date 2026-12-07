@@ -832,4 +832,4 @@ notifications-blocked = Je browser blokkeert meldingen. Zet ze aan in de instell
 notifications-install-first = Installeer de app eerst op je beginscherm om meldingen te krijgen.
 notifications-failed = Meldingen aanzetten is niet gelukt. Probeer het opnieuw.
 push-forgot-stop-title = Nog aan het werk?
-push-forgot-stop-body = Je bent sinds { $start } gestart en nog niet gestopt. Vergeten te stoppen?
+push-forgot-stop-body = Je bent om { $start } gestart en nog niet gestopt. Vergeten te stoppen?

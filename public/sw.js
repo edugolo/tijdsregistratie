@@ -1,5 +1,5 @@
 /* Tijdsregistratie service worker. Bump CACHE_VERSION to invalidate all caches. */
-const CACHE_VERSION = "v4";
+const CACHE_VERSION = "v5";
 const CACHE = `tijdsregistratie-${CACHE_VERSION}`;
 const SHELL = [
   "/",
@@ -137,7 +137,7 @@ self.addEventListener("push", (event) => {
   );
 });
 
-// A tap opens the app: an open window is focused, otherwise a new one opens. Only paths of this
+// A tap opens the app: an open window is focused and taken to the url, otherwise a new one opens. Only paths of this
 // app are followed, whatever the payload says.
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
@@ -148,7 +148,9 @@ self.addEventListener("notificationclick", (event) => {
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
       for (const client of windows) {
         if (new URL(client.url).origin === self.location.origin && "focus" in client) {
-          return client.focus();
+          return client
+            .focus()
+            .then((focused) => (focused && "navigate" in focused ? focused.navigate(url) : focused));
         }
       }
       return self.clients.openWindow(url);

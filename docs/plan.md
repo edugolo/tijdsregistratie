@@ -702,7 +702,7 @@ the channel: build a `push::Notice`, call `server::push::Sender::send`.
   off (contract 0, so only the second rule), the margin and signal settings of the school of the
   day and its break rule. Only today's open day counts (an earlier forgotten day is already
   "Niet gestopt" on Vandaag). The notice is claimed in `push_notice_sent` first and sent only by
-  whoever inserted the row. Notice: "Nog aan het werk?" / "Je bent sinds {start} gestart en nog
+  whoever inserted the row. Notice: "Nog aan het werk?" / "Je bent om {start} gestart en nog
   niet gestopt. Vergeten te stoppen?", url `/`, tag `forgot-stop`.
 - **Client**: `public/sw.js` shows the notification (`push`) and focuses or opens the app
   (`notificationclick`, same-origin paths only). The "Meldingen" card on E4 (see DESIGN.md) asks

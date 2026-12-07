@@ -204,6 +204,6 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   browser blokkeert meldingen. Zet ze aan in de instellingen van je browser." On iPhone and iPad
   outside the installed app: "Installeer de app eerst op je beginscherm om meldingen te krijgen."
   The permission prompt only appears after the tap, never on load. The notice itself reads "Nog
-  aan het werk?" / "Je bent sinds 07:42 gestart en nog niet gestopt. Vergeten te stoppen?" and
+  aan het werk?" / "Je bent om 07:42 gestart en nog niet gestopt. Vergeten te stoppen?" and
   opens the app.
 - Opening the installed app goes straight to E4/E5 when the session is valid.

@@ -125,6 +125,20 @@ mod tests {
             .await
             .unwrap();
         site::create_site(&pool, &k1, &site_input()).await.unwrap();
+        let keys_v1 = store::repo::push::SubscriptionKeys {
+            p256dh: "p256dh-example".into(),
+            auth: "auth-example".into(),
+        };
+        store::repo::push::subscribe(
+            &pool,
+            &k1,
+            &b,
+            old.id,
+            "https://push.example.org/send/abc",
+            &keys_v1,
+        )
+        .await
+        .unwrap();
         let fresh = person::create_person(&pool, &both, &b, "Nieuw Persoon", None)
             .await
             .unwrap();
@@ -143,7 +157,7 @@ mod tests {
                 person_display_name: 1,
                 person_email: 1,
                 site_address: 1,
-                push_subscription: 0
+                push_subscription: 2
             }
         );
 
@@ -177,6 +191,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(after, fresh_blob);
+
+        // The subscription (endpoint and keys) opens with the v2 key alone.
+        let subs = store::repo::push::of_person(&pool, &k2_only, old.id)
+            .await
+            .unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].endpoint, "https://push.example.org/send/abc");
+        assert_eq!(subs[0].keys, keys_v1);
 
         // Second run has nothing left to do.
         assert_eq!(

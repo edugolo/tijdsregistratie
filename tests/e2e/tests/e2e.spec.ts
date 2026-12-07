@@ -1361,9 +1361,9 @@ test('7n. admin follows up the last closed period and sets how often it closes',
 test('7o. employee switches on notifications: the card is offered and reports what the browser allows', async ({
   browser,
 }) => {
-  const noor = await enrollEmployee(browser, 'Noor Test', AT_SCHOOL);
-  early.push(noor);
-  const { page, context } = noor;
+  const ilse = await enrollEmployee(browser, 'Ilse Test', AT_SCHOOL);
+  early.push(ilse);
+  const { page, context } = ilse;
   const heading = page.getByRole('heading', { name: 'Meldingen', exact: true });
   const enable = page.getByRole('button', { name: 'Meldingen aanzetten' });
   await expect(heading).toBeVisible();
@@ -1394,7 +1394,7 @@ test('7o. employee switches on notifications: the card is offered and reports wh
     type: 'push',
     description: (await failed.isVisible()) ? 'subscribe not possible in this browser' : 'subscribed and unsubscribed',
   });
-  expect(cspViolations(noor)).toEqual([]);
+  expect(cspViolations(ilse)).toEqual([]);
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {

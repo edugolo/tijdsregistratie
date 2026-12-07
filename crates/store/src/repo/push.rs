@@ -78,15 +78,17 @@ pub async fn subscribe(
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(id) = existing {
+            // Subscribing again counts as new: it is the newest of the person it moves to.
             sqlx::query(
-                "UPDATE push_subscription SET person_id = $2, keys_enc = $3, failed_count = 0 \
-                 WHERE id = $1",
+                "UPDATE push_subscription SET person_id = $2, keys_enc = $3, failed_count = 0, \
+                 created_at = now() WHERE id = $1",
             )
             .bind(id)
             .bind(person_id)
             .bind(seal_keys(keys, id, sub_keys)?)
             .execute(&mut *tx)
             .await?;
+            drop_over_cap(&mut tx, person_id).await?;
             tx.commit().await?;
             return Ok(());
         }
@@ -107,19 +109,25 @@ pub async fn subscribe(
             tx.rollback().await?;
             continue;
         }
-        sqlx::query(
-            "DELETE FROM push_subscription WHERE id IN ( \
-                 SELECT id FROM push_subscription WHERE person_id = $1 \
-                 ORDER BY created_at DESC, id OFFSET $2)",
-        )
-        .bind(person_id)
-        .bind(MAX_PER_PERSON)
-        .execute(&mut *tx)
-        .await?;
+        drop_over_cap(&mut tx, person_id).await?;
         tx.commit().await?;
         return Ok(());
     }
     Err(RepoError::Taken("push_subscription"))
+}
+
+/// Drops the person's oldest subscriptions beyond [`MAX_PER_PERSON`].
+async fn drop_over_cap(tx: &mut sqlx::PgConnection, person_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM push_subscription WHERE id IN ( \
+             SELECT id FROM push_subscription WHERE person_id = $1 \
+             ORDER BY created_at DESC, id OFFSET $2)",
+    )
+    .bind(person_id)
+    .bind(MAX_PER_PERSON)
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 /// Removes the subscription with this endpoint when it belongs to `person_id`. Returns whether
@@ -150,9 +158,9 @@ pub async fn has_any<'e>(db: impl PgExecutor<'e>, person_id: Uuid) -> Result<boo
 }
 
 /// The person's subscriptions, decrypted, oldest first. One that cannot be decrypted (for
-/// example after its key version was retired) is logged by id and left out.
-pub async fn of_person<'e>(
-    db: impl PgExecutor<'e>,
+/// example after its key version was retired) is useless for good: it is deleted, logged by id.
+pub async fn of_person(
+    pool: &PgPool,
     keys: &DataKeys,
     person_id: Uuid,
 ) -> Result<Vec<Subscription>> {
@@ -161,20 +169,26 @@ pub async fn of_person<'e>(
          WHERE person_id = $1 ORDER BY created_at, id",
     )
     .bind(person_id)
-    .fetch_all(db)
+    .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, endpoint_enc, keys_enc)| {
-            match open_subscription(keys, id, &endpoint_enc, keys_enc) {
-                Ok(subscription) => Some(subscription),
-                Err(e) => {
-                    tracing::warn!(subscription_id = %id, error = %e, "push subscription cannot be decrypted; skipped");
-                    None
-                }
+    let mut opened = Vec::with_capacity(rows.len());
+    let mut unreadable = Vec::new();
+    for (id, endpoint_enc, keys_enc) in rows {
+        match open_subscription(keys, id, &endpoint_enc, keys_enc) {
+            Ok(subscription) => opened.push(subscription),
+            Err(e) => {
+                tracing::warn!(subscription_id = %id, error = %e, "push subscription cannot be decrypted; deleted");
+                unreadable.push(id);
             }
-        })
-        .collect())
+        }
+    }
+    if !unreadable.is_empty() {
+        sqlx::query("DELETE FROM push_subscription WHERE id = ANY($1)")
+            .bind(&unreadable)
+            .execute(pool)
+            .await?;
+    }
+    Ok(opened)
 }
 
 fn open_subscription(
@@ -260,7 +274,24 @@ pub async fn claim_notice<'e>(
     Ok(done.rows_affected() == 1)
 }
 
-/// Removes the records of notices older than [`NOTICE_RETENTION_DAYS`] before `today`. Returns
+/// Gives a claim back, so the next run tries again: nothing could be delivered.
+pub async fn release_notice<'e>(
+    db: impl PgExecutor<'e>,
+    person_id: Uuid,
+    kind: &str,
+    day: NaiveDate,
+) -> Result<()> {
+    sqlx::query("DELETE FROM push_notice_sent WHERE person_id = $1 AND kind = $2 AND day = $3")
+        .bind(person_id)
+        .bind(kind)
+        .bind(day)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Removes the records of notices older than [`NOTICE_RETENTION_DAYS`] before `today` (the
+/// organisation's local date). Returns
 /// how many.
 pub async fn purge_notices<'e>(db: impl PgExecutor<'e>, today: NaiveDate) -> Result<u64> {
     let cutoff = today - Duration::days(NOTICE_RETENTION_DAYS);
@@ -402,6 +433,62 @@ mod tests {
                 .iter()
                 .any(|s| s.endpoint == format!("https://push.example.org/{cap}"))
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn moving_an_endpoint_to_a_person_at_the_cap_drops_their_oldest(pool: PgPool) {
+        let f = fixture();
+        let p = person_id(&pool, &f, "Jan").await;
+        let q = person_id(&pool, &f, "Els").await;
+        let cap = usize::try_from(MAX_PER_PERSON).unwrap();
+        for n in 0..cap {
+            let endpoint = format!("https://push.example.org/p/{n}");
+            subscribe(&pool, &f.keys, &f.blind, p, &endpoint, &sub_keys("a"))
+                .await
+                .unwrap();
+        }
+        subscribe(&pool, &f.keys, &f.blind, q, ENDPOINT, &sub_keys("b"))
+            .await
+            .unwrap();
+        subscribe(&pool, &f.keys, &f.blind, p, ENDPOINT, &sub_keys("c"))
+            .await
+            .unwrap();
+        let listed = of_person(&pool, &f.keys, p).await.unwrap();
+        assert_eq!(listed.len(), cap);
+        assert!(
+            listed.iter().any(|s| s.endpoint == ENDPOINT),
+            "the moved one stays"
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|s| s.endpoint != "https://push.example.org/p/0")
+        );
+        assert!(!has_any(&pool, q).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_undecryptable_subscription_is_deleted(pool: PgPool) {
+        let f = fixture();
+        let retired = fixture();
+        let p = person_id(&pool, &f, "Jan").await;
+        subscribe(&pool, &f.keys, &f.blind, p, ENDPOINT, &sub_keys("a"))
+            .await
+            .unwrap();
+        subscribe(
+            &pool,
+            &retired.keys,
+            &f.blind,
+            p,
+            "https://push.example.org/other",
+            &sub_keys("b"),
+        )
+        .await
+        .unwrap();
+        let listed = of_person(&pool, &f.keys, p).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].endpoint, ENDPOINT);
+        assert_eq!(count(&pool).await, 1);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

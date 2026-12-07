@@ -53,8 +53,8 @@ pub async fn run_location_purge(
     if !locked {
         return Ok(None);
     }
-    let (location_days, message_days): (i32, i32) = sqlx::query_as(
-        "SELECT location_retention_days, message_retention_days \
+    let (location_days, message_days, timezone): (i32, i32, String) = sqlx::query_as(
+        "SELECT location_retention_days, message_retention_days, timezone \
          FROM organisation_settings WHERE id = 1",
     )
     .fetch_one(&mut *tx)
@@ -70,7 +70,8 @@ pub async fn run_location_purge(
         messages: message::purge_bodies(&mut *tx, message_cutoff).await?,
     };
     // Records of sent push notices follow the same daily run; they are not reported in the run.
-    push::purge_notices(&mut *tx, now.date_naive()).await?;
+    let tz: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    push::purge_notices(&mut *tx, now.with_timezone(&tz).date_naive()).await?;
     record_run(&mut *tx, now, &run).await?;
     tx.commit().await?;
     Ok(Some(run))

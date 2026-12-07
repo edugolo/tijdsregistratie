@@ -15,11 +15,11 @@ const PRIVATE_LEN: usize = 32;
 /// Why a key file cannot be used. Never carries the content of the file.
 #[derive(Debug, thiserror::Error)]
 pub enum VapidError {
-    #[error("cannot read the VAPID key file: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("cannot read the VAPID key file")]
+    Unreadable,
     #[error("the VAPID key file has no key line")]
     Empty,
-    #[error("the VAPID key line must be `vapid:<base64url>` with a 32 byte key")]
+    #[error("the VAPID key file line has the wrong form or key size")]
     Format,
 }
 
@@ -55,7 +55,8 @@ impl VapidKey {
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, VapidError> {
-        Self::parse(&std::fs::read_to_string(path)?)
+        let text = std::fs::read_to_string(path).map_err(|_| VapidError::Unreadable)?;
+        Self::parse(&text)
     }
 
     /// The line for the key file. This is the secret: print it only to be redirected to a file.

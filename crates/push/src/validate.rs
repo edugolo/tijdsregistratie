@@ -137,8 +137,11 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         || (first & 0xffc0) == 0xfec0
         // 2001:db8::/32 documentation
         || (first == 0x2001 && ip.segments()[1] == 0x0db8)
-        // 64:ff9b::/96 NAT64 can reach IPv4 hosts
-        || (first == 0x0064 && ip.segments()[1] == 0xff9b))
+        // 64:ff9b::/32 NAT64 (also the local-use 64:ff9b:1::/48) can reach IPv4 hosts
+        || (first == 0x0064 && ip.segments()[1] == 0xff9b)
+        // 2002::/16 6to4 and 2001::/32 Teredo embed IPv4 addresses
+        || first == 0x2002
+        || (first == 0x2001 && ip.segments()[1] == 0))
 }
 
 #[cfg(test)]
@@ -206,6 +209,9 @@ mod tests {
             "https://[fd00::1]/x",
             "https://[::ffff:127.0.0.1]/x",
             "https://[::ffff:10.0.0.1]/x",
+            "https://[64:ff9b:1::1]/x",
+            "https://[2002:7f00:1::1]/x",
+            "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/x",
             "https://localhost/x",
             "https://app.localhost/x",
             "https://printer.local/x",
@@ -272,6 +278,10 @@ mod tests {
             "ff02::1",
             "::ffff:192.168.0.1",
             "2001:db8::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             assert!(!is_public_ip(ip(private)), "{private}");
         }

@@ -312,14 +312,14 @@ What is stored and sent:
 - `push_notice_sent` holds person id, kind and local day of each notice, so a notice goes at most
   once per person per day, also with several instances. Rows older than 90 days are removed by the
   daily purge.
-- The text of a notice ("Je bent sinds 07:42 gestart ...") is encrypted for the browser (RFC 8291)
+- The text of a notice ("Je bent om 07:42 gestart ...") is encrypted for the browser (RFC 8291)
   and delivered through the browser vendor's push service; it is not stored. Endpoints are never
   logged, only subscription ids.
 - The server connects to the endpoint a browser reports. To keep that from being used against your
   own network, an endpoint must be `https` on the default port, without credentials and on a host
   that is not local; the connection itself only goes to public addresses (a name that resolves to
-  a private address is refused), and redirects are not followed. If the server must use an
-  outgoing proxy, the proxy decides what it can reach.
+  a private address is refused), and redirects are not followed. Proxy environment
+  variables (`HTTP_PROXY`, `ALL_PROXY` ...) are not used for push deliveries.
 - The scheduler checks every 5 minutes. "Forgot to stop" fires when the open day has worked the
   contract of that day plus the margin plus 30 minutes, or when "Niet gestopt na" is reached
   (the moment "Niet gestopt" shows on Vandaag), whichever comes first. On a day off, or without
