@@ -3,7 +3,7 @@
 //! off, under Instellingen › Scholen ("Zoals de organisatie" by default).
 
 use dioxus::prelude::*;
-use domain::MAX_DIFFERENCE_MARGIN_MINUTES;
+use domain::{FollowUpPeriod, MAX_DIFFERENCE_MARGIN_MINUTES};
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
@@ -330,6 +330,46 @@ pub fn MarginInput(
     }
 }
 
+/// The translated name of a follow-up frequency.
+pub fn follow_up_label(period: FollowUpPeriod) -> String {
+    match period {
+        FollowUpPeriod::Week => fl!(LANGUAGE_LOADER, "follow-up-week"),
+        FollowUpPeriod::TwoWeeks => fl!(LANGUAGE_LOADER, "follow-up-two-weeks"),
+        FollowUpPeriod::Month => fl!(LANGUAGE_LOADER, "follow-up-month"),
+    }
+}
+
+/// The follow-up frequency of a select value; [`INHERIT`] and anything unknown is `None`.
+pub fn parse_follow_up(value: &str) -> Option<FollowUpPeriod> {
+    value.parse().ok()
+}
+
+/// The select of the follow-up frequency. With `inherit` a first option "as the organisation"
+/// stands for `None`.
+#[component]
+pub fn FollowUpSelect(
+    id: &'static str,
+    value: Option<FollowUpPeriod>,
+    #[props(default)] inherit: bool,
+    on_change: EventHandler<Option<FollowUpPeriod>>,
+) -> Element {
+    let current = value.map_or(INHERIT, FollowUpPeriod::as_str);
+    rsx! {
+        select {
+            id,
+            class: "st-input",
+            value: current,
+            onchange: move |e| on_change.call(parse_follow_up(&e.value())),
+            if inherit {
+                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+            }
+            for period in FollowUpPeriod::ALL {
+                option { key: "{period:?}", value: period.as_str(), {follow_up_label(period)} }
+            }
+        }
+    }
+}
+
 /// "Signalen" of the organisation (A0): a card with its own save button.
 #[component]
 pub fn SignalsCard() -> Element {
@@ -346,6 +386,7 @@ pub fn SignalsCard() -> Element {
 #[component]
 fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
     let mut raw = use_signal(|| OrgSignals::of(&initial));
+    let mut follow_up = use_signal(|| initial.follow_up_period);
     let mut errors = use_signal(Vec::new);
     let mut busy = use_signal(|| false);
     let mut saved = use_signal(|| false);
@@ -371,6 +412,7 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                                     missing_start_after: values.missing_start_after,
                                     missing_stop_after_minutes: values.missing_stop_after_minutes,
                                     difference_margin_minutes: values.difference_margin_minutes,
+                                    follow_up_period: follow_up(),
                                 })
                                 .await
                                 {
@@ -445,6 +487,19 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                             },
                         }
                         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-margin-hint")} }
+                    }
+                    Field {
+                        control_id: "signal-follow-up",
+                        label: fl!(LANGUAGE_LOADER, "follow-up-setting"),
+                        FollowUpSelect {
+                            id: "signal-follow-up",
+                            value: Some(follow_up()),
+                            on_change: move |period: Option<FollowUpPeriod>| {
+                                saved.set(false);
+                                follow_up.set(period.unwrap_or_default());
+                            },
+                        }
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "follow-up-setting-hint")} }
                     }
                 }
                 div { class: "st-inline",
@@ -679,12 +734,14 @@ mod tests {
             missing_start_after: Some("09:15".into()),
             missing_stop_after_minutes: 600,
             difference_margin_minutes: 0,
+            follow_up_period: FollowUpPeriod::Week,
         };
         assert_eq!(OrgSignals::of(&on), org(false, "09:15", "10:00"));
         let off = SignalSettingsInput {
             missing_start_after: None,
             missing_stop_after_minutes: 720,
             difference_margin_minutes: 5,
+            follow_up_period: FollowUpPeriod::Month,
         };
         assert_eq!(
             OrgSignals {
@@ -694,5 +751,13 @@ mod tests {
             org(true, "10:00", "12:00")
         );
         assert_eq!(OrgSignals::of(&off).margin, "5");
+    }
+
+    #[test]
+    fn a_follow_up_select_value_is_a_period_or_the_organisation() {
+        assert_eq!(parse_follow_up("two_weeks"), Some(FollowUpPeriod::TwoWeeks));
+        assert_eq!(parse_follow_up("month"), Some(FollowUpPeriod::Month));
+        assert_eq!(parse_follow_up(INHERIT), None);
+        assert_eq!(parse_follow_up(""), None);
     }
 }

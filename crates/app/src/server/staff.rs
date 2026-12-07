@@ -439,6 +439,7 @@ fn site_row(site: &Site) -> SiteRowDto {
         difference_margin_minutes: site
             .difference_margin_minutes
             .and_then(|m| u32::try_from(m).ok()),
+        follow_up_period: site.follow_up_period,
     }
 }
 
@@ -1142,6 +1143,10 @@ pub async fn save_site(
                     fields.push(field);
                 }
             }
+            let follow_up_changed = existing.follow_up_period != form.follow_up_period;
+            if follow_up_changed {
+                fields.push("follow_up_period");
+            }
             if fields.is_empty() {
                 return Ok(site_row(&existing));
             }
@@ -1150,6 +1155,9 @@ pub async fn save_site(
             site::update_site(&mut *tx, env.keys, id, &input).await?;
             if signals_changed.iter().any(|(changed, _)| *changed) {
                 site::set_signals(&mut *tx, id, overrides).await?;
+            }
+            if follow_up_changed {
+                site::set_follow_up_period(&mut *tx, id, form.follow_up_period).await?;
             }
             let saved = site::get_site(&mut *tx, env.keys, id)
                 .await?
@@ -1172,6 +1180,10 @@ pub async fn save_site(
             }
             if overrides.difference_margin_minutes.is_some() {
                 fields.push("difference_margin_minutes");
+            }
+            if form.follow_up_period.is_some() {
+                fields.push("follow_up_period");
+                site::set_follow_up_period(&mut *tx, saved.id, form.follow_up_period).await?;
             }
             site::set_signals(&mut *tx, saved.id, overrides).await?;
             audit(&mut *tx, scope, "site.created", "site", saved.id, &fields).await?;
@@ -1449,7 +1461,7 @@ mod tests {
     use super::*;
     use crate::server::{auth, session};
     use crypto::generate_key_line;
-    use domain::{SignalOverrides, SignalSettings};
+    use domain::{FollowUpPeriod, SignalOverrides, SignalSettings};
     const ORIGIN: &str = "https://tijd.example.org";
     const BRU: Tz = chrono_tz::Europe::Brussels;
 
@@ -1491,6 +1503,7 @@ mod tests {
             missing_start_after: None,
             missing_stop_after_minutes: None,
             difference_margin_minutes: None,
+            follow_up_period: None,
         }
     }
 
@@ -2760,6 +2773,51 @@ mod tests {
                 names(&["missing_start_after"]),
                 names(&["missing_start_off", "missing_stop_after_minutes"]),
                 names(&["active"]),
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_school_saves_its_own_follow_up_period_and_audits_it(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let mut with = form("School C");
+        with.follow_up_period = Some(FollowUpPeriod::Month);
+        let created = save_site(&e, &s.admin, with.clone()).await.unwrap();
+        assert_eq!(created.follow_up_period, Some(FollowUpPeriod::Month));
+        // Saving the same form again changes nothing.
+        let again = SiteFormDto {
+            id: Some(created.id),
+            ..with
+        };
+        assert_eq!(
+            save_site(&e, &s.admin, again.clone()).await.unwrap(),
+            created
+        );
+        // Back to "as the organisation".
+        let cleared = save_site(
+            &e,
+            &s.admin,
+            SiteFormDto {
+                follow_up_period: None,
+                ..again
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.follow_up_period, None);
+        let fields: Vec<Vec<String>> = sqlx::query_scalar(
+            "SELECT changed_fields FROM audit_log WHERE action LIKE 'site.%' ORDER BY at, id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            fields,
+            vec![
+                vec!["name".to_string(), "follow_up_period".to_string()],
+                vec!["follow_up_period".to_string()],
             ]
         );
     }

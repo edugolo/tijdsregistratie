@@ -9,7 +9,7 @@ use super::role::{ScopeKind, StaffScope, scope_allows_sites, scope_from_roles};
 use super::site::{self, SiteInput, ZonePolicy};
 use super::{audit, person, settings};
 use chrono::NaiveTime;
-use domain::{SignalOverrides, SignalSettings};
+use domain::{FollowUpPeriod, SignalOverrides, SignalSettings};
 
 fn keys() -> (DataKeys, BlindIndexKey) {
     (
@@ -294,6 +294,36 @@ async fn only_employee_and_manager_are_swapped_at_a_site(pool: PgPool) {
             role: Role::Employee,
             site_id: Some(s.id),
         }]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_school_may_set_its_own_follow_up_period(pool: PgPool) {
+    let (k, _) = keys();
+    let s = site::create_site(&pool, &k, &site_input("School A"))
+        .await
+        .unwrap();
+    assert_eq!(s.follow_up_period, None);
+    site::set_follow_up_period(&pool, s.id, Some(FollowUpPeriod::TwoWeeks))
+        .await
+        .unwrap();
+    let own = site::get_site(&pool, &k, s.id).await.unwrap().unwrap();
+    assert_eq!(own.follow_up_period, Some(FollowUpPeriod::TwoWeeks));
+    site::set_follow_up_period(&pool, s.id, None).await.unwrap();
+    let cleared = site::get_site(&pool, &k, s.id).await.unwrap().unwrap();
+    assert_eq!(cleared.follow_up_period, None);
+    assert!(matches!(
+        site::set_follow_up_period(&pool, Uuid::new_v4(), None)
+            .await
+            .unwrap_err(),
+        super::RepoError::NotFound
+    ));
+    // The database refuses a value outside the three periods.
+    assert!(
+        sqlx::query("UPDATE site SET follow_up_period = 'daily'")
+            .execute(&pool)
+            .await
+            .is_err()
     );
 }
 

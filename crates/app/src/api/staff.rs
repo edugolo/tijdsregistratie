@@ -5,7 +5,7 @@
 //! milliseconds (the web target has no chrono). The logic lives in `crate::server::staff`.
 
 use dioxus::prelude::*;
-use domain::StopDeviation;
+use domain::{FollowUpPeriod, StopDeviation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -148,6 +148,8 @@ pub struct SiteRowDto {
     pub missing_stop_after_minutes: Option<u32>,
     /// The school's own margin on the daily difference (0 to 60); `None` as the organisation.
     pub difference_margin_minutes: Option<u32>,
+    /// The school's own follow-up period; `None` as the organisation.
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 /// Validated on the server again. `id` is `None` for a new site.
@@ -168,6 +170,8 @@ pub struct SiteFormDto {
     pub missing_stop_after_minutes: Option<u32>,
     /// The school's own margin on the daily difference (0 to 60); `None` as the organisation.
     pub difference_margin_minutes: Option<u32>,
+    /// The school's own follow-up period; `None` as the organisation.
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

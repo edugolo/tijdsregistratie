@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod days_off;
 pub mod export;
+pub mod follow_up;
 pub mod geocode;
 pub mod hours;
 pub mod location_purge;

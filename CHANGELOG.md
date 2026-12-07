@@ -9,6 +9,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Periodic follow-up: under Uren a third tab "Opvolging" lists, for the last closed period, who
+  worked too many ("Te veel") and too few ("Te weinig") hours against the contract (after the
+  margin per day, days off count as 0), largest difference first, with buttons to go back one
+  period at a time and the usual school filter. The frequency is weekly by default, every two
+  weeks or monthly, set per organisation under Instellingen, Organisatie ("Opvolging") and
+  overridable per school. No push or e-mail yet. New migration `follow_up`.
 - Days off: under Instellingen, Vrije dagen, an admin adds school holidays, public holidays or
   closed days for the whole organisation or one school (dates, label). On such a day the contract
   counts as 0: no "Geen start", no negative difference and no early or late stop; worked hours stay

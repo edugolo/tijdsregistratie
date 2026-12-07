@@ -74,11 +74,13 @@ pub fn validate_school(form: &SiteFormDto) -> Result<SignalOverrides> {
 /// The signal settings, admin only.
 pub async fn settings(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<SignalSettingsInput> {
     require_admin(scope)?;
-    let s = settings::get_settings(env.pool).await?.signals;
+    let current = settings::get_settings(env.pool).await?;
+    let s = current.signals;
     Ok(SignalSettingsInput {
         missing_start_after: s.missing_start_after.map(|t| t.format("%H:%M").to_string()),
         missing_stop_after_minutes: s.missing_stop_after_minutes,
         difference_margin_minutes: s.difference_margin_minutes,
+        follow_up_period: current.follow_up_period,
     })
 }
 
@@ -91,7 +93,8 @@ pub async fn save(
 ) -> Result<()> {
     require_admin(scope)?;
     let wanted = validate(&input)?;
-    let old = settings::get_settings(env.pool).await?.signals;
+    let current = settings::get_settings(env.pool).await?;
+    let old = current.signals;
     let mut changed = Vec::new();
     if old.missing_start_after != wanted.missing_start_after {
         changed.push("missing_start_after");
@@ -102,11 +105,15 @@ pub async fn save(
     if old.difference_margin_minutes != wanted.difference_margin_minutes {
         changed.push("difference_margin_minutes");
     }
+    if current.follow_up_period != input.follow_up_period {
+        changed.push("follow_up_period");
+    }
     if changed.is_empty() {
         return Ok(());
     }
     let mut tx = begin(env).await?;
     settings::update_signals(&mut *tx, &wanted).await?;
+    settings::update_follow_up_period(&mut *tx, input.follow_up_period).await?;
     audit::record(
         &mut *tx,
         Some(scope.person_id),
@@ -226,7 +233,7 @@ mod tests {
     use sqlx::PgPool;
     use store::repo::role::{self, Role};
 
-    use domain::Event;
+    use domain::{Event, FollowUpPeriod};
 
     use super::*;
 
@@ -253,6 +260,7 @@ mod tests {
             missing_start_after: start.map(str::to_string),
             missing_stop_after_minutes: minutes,
             difference_margin_minutes: 0,
+            follow_up_period: FollowUpPeriod::Week,
         }
     }
 
@@ -380,6 +388,36 @@ mod tests {
             save(&e, &admin, input(None, 0)).await.unwrap_err(),
             StaffError::Invalid("missing_stop_after_minutes")
         );
+        // The follow-up frequency saves with the signal settings and is audited by name.
+        assert_eq!(
+            settings(&e, &admin).await.unwrap().follow_up_period,
+            FollowUpPeriod::Week
+        );
+        let monthly = SignalSettingsInput {
+            follow_up_period: FollowUpPeriod::Month,
+            ..input(Some("09:15"), 480)
+        };
+        save(&e, &admin, monthly.clone()).await.unwrap();
+        assert_eq!(settings(&e, &admin).await.unwrap(), monthly);
+        assert_eq!(
+            settings::get_settings(&pool)
+                .await
+                .unwrap()
+                .follow_up_period,
+            FollowUpPeriod::Month
+        );
+        let fields: Vec<String> = sqlx::query_scalar(
+            "SELECT changed_fields FROM audit_log WHERE actor_id = $1 ORDER BY at DESC LIMIT 1",
+        )
+        .bind(admin_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fields, ["follow_up_period"]);
+        // Saving the same value again writes no audit row.
+        let before = audit_count(&pool, admin_id).await;
+        save(&e, &admin, monthly).await.unwrap();
+        assert_eq!(audit_count(&pool, admin_id).await, before);
     }
 
     async fn audit_count(pool: &PgPool, actor: Uuid) -> i64 {
@@ -404,6 +442,7 @@ mod tests {
             missing_start_off: off,
             missing_stop_after_minutes: stop,
             difference_margin_minutes: None,
+            follow_up_period: None,
         }
     }
 

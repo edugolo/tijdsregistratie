@@ -5,6 +5,7 @@ pub mod auth;
 pub mod clock;
 pub mod days_off;
 pub mod export;
+pub mod follow_up;
 pub mod geocode;
 pub mod hours;
 pub mod integrations;

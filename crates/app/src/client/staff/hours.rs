@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::export::ExportTab;
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
+use super::follow_up::FollowUpTab;
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
     Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, exported_batches, is_same_time,
@@ -62,6 +63,7 @@ fn date_input(date: NaiveDate) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HoursTab {
     Overview,
+    FollowUp,
     Export,
 }
 
@@ -81,26 +83,34 @@ pub fn StaffHoursPage() -> Element {
     let mut tab = use_signal(|| HoursTab::Overview);
     let mut focus = use_signal(|| None::<Focus>);
     // The server refuses the export for managers; the tab is not rendered for them either.
-    let current = if can_export {
+    let current = if can_export || tab() != HoursTab::Export {
         tab()
     } else {
         HoursTab::Overview
     };
+    let mut options = vec![
+        (
+            HoursTab::Overview,
+            fl!(LANGUAGE_LOADER, "hours-tab-overview"),
+        ),
+        (
+            HoursTab::FollowUp,
+            fl!(LANGUAGE_LOADER, "hours-tab-follow-up"),
+        ),
+    ];
+    if can_export {
+        options.push((HoursTab::Export, fl!(LANGUAGE_LOADER, "hours-tab-export")));
+    }
     let tabs = rsx! {
-        if can_export {
-            nav { class: "st-subnav", aria_label: fl!(LANGUAGE_LOADER, "hours-tabs-label"),
-                for (option, label) in [
-                    (HoursTab::Overview, fl!(LANGUAGE_LOADER, "hours-tab-overview")),
-                    (HoursTab::Export, fl!(LANGUAGE_LOADER, "hours-tab-export")),
-                ] {
-                    button {
-                        key: "{label}",
-                        r#type: "button",
-                        class: if option == current { "st-filter st-filter-active" } else { "st-filter" },
-                        aria_current: if option == current { "page" } else { "false" },
-                        onclick: move |_| tab.set(option),
-                        "{label}"
-                    }
+        nav { class: "st-subnav", aria_label: fl!(LANGUAGE_LOADER, "hours-tabs-label"),
+            for (option, label) in options {
+                button {
+                    key: "{label}",
+                    r#type: "button",
+                    class: if option == current { "st-filter st-filter-active" } else { "st-filter" },
+                    aria_current: if option == current { "page" } else { "false" },
+                    onclick: move |_| tab.set(option),
+                    "{label}"
                 }
             }
         }
@@ -108,6 +118,9 @@ pub fn StaffHoursPage() -> Element {
     match current {
         HoursTab::Overview => rsx! {
             HoursOverview { key: "{focus():?}", tabs, focus: focus() }
+        },
+        HoursTab::FollowUp => rsx! {
+            FollowUpTab { tabs }
         },
         HoursTab::Export => rsx! {
             ExportTab {
@@ -361,7 +374,7 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
 }
 
 #[component]
-fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Element {
+pub(super) fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Element {
     rsx! {
         button {
             class: if active { "st-filter st-filter-active" } else { "st-filter" },
@@ -377,7 +390,7 @@ fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Elemen
 }
 
 /// Class of a time difference: colour by sign, with the sign in the text as well.
-fn deviation_class(minutes: i32) -> &'static str {
+pub(super) fn deviation_class(minutes: i32) -> &'static str {
     match sign_of(minutes) {
         Sign::Plus => "st-chip st-chip-ok",
         Sign::Minus => "st-chip st-chip-warn",

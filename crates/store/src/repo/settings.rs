@@ -2,7 +2,7 @@
 
 use chrono::NaiveTime;
 use chrono_tz::Tz;
-use domain::{SignalSettings, ZoneConfig};
+use domain::{FollowUpPeriod, SignalSettings, ZoneConfig};
 use sqlx::{PgExecutor, PgPool};
 
 use super::{RepoError, Result};
@@ -20,6 +20,8 @@ pub struct OrgSettings {
     pub timezone: Tz,
     /// From when a missing start or stop counts as a signal.
     pub signals: SignalSettings,
+    /// How often a follow-up period closes; a school may override it.
+    pub follow_up_period: FollowUpPeriod,
 }
 
 #[derive(sqlx::FromRow)]
@@ -35,6 +37,7 @@ struct SettingsRow {
     missing_start_after: Option<NaiveTime>,
     missing_stop_after_minutes: i32,
     difference_margin_minutes: i32,
+    follow_up_period: String,
 }
 
 /// Reads the settings. A plain read: the default row is inserted by the migrations.
@@ -42,7 +45,8 @@ pub async fn get_settings(pool: &PgPool) -> Result<OrgSettings> {
     let row: SettingsRow = sqlx::query_as(
         "SELECT display_name, short_name, logo IS NOT NULL AS has_logo, brand_color, \
          location_retention_days, max_accuracy_m, tolerance_m, timezone, missing_start_after, \
-         missing_stop_after_minutes, difference_margin_minutes FROM organisation_settings \
+         missing_stop_after_minutes, difference_margin_minutes, follow_up_period \
+         FROM organisation_settings \
          WHERE id = 1",
     )
     .fetch_one(pool)
@@ -69,7 +73,26 @@ pub async fn get_settings(pool: &PgPool) -> Result<OrgSettings> {
             difference_margin_minutes: u32::try_from(row.difference_margin_minutes)
                 .map_err(|_| RepoError::InvalidValue("difference_margin_minutes"))?,
         },
+        follow_up_period: row
+            .follow_up_period
+            .parse()
+            .map_err(|_| RepoError::InvalidValue("follow_up_period"))?,
     })
+}
+
+/// Saves how often a follow-up period closes. Callers write the audit row, in the same
+/// transaction. Takes a pool or a transaction.
+pub async fn update_follow_up_period<'e>(
+    db: impl PgExecutor<'e>,
+    period: FollowUpPeriod,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE organisation_settings SET follow_up_period = $1, updated_at = now() WHERE id = 1",
+    )
+    .bind(period.as_str())
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Saves the signal settings and the margin on the daily difference. `None` for the start time switches that signal off. Callers write
@@ -171,6 +194,26 @@ mod tests {
             .unwrap_err(),
             RepoError::Db(_)
         ));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_period_defaults_to_a_week_and_can_be_changed(pool: PgPool) {
+        assert_eq!(
+            get_settings(&pool).await.unwrap().follow_up_period,
+            FollowUpPeriod::Week
+        );
+        update_follow_up_period(&pool, FollowUpPeriod::Month)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_settings(&pool).await.unwrap().follow_up_period,
+            FollowUpPeriod::Month
+        );
+        // The database refuses a value outside the three periods.
+        let bad = sqlx::query("UPDATE organisation_settings SET follow_up_period = 'daily'")
+            .execute(&pool)
+            .await;
+        assert!(bad.is_err());
     }
 
     #[sqlx::test(migrations = "../../migrations")]

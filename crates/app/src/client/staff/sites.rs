@@ -1,13 +1,14 @@
 //! A1 "Scholen": list of sites and an edit form with plain, client-side validated inputs.
 
 use dioxus::prelude::*;
+use domain::FollowUpPeriod;
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::icons::{Icon, IconKind};
 use super::signals::{
-    INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput,
-    validate_school,
+    FollowUpSelect, INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput,
+    StopAfterInput, validate_school,
 };
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
@@ -42,6 +43,8 @@ pub struct SiteRow {
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
     pub difference_margin_minutes: Option<u32>,
+    /// The school's own follow-up period; `None` means "as the organisation".
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 /// Validated form output. `id` is `None` for a new site.
@@ -63,6 +66,7 @@ pub struct SiteForm {
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
     pub difference_margin_minutes: Option<u32>,
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 /// Raw text of the form fields, as typed.
@@ -78,6 +82,7 @@ pub struct RawSiteForm {
     pub break_after_minutes: String,
     pub cost_centre: String,
     pub signals: SchoolSignals,
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 impl RawSiteForm {
@@ -120,6 +125,7 @@ impl RawSiteForm {
                 row.missing_stop_after_minutes,
                 row.difference_margin_minutes,
             ),
+            follow_up_period: row.follow_up_period,
         }
     }
 }
@@ -236,6 +242,7 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
             missing_start_after: signals.missing_start_after,
             missing_stop_after_minutes: signals.missing_stop_after_minutes,
             difference_margin_minutes: signals.difference_margin_minutes,
+            follow_up_period: raw.follow_up_period,
         }),
         _ => Err(errors),
     }
@@ -874,6 +881,20 @@ fn SiteEditorPanel(
                             }
                         }
                     }
+                    Field {
+                        control_id: "site-follow-up",
+                        label: fl!(LANGUAGE_LOADER, "follow-up-setting"),
+                        FollowUpSelect {
+                            id: "site-follow-up",
+                            value: raw.follow_up_period,
+                            inherit: true,
+                            on_change: move |period| {
+                                if let Some(form) = editor.write().form_mut() {
+                                    form.follow_up_period = period;
+                                }
+                            },
+                        }
+                    }
                     if raw.signals.follows_partly() {
                         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-site-hint")} }
                     }
@@ -933,6 +954,7 @@ mod tests {
             break_after_minutes: "240".into(),
             cost_centre: String::new(),
             signals: SchoolSignals::default(),
+            follow_up_period: None,
         }
     }
 
@@ -1067,6 +1089,7 @@ mod tests {
                 missing_start_after: None,
                 missing_stop_after_minutes: None,
                 difference_margin_minutes: None,
+                follow_up_period: None,
             })
             .collect()
     }
