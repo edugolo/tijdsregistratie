@@ -129,7 +129,8 @@ fn Feedback(notice: Option<String>, failed: bool, on_retry: EventHandler<()>) ->
     }
 }
 
-/// E4: greeting, site chip, START, optional install hint, then the unread messages.
+/// E4: greeting, site chip, START, optional install hint, the notifications card, then the unread
+/// messages.
 #[component]
 pub fn Home(
     org_name: String,
@@ -142,6 +143,9 @@ pub fn Home(
     #[props(default)] install_hint: Option<InstallHint>,
     #[props(default)] on_install: EventHandler<()>,
     #[props(default)] on_install_later: EventHandler<()>,
+    /// The "Meldingen" card, when this browser can offer notifications.
+    #[props(default)]
+    notifications: Option<Element>,
     on_start: EventHandler<()>,
 ) -> Element {
     rsx! {
@@ -155,6 +159,9 @@ pub fn Home(
             Feedback { notice, failed, on_retry: on_start }
             if let Some(hint) = install_hint {
                 InstallHintCard { hint, on_install, on_install_later }
+            }
+            if let Some(notifications) = notifications {
+                {notifications}
             }
             div { class: "spacer" }
             {messages}

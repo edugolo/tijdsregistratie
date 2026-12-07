@@ -125,7 +125,7 @@ Employee (mobile first):
 | E1b | Zet de app op je iPhone | 3 illustrated steps; shown in Safari when not installed |
 | E2 | Maak je sleutel aan | passkey registration |
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
-| E4 | Startscherm | greeting, site chip, START, optional install hint, unread messages as notice cards with "Gelezen" |
+| E4 | Startscherm | greeting, site chip, START, optional install hint, optional "Meldingen" card, unread messages as notice cards with "Gelezen" |
 | E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
 | E6 | Niet op de vestiging | warning after an out-of-zone registration; never blocks |
 | E6b | Je stopt … vroeger/later dan je contract | after a stop outside the difference margin; "Je verantwoordelijke ziet dit.", optional "Waarom? Dat hoeft niet." field with "Reden bewaren", "OK"; combined with E6 when the stop was also outside the zone; never blocks |
@@ -197,4 +197,13 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   only primary action on the screen. The card goes away the moment the app is installed, also while
   the page is open; after "Niet nu" and after "Klaar" on E1b, focus moves to START, or on E7 to the
   heading.
+- Notifications (Web Push) are offered on E4 in a compact card "Meldingen" under the install hint,
+  same look, only when the server has Web Push configured and the browser can do it: "Krijg een
+  melding als je vergeet te stoppen." with the secondary button "Meldingen aanzetten"; after
+  that "Meldingen staan aan" with the text button "Uitzetten". When the browser blocks them: "Je
+  browser blokkeert meldingen. Zet ze aan in de instellingen van je browser." On iPhone and iPad
+  outside the installed app: "Installeer de app eerst op je beginscherm om meldingen te krijgen."
+  The permission prompt only appears after the tap, never on load. The notice itself reads "Nog
+  aan het werk?" / "Je bent om 07:42 gestart en nog niet gestopt. Vergeten te stoppen?" and
+  opens the app.
 - Opening the installed app goes straight to E4/E5 when the session is valid.

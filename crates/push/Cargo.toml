@@ -1,0 +1,18 @@
+[package]
+name = "push"
+description = "Web Push sender: VAPID key, subscription validation and delivery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+web-push-native = { workspace = true }
+http = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

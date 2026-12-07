@@ -38,6 +38,11 @@ function keyLine(): string {
   return `v1:${randomBytes(32).toString('base64')}\n`;
 }
 
+/** A throwaway Web Push (VAPID) key line, generated per run: 32 random bytes as base64url. */
+function vapidKeyLine(): string {
+  return `vapid:${randomBytes(32).toString('base64url')}\n`;
+}
+
 function stripAnsi(s: string): string {
   return s.replace(/\x1b\[[0-9;]*m/g, '');
 }
@@ -76,6 +81,8 @@ export default async function globalSetup() {
   const blindKey = path.join(tmp, 'blind.key');
   fs.writeFileSync(dataKey, keyLine(), { mode: 0o600 });
   fs.writeFileSync(blindKey, keyLine(), { mode: 0o600 });
+  const vapidKey = path.join(tmp, 'vapid.key');
+  fs.writeFileSync(vapidKey, vapidKeyLine(), { mode: 0o600 });
 
   // 4. Server.
   const port = await freePort();
@@ -94,6 +101,9 @@ export default async function globalSetup() {
       COOKIE_SECURE: 'false',
       DATA_KEY_FILE: dataKey,
       BLIND_INDEX_KEY_FILE: blindKey,
+      // Web Push on, so the employee screen offers notifications; nothing is ever delivered.
+      VAPID_KEY_FILE: vapidKey,
+      VAPID_SUBJECT: 'mailto:e2e@example.org',
       TRUST_PROXY_HEADERS: 'false',
       AUTH_RATE_LIMIT_PER_MINUTE: '100000',
       // Never reach the real Nominatim from the tests: the address search is switched off.

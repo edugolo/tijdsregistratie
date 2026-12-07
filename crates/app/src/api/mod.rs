@@ -11,6 +11,7 @@ pub mod hours;
 pub mod integrations;
 pub mod messages;
 pub mod my_hours;
+pub mod push;
 pub mod setup;
 pub mod staff;
 

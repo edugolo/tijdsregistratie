@@ -1358,6 +1358,47 @@ test('7n. admin follows up the last closed period and sets how often it closes',
   }
 });
 
+test('7o. employee switches on notifications: the card is offered and reports what the browser allows', async ({
+  browser,
+}) => {
+  const ilse = await enrollEmployee(browser, 'Ilse Test', AT_SCHOOL);
+  early.push(ilse);
+  const { page, context } = ilse;
+  const heading = page.getByRole('heading', { name: 'Meldingen', exact: true });
+  const enable = page.getByRole('button', { name: 'Meldingen aanzetten' });
+  const intro = page.getByText('Krijg een melding als je vergeet te stoppen.');
+  const blocked = page.getByText(/^Je browser blokkeert meldingen\./);
+  await expect(heading).toBeVisible();
+  // Headless Chromium reports notifications as denied from the start; a browser that still has to
+  // ask offers the button, and asking without the permission ends in the blocked text too.
+  await expect(intro.or(blocked)).toBeVisible();
+  if (await intro.isVisible()) {
+    await enable.click();
+    await expect(blocked.or(page.locator('button:enabled', { hasText: 'Meldingen aanzetten' }))).toBeVisible();
+  }
+
+  // With the permission, subscribing needs a real push service. Headless Chromium has none in CI, so
+  // both outcomes are accepted: "Meldingen staan aan", or the clear error. Delivery is never tested.
+  await context.grantPermissions(['notifications'], { origin: origin() });
+  await page.reload();
+  await expect(heading).toBeVisible();
+  await expect(intro).toBeVisible();
+  await enable.click();
+  const on = page.getByText('Meldingen staan aan');
+  const failed = page.getByText('Meldingen aanzetten is niet gelukt. Probeer het opnieuw.');
+  await expect(on.or(failed)).toBeVisible({ timeout: 20_000 });
+  await shot(page, '46-employee-notifications');
+  if (await on.isVisible()) {
+    await page.getByRole('button', { name: 'Uitzetten' }).click();
+    await expect(enable).toBeVisible();
+  }
+  test.info().annotations.push({
+    type: 'push',
+    description: (await failed.isVisible()) ? 'subscribe not possible in this browser' : 'subscribed and unsubscribed',
+  });
+  expect(cspViolations(ilse)).toEqual([]);
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

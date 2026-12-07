@@ -31,12 +31,12 @@ sensible defaults.
   next to the effective time and in the correction report. Small; may move into the core work.
 - **Early or late stop: second channel and individual agreements.** The reason, the in-app notice
   and days off (school holidays, closed days) are shipped (see the changelog). Still to do: tell
-  the manager through a second channel (Web Push for installed PWAs, see "Forgot to stop") and
+  the manager through a second channel (Web Push for installed PWAs, the channel exists since "Forgot to stop") and
   individual agreements (a person who stops early by arrangement) so they do not count as early or
   late.
-- **Forgot to stop.** Notify the employee (and later the manager) when a day runs past the contract
-  minutes (`work_schedule`) plus the margin. Web Push works for installed PWAs (Android; iOS 16.4+
-  only when installed), otherwise e-mail.
+- **Forgot to stop: manager notice.** The employee gets a Web Push "Nog aan het werk?" when the day
+  runs past the contract plus margin plus 30 minutes (shipped, see the changelog; iOS 16.4+ only when
+  installed). Still to do: the same for the manager, and e-mail for people without Web Push.
 - **Notify when a follow-up period closes.** The in-app follow-up exists (Uren, Opvolging); send the
   manager a Web Push when the period of their site closes and people have too many or too few hours.
 - **Campuses.** A campus is a site with its own coordinates and radius, and a person can be linked

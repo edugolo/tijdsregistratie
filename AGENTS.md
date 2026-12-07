@@ -27,6 +27,7 @@ Read before working:
 ```
 crates/domain/   pure logic (zone check, day totals, break deduction); no IO, no async
 crates/crypto/   field encryption, Encrypted<T>, key loading and rotation
+crates/push/     Web Push: VAPID key, subscription validation, delivery (no database)
 crates/app/      Dioxus fullstack app; src/client (UI), src/server (server functions, auth, repository)
 crates/admin/    operator CLI (bootstrap admin, seed sites, purge coordinates, rotate key)
 migrations/      sqlx migrations

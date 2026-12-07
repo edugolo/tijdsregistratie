@@ -12,7 +12,7 @@ use super::logic::{
     card_after_read, destination_for, elapsed_minutes, install_hint, install_offer, local_text,
     message_cards, refusal_needs_message, server_message,
 };
-use super::{InstallState, env, go, use_install_state, use_org_name};
+use super::{InstallState, Notifications, env, go, use_install_state, use_org_name};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
 use crate::api::messages::{InboxMessageDto, mark_messages_read, my_unread_messages};
@@ -486,6 +486,7 @@ fn Clocking(me: Me) -> Element {
                     install_hint: hint.filter(|_| !busy),
                     on_install: install,
                     on_install_later: install_later,
+                    notifications: Some(rsx! { Notifications {} }),
                     on_start: move |_| tap(EventKind::Start),
                 }
             },

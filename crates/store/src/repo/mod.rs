@@ -14,6 +14,7 @@ pub mod location_purge;
 pub mod message;
 pub mod passkey;
 pub mod person;
+pub mod push;
 pub mod role;
 pub mod settings;
 pub mod setup;

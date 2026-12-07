@@ -822,3 +822,14 @@ days-off-delete = Verwijderen
 days-off-range = { $from } t.e.m. { $to }
 days-off-err-dates = Kies een geldige datum. De laatste dag valt niet voor de eerste en de periode is hoogstens een jaar.
 days-off-err-label = Vul een omschrijving in van 2 tot 80 tekens, zonder speciale tekens.
+
+notifications-title = Meldingen
+notifications-body = Krijg een melding als je vergeet te stoppen.
+notifications-enable = Meldingen aanzetten
+notifications-on = Meldingen staan aan
+notifications-disable = Uitzetten
+notifications-blocked = Je browser blokkeert meldingen. Zet ze aan in de instellingen van je browser.
+notifications-install-first = Installeer de app eerst op je beginscherm om meldingen te krijgen.
+notifications-failed = Meldingen aanzetten is niet gelukt. Probeer het opnieuw.
+push-forgot-stop-title = Nog aan het werk?
+push-forgot-stop-body = Je bent om { $start } gestart en nog niet gestopt. Vergeten te stoppen?

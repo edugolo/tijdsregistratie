@@ -7,6 +7,7 @@ mod home;
 mod logic;
 mod login;
 mod my_hours;
+mod notifications;
 
 pub use branding::{provide_branding, use_org_name};
 pub use enroll::{EnrollPage, LegacyCode, LegacyEnrollPage};
@@ -16,6 +17,7 @@ pub use home::HomePage;
 pub use logic::InstallHint;
 pub use login::LoginPage;
 pub use my_hours::MyHoursPage;
+pub use notifications::Notifications;
 
 use dioxus::prelude::*;
 use dioxus::router::Navigator;

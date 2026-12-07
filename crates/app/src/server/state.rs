@@ -8,6 +8,7 @@ use webauthn_rs::{Webauthn, WebauthnBuilder, prelude::Url};
 
 use super::config::AppConfig;
 use super::geocode::Geocoder;
+use super::push::PushService;
 
 const RP_NAME: &str = "Tijdsregistratie";
 
@@ -19,6 +20,8 @@ pub struct AppState {
     pub keys: Arc<DataKeys>,
     pub blind: Arc<BlindIndexKey>,
     pub geocoder: Arc<Geocoder>,
+    /// The Web Push channel; `None` when it is not configured.
+    pub push: Option<Arc<PushService>>,
 }
 
 impl AppState {
@@ -33,13 +36,16 @@ impl AppState {
         let webauthn = WebauthnBuilder::new(&config.rp_id, &origin)?
             .rp_name(RP_NAME)
             .build()?;
+        let keys = Arc::new(keys);
+        let push = PushService::from_config(&config, &pool, &keys)?.map(Arc::new);
         Ok(Self {
             pool,
             webauthn: Arc::new(webauthn),
             config: Arc::new(config),
-            keys: Arc::new(keys),
+            keys,
             blind: Arc::new(blind),
             geocoder: Arc::new(geocoder),
+            push,
         })
     }
 }
