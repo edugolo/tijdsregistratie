@@ -4249,7 +4249,7 @@ mod tests {
             hours(&e, &both, d(2), d(3), None, Some(m.emp_c), now())
                 .await
                 .unwrap_err(),
-            HoursError::NotFound
+            HoursError::Forbidden
         );
         validate_period(&e, &both, s.site_a, d(1), d(7), now())
             .await
