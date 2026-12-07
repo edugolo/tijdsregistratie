@@ -129,7 +129,7 @@ pub fn LocationHint(location: Option<LocationHintDto>, purged: bool, days: u32) 
                 circle { class: "st-loc-edge", cx: "{CENTRE}", cy: "{CENTRE}", r: "{EDGE}",
                     style: "fill: none; stroke: var(--st-outline-variant); stroke-width: 1; stroke-dasharray: 3 3;" }
                 circle { class: "st-loc-zone", cx: "{CENTRE}", cy: "{CENTRE}", r: "{d.zone_r}",
-                    style: "fill: var(--st-primary-container); stroke: var(--st-primary); stroke-width: 1.5;" }
+                    style: "fill: var(--st-secondary-container); stroke: var(--st-primary); stroke-width: 1.5;" }
                 circle { cx: "{CENTRE}", cy: "{CENTRE}", r: "2", style: "fill: var(--st-primary);" }
                 if d.halo_r > 2.0 {
                     circle { class: "st-loc-halo", cx: "{d.x}", cy: "{d.y}", r: "{d.halo_r}",
