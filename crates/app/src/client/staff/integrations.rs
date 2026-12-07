@@ -183,18 +183,26 @@ fn KeyRow(
                 "{info.name}"
                 span { class: "st-sub st-mono", {fl!(LANGUAGE_LOADER, "integrations-prefix", prefix = info.prefix.as_str())} }
                 span { class: "st-sub",
-                    {fl!(LANGUAGE_LOADER, "integrations-created-on", date = date_label(info.created_at_ms))}
-                    " · "
-                    if let Some(at) = info.last_used_at_ms {
-                        {fl!(LANGUAGE_LOADER, "integrations-last-used", date = date_label(at))}
-                    } else {
-                        {fl!(LANGUAGE_LOADER, "integrations-never-used")}
+                    span { class: "st-nowrap",
+                        {fl!(LANGUAGE_LOADER, "integrations-created-on", date = date_label(info.created_at_ms))}
+                        " ·"
                     }
-                    " · "
-                    if let Some(at) = info.expires_at_ms {
-                        {fl!(LANGUAGE_LOADER, "integrations-expires", date = date_label(at))}
-                    } else {
-                        {fl!(LANGUAGE_LOADER, "integrations-never-expires")}
+                    " "
+                    span { class: "st-nowrap",
+                        if let Some(at) = info.last_used_at_ms {
+                            {fl!(LANGUAGE_LOADER, "integrations-last-used", date = date_label(at))}
+                        } else {
+                            {fl!(LANGUAGE_LOADER, "integrations-never-used")}
+                        }
+                        " ·"
+                    }
+                    " "
+                    span { class: "st-nowrap",
+                        if let Some(at) = info.expires_at_ms {
+                            {fl!(LANGUAGE_LOADER, "integrations-expires", date = date_label(at))}
+                        } else {
+                            {fl!(LANGUAGE_LOADER, "integrations-never-expires")}
+                        }
                     }
                 }
             }

@@ -150,6 +150,7 @@ enroll-close = Klaar
 enroll-expired = Deze code werkt niet meer. Vraag een nieuwe aan je verantwoordelijke.
 sites-title = Scholen
 sites-add = School toevoegen
+sites-empty = Er zijn nog geen scholen. Voeg er eerst een toe.
 sites-edit = Bewerken
 sites-activate = Activeren
 sites-deactivate = Deactiveren

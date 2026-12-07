@@ -89,9 +89,12 @@ pub fn DeviceList(person_id: Uuid, can_revoke: bool, on_changed: EventHandler<()
                             }
                         }
                         span { class: "st-sub",
-                            {fl!(LANGUAGE_LOADER, "devices-linked-on", date = date_label(device.created_at))}
-                            " · "
-                            {last_used(&device)}
+                            span { class: "st-nowrap",
+                                {fl!(LANGUAGE_LOADER, "devices-linked-on", date = date_label(device.created_at))}
+                                " ·"
+                            }
+                            " "
+                            span { class: "st-nowrap", {last_used(&device)} }
                         }
                     }
                     if can_revoke {
