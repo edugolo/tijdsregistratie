@@ -116,7 +116,7 @@ fn validate_label(label: &str) -> Result<String> {
 /// The first day is not after the last, and both ends together span at most a year (366 days).
 fn validate_span(first_day: NaiveDate, last_day: NaiveDate) -> Result<()> {
     let span = (last_day - first_day).num_days();
-    if span < 0 || span >= day_off::MAX_SPAN_DAYS {
+    if !(0..day_off::MAX_SPAN_DAYS).contains(&span) {
         return Err(HoursError::Invalid("range"));
     }
     Ok(())

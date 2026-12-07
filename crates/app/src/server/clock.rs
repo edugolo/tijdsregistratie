@@ -309,7 +309,7 @@ pub async fn clock_for(
     let stop_deviation = if kind == EventKind::Stop {
         let mut day = events;
         day.push(row.clone());
-        stop_deviation_at(&mut *tx, &ctx, person_id, &day).await?
+        stop_deviation_at(&mut tx, &ctx, person_id, &day).await?
     } else {
         None
     };

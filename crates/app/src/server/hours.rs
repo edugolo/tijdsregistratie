@@ -2162,7 +2162,7 @@ mod tests {
         assert_eq!(made.label, "Studiedag");
         assert_eq!(audit_count(&pool).await, 1);
         let listed = days_off::list(&e, &s.admin, now()).await.unwrap();
-        assert_eq!(listed, [made.clone()]);
+        assert_eq!(listed, std::slice::from_ref(&made));
 
         assert_eq!(
             days_off::delete(&e, &s.mgr_a, made.id).await,
