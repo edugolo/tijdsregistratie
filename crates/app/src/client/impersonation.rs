@@ -44,6 +44,12 @@ impl ImpersonationCtx {
     }
 }
 
+/// Whether an admin looks along right now (false where there is no context). Reading it
+/// subscribes the component.
+pub fn use_view_only() -> bool {
+    try_use_context::<ImpersonationCtx>().is_some_and(|ctx| ctx.active())
+}
+
 /// Provides the [`ImpersonationCtx`] and loads it once. Call from the app root.
 pub fn provide_impersonation() {
     let ctx = use_context_provider(|| ImpersonationCtx {

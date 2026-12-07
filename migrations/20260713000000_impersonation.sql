@@ -12,11 +12,13 @@ CREATE TABLE impersonation (
     started_at  timestamptz NOT NULL DEFAULT now(),
     expires_at  timestamptz NOT NULL,
     ended_at    timestamptz,
-    end_reason  text CHECK (end_reason IN ('ended', 'expired', 'logout')),
+    end_reason  text CHECK (end_reason IN ('ended', 'expired', 'logout', 'revoked')),
     CHECK (admin_id <> target_id),
     CHECK (expires_at > started_at),
     CHECK ((ended_at IS NULL) = (end_reason IS NULL))
 );
+-- One open impersonation per admin: a concurrent double start fails for one of them.
+CREATE UNIQUE INDEX impersonation_one_open_idx ON impersonation (admin_id) WHERE ended_at IS NULL;
 CREATE INDEX impersonation_target_idx ON impersonation (target_id, started_at);
 CREATE INDEX impersonation_admin_idx ON impersonation (admin_id, started_at);
 

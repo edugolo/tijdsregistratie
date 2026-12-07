@@ -240,8 +240,10 @@ pub async fn end_impersonation(
 }
 
 /// The impersonation of `session` that is still in force at `now`, with the kind of its target.
-/// One that ran out, whose admin lost the admin role or whose target stopped being eligible
-/// (deactivated, became HR or admin) is ended here and the session is back to the admin.
+/// The `impersonation` row is the source of truth: a mark without an open row of this admin for
+/// this target is dropped. One that ran out is ended as `expired`; one whose admin lost the admin
+/// role or whose target stopped being eligible (deactivated, became HR or admin) as `revoked`.
+/// The session is then back to the admin.
 pub async fn active_impersonation(
     pool: &PgPool,
     session: &Session,
@@ -251,7 +253,18 @@ pub async fn active_impersonation(
     let Some(mark) = impersonation_mark(session).await? else {
         return Ok(None);
     };
-    if now >= mark.expires_at {
+    // The database row decides, not the session: a concurrent request may save an older copy of
+    // the session with the mark after it was ended.
+    let row = impersonation::get(pool, mark.id).await?.filter(|r| {
+        r.ended_at.is_none() && r.admin_id == real.person_id && r.target_id == mark.target_id
+    });
+    let Some(row) = row else {
+        session
+            .remove::<serde_json::Value>(IMPERSONATION_KEY)
+            .await?;
+        return Ok(None);
+    };
+    if now >= row.expires_at {
         end_impersonation(pool, session, EndReason::Expired).await?;
         return Ok(None);
     }
@@ -263,7 +276,7 @@ pub async fn active_impersonation(
     match kind {
         Some(kind) => Ok(Some((mark, kind))),
         None => {
-            end_impersonation(pool, session, EndReason::Ended).await?;
+            end_impersonation(pool, session, EndReason::Revoked).await?;
             Ok(None)
         }
     }
@@ -365,6 +378,12 @@ pub async fn mark_reauth(
     session
         .insert(REAUTH_KEY, ReauthMark { person_id, at })
         .await
+}
+
+/// Forgets the step-up check: it was used up.
+pub async fn clear_reauth(session: &Session) -> Result<(), tower_sessions::session::Error> {
+    session.remove::<serde_json::Value>(REAUTH_KEY).await?;
+    Ok(())
 }
 
 /// Remembers that this (anonymous) session entered a valid setup code. It lives and dies with

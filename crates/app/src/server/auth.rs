@@ -1842,22 +1842,30 @@ pub mod http {
                 StatusCode::OK
             );
             // Per request audit rows: ids and the function path, the banner's poll excluded.
-            let rows: Vec<(String, Option<uuid::Uuid>, Option<uuid::Uuid>, Vec<String>)> =
-                sqlx::query_as(
-                    "SELECT action, actor_id, entity_id, changed_fields FROM audit_log \
+            #[derive(sqlx::FromRow)]
+            struct AuditRow {
+                action: String,
+                actor_id: Option<uuid::Uuid>,
+                entity_id: Option<uuid::Uuid>,
+                changed_fields: Vec<String>,
+            }
+            let rows: Vec<AuditRow> = sqlx::query_as(
+                "SELECT action, actor_id, entity_id, changed_fields FROM audit_log \
                      WHERE action LIKE 'impersonation.re%' ORDER BY at, id",
-                )
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
             assert_eq!(rows.len(), 4 + 4);
-            assert!(rows.iter().all(|(_, a, t, f)| {
-                *a == Some(fx.admin) && *t == Some(fx.employee) && f.len() == 1
+            assert!(rows.iter().all(|r| {
+                r.actor_id == Some(fx.admin)
+                    && r.entity_id == Some(fx.employee)
+                    && r.changed_fields.len() == 1
             }));
             let refused: Vec<&str> = rows
                 .iter()
-                .filter(|r| r.0 == "impersonation.refused")
-                .map(|r| r.3[0].as_str())
+                .filter(|r| r.action == "impersonation.refused")
+                .map(|r| r.changed_fields[0].as_str())
                 .collect();
             assert_eq!(
                 refused,
@@ -1868,6 +1876,32 @@ pub mod http {
                     "/api/staff/people/role"
                 ]
             );
+            // Lookalikes of a mutation are refused too, whatever the method.
+            for (method, path) in [
+                ("POST", "/api/clock/"),
+                ("POST", "/api/%63lock"),
+                ("GET", "/api/clock"),
+                ("GET", "/api/clock/today/"),
+            ] {
+                let r = status(method, path, c).await;
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            }
+            // Unknown paths are audited under a constant, never as the sender wrote them.
+            let long = format!("/api/{}", "x".repeat(5000));
+            let long: &'static str = Box::leak(long.into_boxed_str());
+            assert_eq!(
+                status("POST", long, c).await.status(),
+                StatusCode::FORBIDDEN
+            );
+            let names: Vec<Vec<String>> = sqlx::query_scalar(
+                "SELECT changed_fields FROM audit_log WHERE action = 'impersonation.refused' \
+                 ORDER BY at DESC, id LIMIT 5",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert!(names.iter().flatten().all(|n| n.len() < 100));
+            assert!(names.iter().flatten().any(|n| n == "/api/<unknown>"));
         }
 
         #[tokio::test]

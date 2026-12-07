@@ -58,6 +58,69 @@ pub const VIEW_ONLY_ALLOWED: &[&str] = &[
     "/api/hours/period-status",
 ];
 
+/// Every other server function: refused while looking along. Only so that the audit row names
+/// a known function; a test keeps this list and [`VIEW_ONLY_ALLOWED`] equal to the declared routes.
+pub const KNOWN_REFUSED: &[&str] = &[
+    "/api/admin/location-purge",
+    "/api/admin/organisation",
+    "/api/admin/signals",
+    "/api/admin/sites",
+    "/api/admin/sites/active",
+    "/api/admin/sites/save",
+    "/api/auth/code/info",
+    "/api/auth/code/register/begin",
+    "/api/auth/enrollment-info",
+    "/api/auth/login/begin",
+    "/api/auth/login/finish",
+    "/api/auth/reauth/begin",
+    "/api/auth/reauth/finish",
+    "/api/auth/register/begin",
+    "/api/auth/register/finish",
+    "/api/clock",
+    "/api/clock/note",
+    "/api/days-off/add",
+    "/api/days-off/delete",
+    "/api/export/file",
+    "/api/export/history",
+    "/api/export/preview",
+    "/api/export/profiles",
+    "/api/export/profiles/deactivate",
+    "/api/export/profiles/save",
+    "/api/export/verify",
+    "/api/geocode",
+    "/api/hours/contract",
+    "/api/hours/contract-type",
+    "/api/hours/contract-type/active",
+    "/api/hours/contract-type/person",
+    "/api/hours/contract-type/update",
+    "/api/hours/correct",
+    "/api/hours/cost-centre",
+    "/api/hours/payroll-number",
+    "/api/hours/reopen",
+    "/api/hours/reopen-exported",
+    "/api/hours/validate",
+    "/api/impersonation/start",
+    "/api/integrations/keys",
+    "/api/integrations/keys/create",
+    "/api/integrations/keys/revoke",
+    "/api/messages/read",
+    "/api/messages/send",
+    "/api/messages/withdraw",
+    "/api/push/subscribe",
+    "/api/push/unsubscribe",
+    "/api/setup/check-code",
+    "/api/setup/complete",
+    "/api/staff/devices/revoke",
+    "/api/staff/devices/revoke-one",
+    "/api/staff/enrollment/start",
+    "/api/staff/enrollment/start-own",
+    "/api/staff/enrollment/status",
+    "/api/staff/members/add",
+    "/api/staff/people/active",
+    "/api/staff/people/role",
+    "/api/staff/people/sites",
+];
+
 /// The banner polls this one; it is not audited per request.
 pub const STATUS_PATH: &str = "/api/impersonation/status";
 
@@ -67,6 +130,20 @@ pub fn view_only_allows(method: &Method, path: &str) -> bool {
     VIEW_ONLY_ALLOWED.contains(&path)
         || (!path.starts_with("/api/") && matches!(*method, Method::GET | Method::HEAD))
 }
+
+/// The function name stored in the audit row of a request: the path when it is a declared server
+/// function, else a constant (the path is chosen by the sender, so never stored as it comes).
+pub fn audited_path(path: &str) -> &'static str {
+    VIEW_ONLY_ALLOWED
+        .iter()
+        .chain(KNOWN_REFUSED)
+        .find(|known| **known == path)
+        .copied()
+        .unwrap_or(UNKNOWN_PATH)
+}
+
+/// Audit name of a request to something that is no declared server function.
+pub const UNKNOWN_PATH: &str = "/api/<unknown>";
 
 /// A reason of 5 to 500 characters, trimmed, by the free text rules.
 pub fn validate_reason(reason: &str) -> Result<String> {
@@ -120,12 +197,17 @@ pub async fn start(
     if !scope.is_admin() || target_id == scope.person_id {
         return Err(StaffError::Forbidden);
     }
-    if session::impersonation_mark(session)
+    if let Some(mark) = session::impersonation_mark(session)
         .await
         .map_err(|_| StaffError::Internal)?
-        .is_some()
     {
-        return Err(StaffError::Forbidden);
+        // Only one that is really in force blocks a new start; a leftover mark is replaced.
+        let in_force = repo::get(env.pool, mark.id).await?.is_some_and(|r| {
+            r.ended_at.is_none() && r.expires_at > now && r.admin_id == scope.person_id
+        });
+        if in_force {
+            return Err(StaffError::Forbidden);
+        }
     }
     let kind = repo::target_kind(env.pool, target_id)
         .await?
@@ -138,7 +220,9 @@ pub async fn start(
         .begin()
         .await
         .map_err(store::repo::RepoError::from)?;
-    let id = repo::start(
+    // One open row per admin: whatever an earlier session left open is closed first.
+    repo::close_open_of_admin(&mut *tx, scope.person_id, now, EndReason::Expired).await?;
+    let id = match repo::start(
         &mut *tx,
         env.keys,
         NewImpersonation {
@@ -149,7 +233,13 @@ pub async fn start(
             expires_at,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(id) => id,
+        // A concurrent start of the same admin won.
+        Err(store::repo::RepoError::Taken(_)) => return Err(StaffError::Forbidden),
+        Err(e) => return Err(e.into()),
+    };
     audit::record(
         &mut *tx,
         Some(scope.person_id),
@@ -167,6 +257,10 @@ pub async fn start(
         expires_at,
     };
     session::set_impersonation(session, mark.clone())
+        .await
+        .map_err(|_| StaffError::Internal)?;
+    // One passkey check allows one start.
+    session::clear_reauth(session)
         .await
         .map_err(|_| StaffError::Internal)?;
     dto(
@@ -242,7 +336,7 @@ pub async fn record_request(
         },
         "person",
         Some(target_id),
-        &[path],
+        &[audited_path(path)],
     )
     .await
 }
@@ -513,6 +607,16 @@ mod tests {
         assert!(routes.len() > 60, "found {} routes", routes.len());
         for allowed in VIEW_ONLY_ALLOWED {
             assert!(routes.iter().any(|r| r == allowed), "{allowed}");
+        }
+        // Allowed plus refused is exactly what is declared: a new server function must be added
+        // to one of the two lists on purpose.
+        for route in &routes {
+            let listed = VIEW_ONLY_ALLOWED.contains(&route.as_str())
+                != KNOWN_REFUSED.contains(&route.as_str());
+            assert!(listed, "{route} must be in exactly one of the two lists");
+        }
+        for known in KNOWN_REFUSED {
+            assert!(routes.iter().any(|r| r == known), "{known}");
         }
     }
 
@@ -816,7 +920,119 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(reason.as_deref(), Some("ended"));
+        assert_eq!(reason.as_deref(), Some("revoked"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn it_ends_as_revoked_when_the_admin_loses_the_role(pool: PgPool) {
+        let fx = Fx::new(&pool).await;
+        let (session, scope) = admin_session(&pool, &fx).await;
+        start_now(&fx, &pool, &session, &scope, fx.employee)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM role_assignment WHERE person_id = $1")
+            .bind(fx.admin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let user = session::effective(&pool, &session).await.unwrap().unwrap();
+        assert_eq!((user.person_id, user.impersonated_by), (fx.admin, None));
+        let reason: Option<String> = sqlx::query_scalar("SELECT end_reason FROM impersonation")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("revoked"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_mark_restored_after_the_end_is_not_trusted(pool: PgPool) {
+        let fx = Fx::new(&pool).await;
+        let (session, scope) = admin_session(&pool, &fx).await;
+        start_now(&fx, &pool, &session, &scope, fx.employee)
+            .await
+            .unwrap();
+        let mark = session::impersonation_mark(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        end(&fx.env(&pool), &session).await.unwrap();
+        // A concurrent request saved an older copy of the session: the mark is back.
+        session::set_impersonation(&session, mark).await.unwrap();
+        let user = session::effective(&pool, &session).await.unwrap().unwrap();
+        assert_eq!((user.person_id, user.impersonated_by), (fx.admin, None));
+        assert_eq!(session::impersonation_mark(&session).await.unwrap(), None);
+        // A mark of another admin's row does not count either.
+        let other = fx.sign_in(&pool, &MemoryStore::default(), fx.admin).await;
+        let (_, scope) = admin_session(&pool, &fx).await;
+        start_now(&fx, &pool, &other, &scope, fx.employee)
+            .await
+            .unwrap();
+        let stolen = session::impersonation_mark(&other).await.unwrap().unwrap();
+        let third = fx.sign_in(&pool, &MemoryStore::default(), fx.manager).await;
+        session::set_impersonation(&third, stolen).await.unwrap();
+        let user = session::effective(&pool, &third).await.unwrap().unwrap();
+        assert_eq!((user.person_id, user.impersonated_by), (fx.manager, None));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_new_start_closes_what_the_admin_left_open_and_one_check_allows_one_start(
+        pool: PgPool,
+    ) {
+        let fx = Fx::new(&pool).await;
+        let store = MemoryStore::default();
+        let first = fx.sign_in(&pool, &store, fx.admin).await;
+        let second = fx.sign_in(&pool, &store, fx.admin).await;
+        let scope = fx.scope(&pool, fx.admin).await;
+        start_now(&fx, &pool, &first, &scope, fx.employee)
+            .await
+            .unwrap();
+        // The first session lapses without signing out; a start in another session goes on.
+        let now = Utc::now();
+        session::mark_reauth(&second, fx.admin, now).await.unwrap();
+        start_now(&fx, &pool, &second, &scope, fx.manager)
+            .await
+            .unwrap();
+        let open: Vec<Uuid> =
+            sqlx::query_scalar("SELECT target_id FROM impersonation WHERE ended_at IS NULL")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(open, vec![fx.manager]);
+        let closed: Option<String> =
+            sqlx::query_scalar("SELECT end_reason FROM impersonation WHERE target_id = $1")
+                .bind(fx.employee)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(closed.as_deref(), Some("expired"));
+        // The database allows only one open row per admin.
+        let again = sqlx::query(
+            "INSERT INTO impersonation (id, admin_id, target_id, reason_enc, expires_at) \
+             VALUES (gen_random_uuid(), $1, $2, '\\x00', now() + interval '1 hour')",
+        )
+        .bind(fx.admin)
+        .bind(fx.employee)
+        .execute(&pool)
+        .await;
+        assert!(again.is_err());
+        // The passkey check was used up by the start.
+        assert!(
+            !session::reauth_of(&second, fx.admin, now)
+                .await
+                .unwrap()
+                .is_fresh()
+        );
+    }
+
+    #[test]
+    fn the_audit_names_only_declared_functions() {
+        assert_eq!(audited_path("/api/clock"), "/api/clock");
+        assert_eq!(audited_path("/api/hours/my"), "/api/hours/my");
+        assert_eq!(audited_path("/api/clock/"), UNKNOWN_PATH);
+        assert_eq!(
+            audited_path(&format!("/api/{}", "x".repeat(10_000))),
+            UNKNOWN_PATH
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

@@ -19,8 +19,10 @@ const REASON_COLUMN: &str = "reason";
 pub enum EndReason {
     /// The admin stopped it.
     Ended,
-    /// The time limit passed, or the target stopped being eligible.
+    /// The time limit passed, or an open row was closed by a newer start.
     Expired,
+    /// The admin lost the admin role or the target stopped being eligible.
+    Revoked,
     /// The admin signed out.
     Logout,
 }
@@ -30,6 +32,7 @@ impl EndReason {
         match self {
             Self::Ended => "ended",
             Self::Expired => "expired",
+            Self::Revoked => "revoked",
             Self::Logout => "logout",
         }
     }
@@ -38,6 +41,7 @@ impl EndReason {
         match value {
             "ended" => Ok(Self::Ended),
             "expired" => Ok(Self::Expired),
+            "revoked" => Ok(Self::Revoked),
             "logout" => Ok(Self::Logout),
             _ => Err(RepoError::InvalidValue("end_reason")),
         }
@@ -102,8 +106,31 @@ pub async fn start<'e>(
     .bind(new.started_at)
     .bind(new.expires_at)
     .execute(executor)
-    .await?;
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => RepoError::Taken("impersonation"),
+        e => e.into(),
+    })?;
     Ok(id)
+}
+
+/// Closes every open impersonation of `admin_id` (a new start replaces them). Returns how many.
+pub async fn close_open_of_admin<'e>(
+    executor: impl PgExecutor<'e>,
+    admin_id: Uuid,
+    at: DateTime<Utc>,
+    reason: EndReason,
+) -> Result<u64> {
+    let done = sqlx::query(
+        "UPDATE impersonation SET ended_at = $2, end_reason = $3 \
+         WHERE admin_id = $1 AND ended_at IS NULL",
+    )
+    .bind(admin_id)
+    .bind(at)
+    .bind(reason.as_str())
+    .execute(executor)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// Ends the impersonation. Returns false when it was already ended (the first end stays).

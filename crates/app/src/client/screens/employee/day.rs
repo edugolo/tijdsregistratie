@@ -12,6 +12,7 @@ use crate::client::components::{
 };
 use crate::client::employee::InstallHint;
 use crate::client::i18n::{LANGUAGE_LOADER, break_rule_note, format_duration};
+use crate::client::impersonation::use_view_only;
 use i18n_embed_fl::fl;
 
 /// An unread message on a day screen. `at` is "Els, di 10 mrt om 08:00" in the organisation
@@ -148,6 +149,8 @@ pub fn Home(
     notifications: Option<Element>,
     on_start: EventHandler<()>,
 ) -> Element {
+    // While an admin looks along, only the looking-along text sits under the button.
+    let view_only = use_view_only();
     rsx! {
         Screen { org_name, person_name: Some(person_name),
             h1 { {fl!(LANGUAGE_LOADER, "home-greeting")} }
@@ -155,7 +158,9 @@ pub fn Home(
                 StatusChip { tone: Tone::Ok, icon: "map-pin", label: site_name }
             }
             MainActionButton { kind: ActionKind::Start, busy, onclick: move |_| on_start.call(()) }
-            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
+            if !view_only {
+                p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
+            }
             Feedback { notice, failed, on_retry: on_start }
             if let Some(hint) = install_hint {
                 InstallHintCard { hint, on_install, on_install_later }
@@ -185,6 +190,7 @@ pub fn Working(
     busy: bool,
     on_stop: EventHandler<()>,
 ) -> Element {
+    let view_only = use_view_only();
     let chip = fl!(
         LANGUAGE_LOADER,
         "chip-started-at",
@@ -199,7 +205,9 @@ pub fn Working(
                 b { class: "text-strong", {format_duration(elapsed_minutes)} }
             }
             MainActionButton { kind: ActionKind::Stop, busy, onclick: move |_| on_stop.call(()) }
-            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "working-stop-hint")} }
+            if !view_only {
+                p { class: "text-sub", {fl!(LANGUAGE_LOADER, "working-stop-hint")} }
+            }
             Feedback { notice, failed, on_retry: on_stop }
             div { class: "spacer" }
             {messages}

@@ -829,7 +829,7 @@ clocks, notes or changes anything as someone else.
   of the last five minutes (`reauth-required`, 403, like sensitive device changes) and a reason of 5
   to 500 characters by the free text rules (`domain::check_look_along_reason`), stored encrypted
   (`impersonation.reason_enc`, associated data `impersonation || reason || id`). It cannot be
-  nested.
+  nested, and it uses up the passkey check (one check, one start).
 - **Session**: the session keeps the admin's own login (`session::current`) and gets an
   `ImpersonationMark { id, target_id, started_at, expires_at }`. `session::effective` (used by
   `auth::current_user`, `require_staff`, `require_admin`, `/api/auth/me`) is the target, as a
@@ -839,9 +839,11 @@ clocks, notes or changes anything as someone else.
 - **Expiry**: 30 minutes hard (`IMPERSONATION_MAX_MINUTES`), checked on the server on every
   request; it also ends on logout, when the admin stops (`POST /api/impersonation/end`, "Stoppen
   met meekijken") and when the admin or target stops being eligible. The session then simply is the
-  admin's again (not signed out). The banner polls `POST /api/impersonation/status` every 30 seconds
+  admin's again (not signed out). The `impersonation` row is the source of truth on every request (open, this admin, this target, not past `expires_at`); a mark in the session without such a row is dropped, so a session saved by a concurrent request cannot bring an ended one back. Losing the admin role or an ineligible target ends it as `revoked`. The banner polls `POST /api/impersonation/status` every 30 seconds
   and returns to Mensen when it ended. A session that lapses without a logout leaves a row without
-  `ended_at` whose `expires_at` has passed.
+  `ended_at` whose `expires_at` has passed; there is at most one open row per admin (partial unique
+  index) and the admin's next start closes it as `expired`. A deactivated admin's rows stay open
+  but harmless (the session is gone).
 - **The guard** (fail closed, not per function): the session guard in `server/auth.rs`
   (`HttpGuard::view_only_refusal`) runs on every request. While the session is in impersonation mode
   only `server::impersonation::VIEW_ONLY_ALLOWED` and pages or assets (GET/HEAD outside `/api/`) pass;
@@ -864,7 +866,7 @@ clocks, notes or changes anything as someone else.
   no deletes. `audit_log` rows (actor = the admin, entity `person` = the target, ids only):
   `impersonation.start` (field `reason`), `impersonation.end` (field = how it ended),
   `impersonation.request` for every request to `/api/` made meanwhile and `impersonation.refused`
-  for every refused one, with the function path in `changed_fields` (never a payload; the banner's
+  for every refused one, with the function path in `changed_fields` (only declared server function paths, else `/api/<unknown>`; never a payload; the banner's
   status poll is not recorded). Per-request rows are cheap enough: only an admin looking along
   writes them.
 - **UI**: Mensen, a person's panel, admins only and only for eligible people: "Meekijken als

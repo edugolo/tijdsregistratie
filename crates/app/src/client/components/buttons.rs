@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 
 use super::Icon;
 use crate::client::i18n::LANGUAGE_LOADER;
-use crate::client::impersonation::ImpersonationCtx;
+use crate::client::impersonation::use_view_only;
 use i18n_embed_fl::fl;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub fn MainActionButton(
             fl!(LANGUAGE_LOADER, "action-stop-label"),
         ),
     };
-    let view_only = try_use_context::<ImpersonationCtx>().is_some_and(|ctx| ctx.active());
+    let view_only = use_view_only();
     let aria = if busy {
         fl!(LANGUAGE_LOADER, "action-busy-label")
     } else {
