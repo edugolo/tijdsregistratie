@@ -22,7 +22,7 @@ const DEFAULT_RADIUS_M: &str = "150";
 const DEFAULT_BREAK_MINUTES: &str = "30";
 const DEFAULT_BREAK_AFTER_MINUTES: &str = "360";
 const MAX_ADDRESS_CHARS: usize = 200;
-const MAX_COST_CENTRE_CHARS: usize = 50;
+pub(super) const MAX_COST_CENTRE_CHARS: usize = 50;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct SiteRow {
@@ -37,6 +37,8 @@ pub struct SiteRow {
     pub active: bool,
     /// Empty when there is none.
     pub cost_centre: String,
+    /// The group the site belongs to; the settings page fills it in from the groups.
+    pub group_id: Option<Uuid>,
     /// The school switches the start signal off.
     pub missing_start_off: bool,
     /// Signal overrides: `missing_start_after` as `HH:MM`; `None` means "as the organisation".
@@ -60,6 +62,8 @@ pub struct SiteForm {
     pub break_after_minutes: u32,
     /// `None` clears it.
     pub cost_centre: Option<String>,
+    /// `None`: no group.
+    pub group_id: Option<Uuid>,
     /// Signal overrides; the school switches the start signal off, or sets its own values;
     /// `None` means "as the organisation".
     pub missing_start_off: bool,
@@ -81,6 +85,7 @@ pub struct RawSiteForm {
     pub break_minutes: String,
     pub break_after_minutes: String,
     pub cost_centre: String,
+    pub group_id: Option<Uuid>,
     pub signals: SchoolSignals,
     pub follow_up_period: Option<FollowUpPeriod>,
 }
@@ -119,6 +124,7 @@ impl RawSiteForm {
             break_minutes: row.break_minutes.to_string(),
             break_after_minutes: row.break_after_minutes.to_string(),
             cost_centre: row.cost_centre.clone(),
+            group_id: row.group_id,
             signals: SchoolSignals::of(
                 row.missing_start_off,
                 row.missing_start_after.as_deref(),
@@ -238,6 +244,7 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
             break_minutes,
             break_after_minutes,
             cost_centre: (!cost_centre.is_empty()).then(|| cost_centre.to_string()),
+            group_id: raw.group_id,
             missing_start_off: signals.missing_start_off,
             missing_start_after: signals.missing_start_after,
             missing_stop_after_minutes: signals.missing_stop_after_minutes,
@@ -395,6 +402,8 @@ pub struct SaveRequest {
 #[component]
 pub fn SitesPage(
     sites: Vec<SiteRow>,
+    /// The groups a site can be put in: id and name.
+    groups: Vec<(Uuid, String)>,
     on_save: EventHandler<SaveRequest>,
     on_toggle_active: EventHandler<Uuid>,
 ) -> Element {
@@ -450,6 +459,7 @@ pub fn SitesPage(
                     SiteEditorPanel {
                         key: "{target:?}",
                         editor,
+                        groups: groups.clone(),
                         saving: saving(),
                         on_switch: move |_| editor.write().confirm_switch(&switch_list),
                         on_submit: move |form| {
@@ -524,6 +534,7 @@ fn SiteListRow(
 #[component]
 fn SiteEditorPanel(
     mut editor: Signal<SiteEditor>,
+    groups: Vec<(Uuid, String)>,
     saving: bool,
     on_switch: EventHandler<()>,
     on_submit: EventHandler<SiteForm>,
@@ -919,6 +930,32 @@ fn SiteEditorPanel(
                         onblur: move |_| editor.write().touch(SiteField::CostCentre),
                     }
                 }
+                Field {
+                    control_id: "site-group",
+                    label: fl!(LANGUAGE_LOADER, "sites-form-group"),
+                    select {
+                        id: "site-group",
+                        class: "st-input",
+                        onchange: move |e| {
+                            if let Some(form) = editor.write().form_mut() {
+                                form.group_id = Uuid::parse_str(&e.value()).ok();
+                            }
+                        },
+                        option {
+                            value: "",
+                            selected: raw.group_id.is_none(),
+                            {fl!(LANGUAGE_LOADER, "sites-form-no-group")}
+                        }
+                        for (id, name) in groups.iter() {
+                            option {
+                                key: "{id}",
+                                value: "{id}",
+                                selected: raw.group_id == Some(*id),
+                                "{name}"
+                            }
+                        }
+                    }
+                }
                 div { class: "st-inline",
                     button {
                         class: "st-btn",
@@ -953,6 +990,7 @@ mod tests {
             break_minutes: "30".into(),
             break_after_minutes: "240".into(),
             cost_centre: String::new(),
+            group_id: None,
             signals: SchoolSignals::default(),
             follow_up_period: None,
         }
@@ -1085,6 +1123,7 @@ mod tests {
                 break_after_minutes: 300,
                 active: true,
                 cost_centre: String::new(),
+                group_id: None,
                 missing_start_off: false,
                 missing_start_after: None,
                 missing_stop_after_minutes: None,

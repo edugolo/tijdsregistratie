@@ -96,6 +96,27 @@ pub fn toggle_site(current: &[Uuid], site: Uuid, on: bool) -> Vec<Uuid> {
     sites
 }
 
+/// Whether every site of a group is selected (a group without sites never is).
+pub fn group_selected(current: &[Uuid], group_sites: &[Uuid]) -> bool {
+    !group_sites.is_empty() && group_sites.iter().all(|s| current.contains(s))
+}
+
+/// `current` with all sites of a group added, or, when they are all selected already, removed.
+pub fn toggle_group(current: &[Uuid], group_sites: &[Uuid]) -> Vec<Uuid> {
+    let on = !group_selected(current, group_sites);
+    let mut sites: Vec<Uuid> = current
+        .iter()
+        .copied()
+        .filter(|s| !group_sites.contains(s))
+        .collect();
+    if on {
+        sites.extend_from_slice(group_sites);
+    }
+    sites.sort();
+    sites.dedup();
+    sites
+}
+
 /// The time of a start from today, for "sinds 07:42".
 pub fn started_at(status: &TodayStatusDto) -> Option<&str> {
     match status {
@@ -116,6 +137,7 @@ pub fn site_from_dto(dto: SiteRowDto) -> SiteRow {
         break_after_minutes: dto.break_after_minutes,
         active: dto.active,
         cost_centre: dto.cost_centre.unwrap_or_default(),
+        group_id: None,
         missing_start_off: dto.missing_start_off,
         missing_start_after: dto.missing_start_after,
         missing_stop_after_minutes: dto.missing_stop_after_minutes,
@@ -299,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn a_group_selects_and_clears_all_its_sites_at_once() {
+        let group = [id(2), id(3)];
+        assert!(!group_selected(&[], &group));
+        assert!(!group_selected(&[id(2)], &group));
+        assert!(!group_selected(&[id(2)], &[]));
+        assert!(group_selected(&[id(3), id(2), id(9)], &group));
+        // A partly selected group is completed; a complete one is cleared, other sites stay.
+        assert_eq!(
+            toggle_group(&[id(2), id(9)], &group),
+            vec![id(2), id(3), id(9)]
+        );
+        assert_eq!(toggle_group(&[id(9), id(3), id(2)], &group), vec![id(9)]);
+    }
+
+    #[test]
     fn site_form_round_trips_numbers() {
         let dto = site_form_to_dto(SiteForm {
             id: Some(id(3)),
@@ -310,6 +347,7 @@ mod tests {
             break_minutes: 30,
             break_after_minutes: 360,
             cost_centre: None,
+            group_id: None,
             missing_start_off: true,
             missing_start_after: None,
             missing_stop_after_minutes: Some(600),

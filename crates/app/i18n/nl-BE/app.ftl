@@ -863,3 +863,21 @@ impersonation-reason-placeholder = Bv. hulp bij het aanmelden
 impersonation-reason-invalid = Geef een reden van 5 tot 500 tekens, zonder verborgen of stuurtekens.
 impersonation-submit = Starten
 impersonation-cancel = Annuleren
+
+# Groepen van vestigingen
+groups-title = Groepen
+groups-intro = Een groep brengt vestigingen samen, bijvoorbeeld de campussen van een school of een regio. Je kan overzichten en de export per groep bekijken.
+groups-add = Nieuwe groep
+groups-empty = Er zijn nog geen groepen.
+groups-no-sites = Nog geen vestigingen
+groups-delete = Verwijderen
+groups-new-title = Nieuwe groep
+groups-edit-title = Groep bewerken
+groups-cost-centre = Kostenplaats (optioneel)
+groups-err-name = Geef de groep een naam van hoogstens 100 tekens, zonder speciale tekens.
+groups-err-taken = Er bestaat al een groep met deze naam.
+groups-err-not-empty = Maak de groep eerst leeg.
+sites-form-group = Groep
+sites-form-no-group = Geen groep
+group-filter-label = Groepen
+group-filter-entry = Groep: { $name }

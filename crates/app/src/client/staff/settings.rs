@@ -2,22 +2,26 @@
 //! appearance for admins; HR sees appearance. Every staff member has "Mijn toestellen".
 
 use dioxus::prelude::*;
+use uuid::Uuid;
 
 use super::contract_types::ContractTypesSection;
 use super::days_off::DaysOffSection;
 use super::devices::MyDevices;
 use super::flow::{ErrorNotice, report_error};
+use super::groups::GroupsSection;
 use super::integrations::IntegrationsSection;
 use super::layout::{use_staff_context, use_staff_reload};
 use super::load::{Skeleton, use_loaded};
 use super::map::{site_form_to_dto, site_from_dto};
 use super::profiles::ProfilesSection;
 use super::signals::SignalsCard;
-use super::sites::{SaveRequest, SitesPage};
+use super::sites::{SaveRequest, SiteRow, SitesPage};
 use super::timing::{date_label, time_label};
 use crate::api::hours::set_site_cost_centre;
 use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_status};
-use crate::api::staff::{NoticeAudience, list_sites, save_site, set_site_active};
+use crate::api::staff::{
+    NoticeAudience, list_site_groups, list_sites, save_site, set_site_active, set_site_group,
+};
 use crate::client::components::{AppearancePicker, NotificationsAudience};
 use crate::client::employee::Notifications;
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -168,9 +172,10 @@ fn purge_text(date: &str, time: &str, last: &LastLocationPurge) -> String {
 fn SitesSection() -> Element {
     let message = use_signal(|| None::<String>);
     let sites = use_loaded(list_sites);
+    let groups = use_loaded(list_site_groups);
     let staff = use_staff_reload();
-    let Some(list) = sites.get() else {
-        return if sites.failed() {
+    let (Some(list), Some(group_list)) = (sites.get(), groups.get()) else {
+        return if sites.failed() || groups.failed() {
             rsx! { p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} } }
         } else {
             rsx! { Skeleton { rows: 4 } }
@@ -178,29 +183,65 @@ fn SitesSection() -> Element {
     };
     let current = list.clone();
     let known = list.clone();
+    let known_groups = group_list.clone();
+    let site_names: Vec<(Uuid, String)> = list.iter().map(|s| (s.id, s.name.clone())).collect();
+    let group_names: Vec<(Uuid, String)> =
+        group_list.iter().map(|g| (g.id, g.name.clone())).collect();
+    // The group of a site is kept by the group, so the rows get it from there.
+    let rows: Vec<SiteRow> = list
+        .into_iter()
+        .map(|dto| {
+            let group_id = group_list
+                .iter()
+                .find(|g| g.site_ids.contains(&dto.id))
+                .map(|g| g.id);
+            SiteRow {
+                group_id,
+                ..site_from_dto(dto)
+            }
+        })
+        .collect();
     rsx! {
         ErrorNotice { message }
         SitesPage {
-            sites: list.into_iter().map(site_from_dto).collect(),
+            sites: rows,
+            groups: group_names,
             on_save: move |request: SaveRequest| {
                 let mut message = message;
                 message.set(None);
                 let cost_centre = request.form.cost_centre.clone();
+                let group_id = request.form.group_id;
                 let form = site_form_to_dto(request.form);
                 let before = known
                     .iter()
                     .find(|s| Some(s.id) == form.id)
                     .and_then(|s| s.cost_centre.clone());
+                let group_before = form.id.and_then(|id| {
+                    known_groups
+                        .iter()
+                        .find(|g| g.site_ids.contains(&id))
+                        .map(|g| g.id)
+                });
                 spawn(async move {
                     let saved = match save_site(form).await {
-                        Ok(saved) if cost_centre != before => {
-                            set_site_cost_centre(saved.id, cost_centre).await
+                        Ok(saved) => {
+                            let cost = if cost_centre != before {
+                                set_site_cost_centre(saved.id, cost_centre).await
+                            } else {
+                                Ok(())
+                            };
+                            match cost {
+                                Ok(()) if group_id != group_before => {
+                                    set_site_group(saved.id, group_id).await
+                                }
+                                other => other,
+                            }
                         }
-                        Ok(_) => Ok(()),
                         Err(e) => Err(e),
                     };
                     match saved {
                         Ok(()) => {
+                            groups.refresh(list_site_groups()).await;
                             sites.refresh(list_sites()).await;
                             staff.request();
                             request.done.call(true);
@@ -221,11 +262,20 @@ fn SitesSection() -> Element {
                     match set_site_active(id, active).await {
                         Ok(()) => {
                             sites.reload();
+                            groups.reload();
                             staff.request();
                         }
                         Err(e) => report_error(&e, message),
                     }
                 });
+            },
+        }
+        GroupsSection {
+            groups: group_list,
+            site_names,
+            on_changed: move |_| {
+                groups.reload();
+                staff.request();
             },
         }
     }

@@ -354,6 +354,15 @@ The app logs a warning at startup, and the admin CLI prints one on stderr, when 
   before this change cannot be read; there was no production data when it was introduced. A database
   that already holds encrypted data from an older build has to be re-created.
 
+## Export columns after an upgrade
+
+The shipped export profiles `generic-csv` and `generic-xlsx` now end with two extra columns,
+`group` and `group_cost_centre` (Instellingen > Vestigingen > Groepen); they are empty for a site
+without a group. A file layout that a payroll import expects is not affected: custom profiles keep
+the columns they list, and the new fields (`group_name`, `group_cost_centre`) are only added to a
+custom profile when you add them. If you import the generic files with a fixed layout, check that
+the importer ignores the two trailing columns, or use a custom profile.
+
 ## Reviewing impersonations
 
 An admin can look along as an employee or manager (view-only, 30 minutes at most). Every session of

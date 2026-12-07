@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::role::{self, Role};
 use super::role::{ScopeKind, StaffScope, scope_allows_sites, scope_from_roles};
 use super::site::{self, SiteInput, ZonePolicy};
+use super::site_group::{self, DeleteOutcome};
 use super::{audit, person, settings};
 use chrono::NaiveTime;
 use domain::{FollowUpPeriod, SignalOverrides, SignalSettings};
@@ -816,4 +817,104 @@ async fn the_database_refuses_a_day_off_that_is_backwards_too_long_or_unnamed(po
         .await
         .is_err()
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn site_groups_hold_sites_and_refuse_a_taken_name(pool: PgPool) {
+    let (k, _) = keys();
+    let a = site::create_site(&pool, &k, &site_input("Campus Noord"))
+        .await
+        .unwrap();
+    let b = site::create_site(&pool, &k, &site_input("Campus Zuid"))
+        .await
+        .unwrap();
+    let group = site_group::create(&pool, "Scholengroep Voorbeeld", Some("KP-9"))
+        .await
+        .unwrap();
+    assert_eq!(group.cost_centre.as_deref(), Some("KP-9"));
+    assert!(matches!(
+        site_group::create(&pool, "scholengroep voorbeeld", None).await,
+        Err(super::RepoError::Taken("name"))
+    ));
+
+    site_group::set_site_group(&pool, a.id, Some(group.id))
+        .await
+        .unwrap();
+    site_group::set_site_group(&pool, b.id, Some(group.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        site_group::site_ids(&pool, group.id, true)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    site::update_site(
+        &pool,
+        &k,
+        b.id,
+        &SiteInput {
+            active: false,
+            ..site_input("Campus Zuid")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        site_group::site_ids(&pool, group.id, true).await.unwrap(),
+        vec![a.id]
+    );
+    let by_site = site_group::groups_by_site(&pool).await.unwrap();
+    assert_eq!(by_site[&a.id].name, "Scholengroep Voorbeeld");
+    assert!(
+        site_group::memberships(&pool, false)
+            .await
+            .unwrap()
+            .contains(&(group.id, b.id))
+    );
+    assert!(
+        !site_group::memberships(&pool, true)
+            .await
+            .unwrap()
+            .contains(&(group.id, b.id))
+    );
+
+    let renamed = site_group::update(&pool, group.id, "Scholengroep Noord", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (renamed.name.as_str(), renamed.cost_centre),
+        ("Scholengroep Noord", None)
+    );
+    assert!(matches!(
+        site_group::update(&pool, Uuid::new_v4(), "Iets", None).await,
+        Err(super::RepoError::NotFound)
+    ));
+
+    // Not while it has sites.
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        site_group::delete(&mut conn, group.id).await.unwrap(),
+        DeleteOutcome::NotEmpty
+    );
+    drop(conn);
+    for id in [a.id, b.id] {
+        site_group::set_site_group(&pool, id, None).await.unwrap();
+    }
+    assert!(matches!(
+        site_group::set_site_group(&pool, a.id, Some(Uuid::new_v4())).await,
+        Err(super::RepoError::NotFound)
+    ));
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        site_group::delete(&mut conn, group.id).await.unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert_eq!(
+        site_group::delete(&mut conn, group.id).await.unwrap(),
+        DeleteOutcome::NotFound
+    );
+    drop(conn);
+    assert!(site_group::get(&pool, group.id).await.unwrap().is_none());
 }

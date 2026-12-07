@@ -168,6 +168,20 @@ pub async fn hours(
     .await?)
 }
 
+/// Like `hours` for the sites of a group, limited to the caller's scope.
+#[post("/api/hours/overview/group")]
+pub async fn hours_group(
+    from: NaiveDate,
+    to: NaiveDate,
+    group_id: Uuid,
+) -> Result<HoursDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::hours_group(&env, &scope, from, to, group_id, chrono::Utc::now()).await?)
+}
+
 #[post("/api/hours/day")]
 pub async fn day_detail(person_id: Uuid, date: NaiveDate) -> Result<DayDetailDto, ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};

@@ -34,6 +34,8 @@ fn row(
         person_name: name.into(),
         contract_type: contract_type.into(),
         site_code: Some(site.into()),
+        group_name: None,
+        group_cost_centre: None,
         date: d,
         start,
         stop,
@@ -359,13 +361,43 @@ fn text(profile: &Profile, rows: &[ExportRow]) -> String {
 
 #[test]
 fn generic_csv_golden() {
-    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode\r\n\
-1001;Anna Example;NORTH;2026-03-28;08:00;16:30;30;8,00;7,60;WORK;registered\r\n\
-1001;Anna Example;NORTH;2026-03-29;09:00;;0;0,00;7,60;WORK;registered\r\n\
-1001;Anna Example;NORTH;2026-03-30;08:00;12:07;0;4,12;7,60;WORK;registered\r\n\
-1002;José Voorbeeld;SOUTH;2026-03-28;07:30;15:30;30;7,50;7,60;WORK;registered\r\n\
-1002;José Voorbeeld;NORTH;2026-03-30;08:00;15:10;0;4,17;7,60;WORK;registered\r\n";
+    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode;group;group_cost_centre\r\n\
+1001;Anna Example;NORTH;2026-03-28;08:00;16:30;30;8,00;7,60;WORK;registered;;\r\n\
+1001;Anna Example;NORTH;2026-03-29;09:00;;0;0,00;7,60;WORK;registered;;\r\n\
+1001;Anna Example;NORTH;2026-03-30;08:00;12:07;0;4,12;7,60;WORK;registered;;\r\n\
+1002;José Voorbeeld;SOUTH;2026-03-28;07:30;15:30;30;7,50;7,60;WORK;registered;;\r\n\
+1002;José Voorbeeld;NORTH;2026-03-30;08:00;15:10;0;4,17;7,60;WORK;registered;;\r\n";
     assert_eq!(text(&shipped("generic-csv"), &sample()), expected);
+}
+
+#[test]
+fn group_columns_hold_the_group_of_the_site_or_nothing() {
+    let p = custom(
+        "[[columns]]\nheader = \"key\"\nfield = \"person_key\"\n\
+         [[columns]]\nheader = \"site\"\nfield = \"site_code\"\n\
+         [[columns]]\nheader = \"group\"\nfield = \"group_name\"\n\
+         [[columns]]\nheader = \"cc\"\nfield = \"group_cost_centre\"\n",
+    );
+    let mut rows = sample();
+    for r in &mut rows {
+        if r.site_code.as_deref() == Some("NORTH") {
+            r.group_name = Some("Scholengroep Voorbeeld".into());
+            r.group_cost_centre = Some("KP-9".into());
+        }
+    }
+    let out = text(&p, &rows);
+    assert!(out.starts_with("key;site;group;cc\r\n"), "{out}");
+    assert!(
+        out.contains("1001;NORTH;Scholengroep Voorbeeld;KP-9\r\n"),
+        "{out}"
+    );
+    // José works at SOUTH on the 28th: no group, so empty cells.
+    assert!(out.contains("1002;SOUTH;;\r\n"), "{out}");
+    // Not available per period: a person can work in several groups.
+    let errors = invalid(
+        "granularity = \"per_period\"\n[[columns]]\nheader = \"g\"\nfield = \"group_name\"\n",
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -700,10 +732,10 @@ fn attack_rows() -> Vec<ExportRow> {
 fn generic_csv_neutralises_formulas() {
     let out = text(&shipped("generic-csv"), &attack_rows());
     // `+1` sorts before `=...`; a plain negative number such as the site `-5` stays as it is.
-    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode\r\n\
-'+1;'-2+3;'\tTAB;2026-03-03;08:00;16:00;30;7,50;7,60;WORK;registered\r\n\
-1003;\"'\rCR\";-5;2026-03-04;08:00;16:00;30;7,50;7,60;WORK;registered\r\n\
-'=cmd|' /C calc'!A0;\"'=HYPERLINK(\"\"http://evil.example/\"\",\"\"x\"\")\";'@SUM(1+1);2026-03-02;08:00;16:00;30;7,50;7,60;WORK;registered\r\n";
+    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode;group;group_cost_centre\r\n\
+'+1;'-2+3;'\tTAB;2026-03-03;08:00;16:00;30;7,50;7,60;WORK;registered;;\r\n\
+1003;\"'\rCR\";-5;2026-03-04;08:00;16:00;30;7,50;7,60;WORK;registered;;\r\n\
+'=cmd|' /C calc'!A0;\"'=HYPERLINK(\"\"http://evil.example/\"\",\"\"x\"\")\";'@SUM(1+1);2026-03-02;08:00;16:00;30;7,50;7,60;WORK;registered;;\r\n";
     assert_eq!(out, expected);
 }
 

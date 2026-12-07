@@ -64,3 +64,11 @@ field = "code"
 [[columns]]
 header = "mode"
 field = "source_mode"
+
+[[columns]]
+header = "group"
+field = "group_name"
+
+[[columns]]
+header = "group_cost_centre"
+field = "group_cost_centre"

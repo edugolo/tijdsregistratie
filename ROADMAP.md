@@ -37,9 +37,6 @@ sensible defaults.
   runs past the contract plus margin plus 30 minutes (shipped, see the changelog; iOS 16.4+ only when
   installed). Still to do: the same for the manager, and e-mail for people without Web Push (also
   for the manager notices of early or late stops and closed follow-up periods).
-- **Campuses.** A campus is a site with its own coordinates and radius, and a person can be linked
-  to several sites; the clock check uses all of them. Missing: grouping sites under one unit for
-  overviews and cost centres.
 - **Employment declarations.** Some governments require the employer to declare the start and end of
   work, for example the Belgian Dimona (with its own type for flexi-jobs), usually filed by the
   payroll provider. Keep the core neutral (employment type per person, work periods, declaration

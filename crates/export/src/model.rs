@@ -24,6 +24,10 @@ pub struct ExportRow {
     /// Code of the person's contract type; empty without one.
     pub contract_type: String,
     pub site_code: Option<String>,
+    /// Name and cost centre of the group the site belongs to; `None` without a group (or without
+    /// a cost centre for the group).
+    pub group_name: Option<String>,
+    pub group_cost_centre: Option<String>,
     pub date: NaiveDate,
     pub start: Option<NaiveTime>,
     pub stop: Option<NaiveTime>,

@@ -9,6 +9,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Groups of sites ("Groepen van vestigingen"): an admin can collect sites in a group, for example
+  the campuses of one school or a region, in Instellingen > Vestigingen > Groepen (name, optional
+  "Kostenplaats", rename, delete only when empty) and puts a site in a group in the site editor
+  ("Groep"). Vandaag, Uren and Export can be filtered by "Groep: ..."; the filter only ever covers
+  the sites in the caller's scope, so a manager of one campus sees only that campus. The export
+  profiles get the fields `group_name` and `group_cost_centre`; the shipped `generic-csv` and
+  `generic-xlsx` profiles end with these two columns (empty without a group), and API v1
+  `GET /periods` returns them per site. Every change is in the audit log. New migration
+  `site_group`.
 - Impersonation (view-only): an admin can look along as an active employee or manager to help them,
   from the person's panel in Mensen ("Meekijken als ..."), after a reason (5 to 500 characters) and
   a passkey check. The app then shows what that person sees, with a banner ("... kijkt mee als ...

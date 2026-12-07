@@ -25,7 +25,7 @@ use super::AppState;
 use super::days_off::DaysOff;
 use super::session::Reauth;
 use super::signals::StopContext;
-use super::{hours, signals};
+use super::{hours, signals, site_groups};
 use crate::api::staff::{
     DeviceDto, EnrollStateDto, EnrollmentDto, NoticeAudience, PersonRowDto, RoleDto, RoleRowDto,
     SiteFormDto, SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto,
@@ -43,6 +43,9 @@ pub enum StaffError {
     NotFound,
     #[error("invalid input: {0}")]
     Invalid(&'static str),
+    /// The request clashes with what is stored: a name that is taken, a group that still has sites.
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
     #[error("internal error")]
     Internal,
 }
@@ -89,6 +92,7 @@ impl From<StaffError> for ServerFnError {
             StaffError::ReauthRequired => (403, "reauth-required"),
             StaffError::NotFound => (404, "not found"),
             StaffError::Invalid(_) => (400, "invalid input"),
+            StaffError::Conflict(_) => (409, "conflict"),
             StaffError::Internal => (500, "internal error"),
         };
         ServerFnError::ServerError {
@@ -406,7 +410,7 @@ pub(super) async fn commit(tx: Transaction<'static, Postgres>) -> Result<()> {
 /// Writes the audit row on `executor`; pass the mutation's transaction (`&mut *tx`). Mutation,
 /// audit row and any lockout check all run on that one connection, so a failing audit row rolls
 /// the mutation back and no second pool connection is needed while the transaction is open.
-async fn audit<'e>(
+pub(super) async fn audit<'e>(
     executor: impl PgExecutor<'e>,
     scope: &StaffScope,
     action: &str,
@@ -509,6 +513,7 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         is_admin: scope.is_admin(),
         is_hr: scope.is_hr(),
         sites,
+        groups: site_groups::options(env, scope).await?,
         timezone: settings::get_settings(env.pool)
             .await?
             .timezone
@@ -764,7 +769,28 @@ pub async fn today_overview(
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
     let site_ids = sites_in_scope(env, scope, site_id).await?;
-    let people: Vec<person::Person> = person::list_people_for_sites(env.pool, env.keys, &site_ids)
+    today_overview_of(env, &site_ids, now).await
+}
+
+/// [`today_overview`] for the sites of a group, limited to the caller's scope (see
+/// [`site_groups::sites_in_scope`]).
+pub async fn today_overview_group(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    group_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TodayOverviewDto> {
+    let site_ids = site_groups::sites_in_scope(env, scope, group_id).await?;
+    today_overview_of(env, &site_ids, now).await
+}
+
+/// The overview of `site_ids`, which the caller has already checked against the scope.
+async fn today_overview_of(
+    env: &StaffEnv<'_>,
+    site_ids: &[Uuid],
+    now: DateTime<Utc>,
+) -> Result<TodayOverviewDto> {
+    let people: Vec<person::Person> = person::list_people_for_sites(env.pool, env.keys, site_ids)
         .await?
         .into_iter()
         .filter(|p| p.active)

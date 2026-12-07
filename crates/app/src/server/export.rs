@@ -27,7 +27,7 @@ use store::repo::export_batch::{self, Batch, NewBatch};
 use store::repo::export_profile::{self, StoredProfile};
 use store::repo::role::StaffScope;
 use store::repo::site::{self, Site};
-use store::repo::{RepoError, audit, person, settings, time_event, validation};
+use store::repo::{RepoError, audit, person, settings, site_group, time_event, validation};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -637,6 +637,7 @@ pub async fn export_rows(
         }
     }
 
+    let groups = site_group::groups_by_site(env.pool).await?;
     let source_mode = match basis {
         TimeBasis::Registered => SourceMode::Registered,
         TimeBasis::Contract => SourceMode::Contract,
@@ -670,6 +671,7 @@ pub async fn export_rows(
                 .first()
                 .or_else(|| fallback_site.get(&p.person_id))
                 .and_then(|id| all_sites.get(id));
+            let group = site.and_then(|s| groups.get(&s.id));
             rows.push(ExportRow {
                 person_key: key.cloned().unwrap_or_default(),
                 person_name: p.name.clone(),
@@ -679,6 +681,8 @@ pub async fn export_rows(
                     .cloned()
                     .unwrap_or_default(),
                 site_code: site.and_then(|s| s.cost_centre.clone()),
+                group_name: group.map(|g| g.name.clone()),
+                group_cost_centre: group.and_then(|g| g.cost_centre.clone()),
                 date: day.date,
                 start: day.start.and_then(|ms| local_time(tz, ms)),
                 stop: day.stop.and_then(|ms| local_time(tz, ms)),

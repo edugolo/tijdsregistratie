@@ -223,7 +223,10 @@ Encrypted columns marked 🔒.
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text),
   optional signal overrides `missing_start_after` and `missing_stop_after_minutes`, and an optional
   `difference_margin_minutes` (0 to 60) and `follow_up_period`; NULL = as the organisation
-  *(site location is not personal data and is needed in plaintext for the zone check)*
+  *(site location is not personal data and is needed in plaintext for the zone check)*;
+  `group_id` (nullable, references `site_group`, `ON DELETE RESTRICT`): a site is in at most one group
+- `site_group` — id, name (unique without regard to case), cost_centre (plain text, optional),
+  created_at. Organisation configuration, plaintext like a site name; see "Groups of sites".
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
   created_by, created_at
@@ -613,6 +616,35 @@ settings (Instellingen › Organisatie and › Vestigingen) and are audited like
   school of the day's first recorded effective event; without a recorded event, the largest margin
   of the person's employee schools; without schools, the organisation's.
 
+## Groups of sites
+
+A group ("Groep") collects sites: the campuses of one school, or a region (table `site_group`,
+`site.group_id`; migration `site_group`). A site is in at most one group; the clock check is
+unchanged (a group has no coordinates). The UI word for a site stays "vestiging".
+
+- **Admins only** (server side, `server::site_groups`): Instellingen › Vestigingen has a section
+  "Groepen" with every group and its sites, "Nieuwe groep" (name, "Kostenplaats (optioneel)"),
+  rename and change of the cost centre, and "Verwijderen" only for an empty group (409, "Maak de
+  groep eerst leeg."; the foreign key is `RESTRICT` as a second guard). A site gets its group in its
+  own editor (select "Groep", "Geen groep"; `set_site_group`). Every mutation writes an `audit_log`
+  row with ids only: `site_group.created`, `site_group.updated` (fields `name`, `cost_centre`),
+  `site_group.deleted`, `site.group_changed` (field `group_id`).
+- **Filter rule** (`site_groups::sites_in_scope`, the one place a group becomes sites): the active
+  sites of the group intersected with the caller's scope. Admins and HR get all of them, a manager
+  only the sites they manage, so a group never shows a site outside the scope; a manager who has no
+  site in a group does not see the group in the filters at all (`site_groups::options`, sent as
+  `StaffContext.groups` with only the caller's sites). An unknown group is a 404.
+- **Screens**: Vandaag (the school select gets an optgroup "Groepen", entries "Groep: {naam}",
+  `/api/staff/today/group`) and Uren, Overzicht (a chip "Groep: {naam}" after the school chips,
+  `/api/hours/overview/group`). Opvolging keeps the school chips only: it follows one period per
+  school. Export (HR and admins) has a chip "Groep: {naam}" that selects or clears all sites of the
+  group in the selection (the sites come from `StaffContext.groups`; the export itself still checks
+  the chosen sites on the server).
+- **Export**: `ExportRow` has `group_name` and `group_cost_centre` of the site where the day was
+  worked (empty without a group). Profile fields `group_name` and `group_cost_centre` (per day only);
+  the shipped profiles `generic-csv` and `generic-xlsx` end with these two columns. API v1
+  `GET /periods` returns them per site next to `cost_centre`.
+
 ## Days off
 
 School holidays, public holidays and closed days (table `day_off`, Instellingen › Vrije dagen, admins
@@ -858,8 +890,8 @@ clocks, notes or changes anything as someone else.
   `/api/setup/required`, `/api/geocode/enabled`, `/api/clock/today`, `/api/hours/my`,
   `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,
   `/api/days-off`, `/api/follow-up`, `/api/staff/context`, `/api/staff/today`,
-  `/api/staff/today/signal-count`, `/api/staff/people`, `/api/staff/devices`, `/api/hours/overview`,
-  `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
+  `/api/staff/today/group`, `/api/staff/today/signal-count`, `/api/staff/people`,
+  `/api/staff/devices`, `/api/hours/overview`, `/api/hours/overview/group`, `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
   `/api/hours/period-status`.
 - **Audit**: table `impersonation` (id, admin_id, target_id, reason_enc, started_at, expires_at,
   ended_at, end_reason `ended|expired|logout|revoked|replaced`); the only allowed update ends a row once (trigger),
