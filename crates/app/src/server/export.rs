@@ -220,16 +220,20 @@ pub struct ResolvedProfile {
 }
 
 impl ResolvedProfile {
+    /// `csv` or `xlsx`.
+    pub fn format_name(&self) -> &'static str {
+        match self.profile.format {
+            export::Format::Csv => "csv",
+            export::Format::Xlsx => "xlsx",
+        }
+    }
+
     pub fn dto(&self) -> ExportProfileDto {
         ExportProfileDto {
             key: self.key.clone(),
             name: self.name.clone(),
             description: self.profile.description.clone(),
-            format: match self.profile.format {
-                export::Format::Csv => "csv",
-                export::Format::Xlsx => "xlsx",
-            }
-            .to_string(),
+            format: self.format_name().to_string(),
             shipped: self.shipped,
             active: self.active,
             toml: self.toml.clone(),
@@ -293,7 +297,7 @@ fn shipped(id: &str, toml: &str) -> Result<ResolvedProfile> {
     })
 }
 
-fn custom(stored: StoredProfile) -> Result<ResolvedProfile> {
+pub fn custom(stored: StoredProfile) -> Result<ResolvedProfile> {
     let profile = parse_profile(&stored.toml)?;
     Ok(ResolvedProfile {
         key: stored.id.to_string(),
@@ -323,33 +327,38 @@ pub async fn resolve_profile(
     custom(stored)
 }
 
-pub async fn list_profiles(pool: &PgPool, scope: &StaffScope) -> Result<Vec<ExportProfileDto>> {
-    require_org_wide(scope)?;
+/// Shipped profiles, then custom ones (inactive ones only with `include_inactive`). A stored
+/// profile that no longer parses is logged and skipped.
+pub async fn resolved_profiles(
+    pool: &PgPool,
+    include_inactive: bool,
+) -> Result<Vec<ResolvedProfile>> {
     let mut out = Vec::new();
     for (id, toml) in export::SHIPPED_PROFILES {
-        out.push(shipped(id, toml)?.dto());
+        out.push(shipped(id, toml)?);
     }
     for stored in export_profile::list(pool).await? {
-        if !stored.active && !scope.can_manage_settings() {
+        if !stored.active && !include_inactive {
             continue;
         }
         let id = stored.id;
         match custom(stored) {
-            Ok(profile) => out.push(profile.dto()),
+            Ok(profile) => out.push(profile),
             Err(_) => tracing::error!(profile = %id, "stored export profile no longer parses"),
         }
     }
     Ok(out)
 }
 
-pub async fn save_profile(
-    pool: &PgPool,
-    scope: &StaffScope,
-    id: Option<Uuid>,
-    name: &str,
-    toml: &str,
-) -> Result<ExportProfileDto> {
-    require_admin(scope)?;
+pub async fn list_profiles(pool: &PgPool, scope: &StaffScope) -> Result<Vec<ExportProfileDto>> {
+    require_org_wide(scope)?;
+    let profiles = resolved_profiles(pool, scope.can_manage_settings()).await?;
+    Ok(profiles.iter().map(ResolvedProfile::dto).collect())
+}
+
+/// The trimmed name of a profile after the checks both the staff app and the API apply: name and
+/// TOML within their limits and the TOML a valid profile (`ProfileInvalid` lists the problems).
+pub fn check_profile_input<'a>(name: &'a str, toml: &str) -> Result<&'a str> {
     let name = name.trim();
     let name_chars = name.chars().count();
     if name_chars == 0 || name_chars > PROFILE_NAME_MAX_CHARS || name.chars().any(char::is_control)
@@ -360,10 +369,22 @@ pub async fn save_profile(
         return Err(ExportError::Invalid("toml"));
     }
     parse_profile(toml)?;
-    let mut tx = pool.begin().await?;
+    Ok(name)
+}
+
+/// Creates (`id` `None`) or replaces a custom profile and audits it, inside the caller's
+/// transaction. `actor` is the staff member, `None` for an API key. The input must have passed
+/// [`check_profile_input`].
+pub async fn write_profile(
+    tx: &mut sqlx::PgConnection,
+    actor: Option<Uuid>,
+    id: Option<Uuid>,
+    name: &str,
+    toml: &str,
+) -> Result<StoredProfile> {
     let (stored, action) = match id {
         None => (
-            export_profile::create(&mut *tx, name, toml, Some(scope.person_id)).await?,
+            export_profile::create(&mut *tx, name, toml, actor).await?,
             "export_profile.created",
         ),
         Some(id) => {
@@ -378,13 +399,27 @@ pub async fn save_profile(
     };
     audit::record(
         &mut *tx,
-        Some(scope.person_id),
+        actor,
         action,
         "export_profile",
         Some(stored.id),
         &["name", "toml"],
     )
     .await?;
+    Ok(stored)
+}
+
+pub async fn save_profile(
+    pool: &PgPool,
+    scope: &StaffScope,
+    id: Option<Uuid>,
+    name: &str,
+    toml: &str,
+) -> Result<ExportProfileDto> {
+    require_admin(scope)?;
+    let name = check_profile_input(name, toml)?;
+    let mut tx = pool.begin().await?;
+    let stored = write_profile(&mut tx, Some(scope.person_id), id, name, toml).await?;
     tx.commit().await?;
     Ok(custom(stored)?.dto())
 }

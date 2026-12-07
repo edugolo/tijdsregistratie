@@ -373,7 +373,7 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
 - **Export batches** are recorded (who, when, period, profile, checksum); only validated periods export.
 - **Public REST API v1** under `/api/v1`, separate from the browser server functions:
   - API keys managed in Instellingen › Integraties: name, scopes (`people:read`, `people:write`,
-    `hours:read`, `export:read`), optional site restriction, expiry; shown once, stored hashed,
+    `hours:read`, `export:read`, `export-profiles:write`), optional site restriction, expiry; shown once, stored hashed,
     last-used, revocable; `Authorization: Bearer`; per-key rate limit; every call audited; optional IP
     allowlist. Keys grant access to decrypted personal data and are treated accordingly.
   - `people:write` only creates and changes **employees** (never manager, HR or admin), only
@@ -383,7 +383,9 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
     Mutating calls write their `api.call` audit row in the same transaction; failed
     authentications are audited with a keyed client hash under a per-client rate limit.
   - Endpoints: `GET /people`, `PUT /people/{external_id}` (HR sync upsert), `GET /hours`,
-    `GET /exports/{profile}`, `GET /periods`. Webhooks later (e.g. period validated).
+    `GET /exports/{profile}`, `GET /periods`, `GET /export-profiles`, `POST /export-profiles` and
+    `PUT /export-profiles/{id}` (custom payroll profiles; scope `export-profiles:write`, unrestricted
+    keys only, same validation and audit as the admin screen). Webhooks later (e.g. period validated).
   - **OpenAPI** generated from code with `utoipa` (+ `utoipa-axum`), served at `/api/v1/openapi.json`;
     interactive docs with **Scalar** via `utoipa-scalar` at `/api/v1/docs` (owner's choice over
     RapiDoc). The Scalar script is vendored in `crates/app/vendor/scalar/` and embedded in the binary (no CDN) so the strict CSP stays intact; the
