@@ -12,6 +12,10 @@ All notable changes to this project are documented in this file. The format is b
 - Settings, Export: admins can start a new export profile from scratch and load its TOML from a
   file, next to copying a shipped profile.
 
+### Changed
+
+- The UI says "vestiging" instead of "school", so organisations other than schools can use the app.
+
 ## [0.1.0] - 2026-12-07
 
 ### Upgrade notes

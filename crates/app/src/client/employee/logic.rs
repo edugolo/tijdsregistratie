@@ -472,11 +472,11 @@ mod tests {
     fn server_codes_have_translated_text() {
         assert_eq!(
             server_message("clock-blocked"),
-            "Je bent niet op school. Starten kan alleen op school."
+            "Je bent niet op de vestiging. Starten kan alleen op de vestiging."
         );
         assert_eq!(
             server_message("clock-no-location"),
-            "We weten niet waar je bent. Starten kan alleen op school."
+            "We weten niet waar je bent. Starten kan alleen op de vestiging."
         );
         assert_eq!(
             server_message("clock-uncertain"),

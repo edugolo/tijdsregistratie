@@ -175,8 +175,8 @@ test('1. first-run setup creates the organisation and the admin', async ({ brows
   await shot(page, '01b-setup-org');
   await page.getByRole('button', { name: 'Volgende' }).click();
 
-  await expect(page.getByRole('heading', { name: 'Je eerste school' })).toBeVisible();
-  await page.getByLabel('Naam van de school', { exact: true }).fill('Basisschool Voorbeeld');
+  await expect(page.getByRole('heading', { name: 'Je eerste vestiging' })).toBeVisible();
+  await page.getByLabel('Naam van de vestiging', { exact: true }).fill('Basisschool Voorbeeld');
   await page.getByLabel('Breedtegraad').fill(String(SCHOOL.lat));
   await page.getByLabel('Lengtegraad').fill(String(SCHOOL.lng));
   await page.getByLabel('Straal in meter').fill('150');
@@ -185,7 +185,7 @@ test('1. first-run setup creates the organisation and the admin', async ({ brows
 
   await expect(page.getByRole('heading', { name: 'Over jou' })).toBeVisible();
   await page.getByLabel('Je naam').fill('Beheerder Test');
-  await expect(page.getByLabel('Ik ben ook verantwoordelijke van deze school')).toBeChecked();
+  await expect(page.getByLabel('Ik ben ook verantwoordelijke van deze vestiging')).toBeChecked();
   await page.getByRole('button', { name: 'Volgende' }).click();
 
   await expect(page.getByRole('heading', { name: 'Maak je sleutel aan' })).toBeVisible();
@@ -275,12 +275,12 @@ test('4. employee out of the zone: start is kept and flagged', async ({ browser 
   const jonas = await enrollEmployee(browser, 'Jonas Test', FAR_AWAY);
   early.push(jonas);
   await jonas.page.getByRole('button', { name: 'Start je dag' }).click();
-  await expect(jonas.page.getByRole('heading', { name: 'Je bent niet op school' })).toBeVisible();
+  await expect(jonas.page.getByRole('heading', { name: 'Je bent niet op de vestiging' })).toBeVisible();
   await expect(jonas.page.getByText(/We hebben je start toch bewaard om/)).toBeVisible();
   await shot(jonas.page, '09-employee-out-of-zone');
 
   await openToday(admin.page);
-  await expect(row(admin.page, 'Jonas Test').getByText(/Niet op school/)).toBeVisible();
+  await expect(row(admin.page, 'Jonas Test').getByText(/Niet op de vestiging/)).toBeVisible();
   await shot(admin.page, '10-admin-team-out-of-zone');
 });
 
@@ -329,9 +329,9 @@ test('7. revoking the devices ends the session and the old passkey stops working
 test('7b. admin adds and edits a school in Instellingen', async () => {
   const { page } = admin;
   await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
-  await expect(page.getByRole('heading', { name: 'Nieuwe school' })).toBeVisible();
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
+  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toBeVisible();
 
   // An untouched new form has defaults and shows no errors.
   await expect(page.getByLabel('Straal (meter)')).toHaveValue('150');
@@ -349,7 +349,7 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
   await page.getByLabel('Lengtegraad').fill('4.36');
   await page.getByRole('button', { name: 'Opslaan' }).click();
   await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Nieuwe school' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toHaveCount(0);
   await expect(row(page, 'Tweede School')).toBeVisible();
   await shot(page, '14-admin-sites-desktop');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -358,29 +358,29 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
 
   // Edit opens that school; switching to a new one replaces the form.
   await page.getByRole('button', { name: 'Bewerken: Tweede School' }).click();
-  await expect(page.getByRole('heading', { name: 'School bewerken: Tweede School' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Vestiging bewerken: Tweede School' })).toBeVisible();
   await expect(page.getByLabel('Adres')).toHaveValue('Voorbeeldlaan 2');
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
-  await expect(page.getByRole('heading', { name: 'Nieuwe school' })).toBeVisible();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
+  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toBeVisible();
   await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('');
 
   // Unsaved changes are only discarded after confirmation.
   await page.getByRole('button', { name: 'Bewerken: Tweede School' }).click();
   await page.getByLabel('Naam', { exact: true }).fill('Tweede School bis');
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
   await expect(page.getByRole('button', { name: 'Wijzigingen weggooien' })).toBeVisible();
   await page.getByRole('button', { name: 'Verder bewerken' }).click();
   await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('Tweede School bis');
   await page.getByRole('button', { name: 'Opslaan' }).click();
   await expect(row(page, 'Tweede School bis')).toBeVisible();
-  await expect(page.getByRole('heading', { name: /School bewerken/ })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /Vestiging bewerken/ })).toHaveCount(0);
 });
 
 test('7b2. a school added in Instellingen can be chosen for a new person without reloading', async () => {
   const { page } = admin;
   await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
   await page.getByLabel('Naam', { exact: true }).fill('Derde School');
   await page.getByLabel('Adres').fill('Voorbeeldlaan 3');
   await page.getByLabel('Breedtegraad').fill('50,87');
@@ -392,7 +392,7 @@ test('7b2. a school added in Instellingen can be chosen for a new person without
   await page.getByRole('link', { name: 'Mensen', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Mensen', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
-  const school = page.getByLabel('School', { exact: true });
+  const school = page.getByLabel('Vestiging', { exact: true });
   await expect(school.locator('option', { hasText: 'Derde School' })).toHaveCount(1);
 
   await page.getByLabel('Naam', { exact: true }).fill('Ruben Derde');
@@ -412,10 +412,10 @@ test('7c. admin adds an HR person (personeelsdienst) without a school', async ()
   await expect(page.getByLabel('Naam', { exact: true })).toHaveAttribute('aria-invalid', 'true');
 
   await page.getByLabel('Naam', { exact: true }).fill('Hanne Personeel');
-  await expect(page.getByLabel('School', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('Vestiging', { exact: true })).toBeVisible();
   await page.locator('label.st-seg', { hasText: 'Personeelsdienst' }).click();
   // HR works for the whole organisation: no school to choose.
-  await expect(page.getByLabel('School', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('Vestiging', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
 
   const hr = row(page, 'Hanne Personeel');
@@ -476,10 +476,10 @@ test('7c2. internal messages: the admin writes to a school and to Fatima, she re
   await expect(page.getByText('Schrijf een bericht.')).toBeVisible();
 
   // To the whole school.
-  await page.locator('label.st-seg', { hasText: 'Een school' }).click();
+  await page.locator('label.st-seg', { hasText: 'Eén vestiging' }).click();
   await page.getByRole('button', { name: 'Versturen', exact: true }).click();
-  await expect(page.getByText('Kies een school.')).toBeVisible();
-  await page.getByLabel('School', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
+  await expect(page.getByText('Kies een vestiging.')).toBeVisible();
+  await page.getByLabel('Vestiging', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
   const body = 'Morgen is de speelpleinwerking om 9 uur.';
   await page.getByLabel('Bericht', { exact: true }).fill(body);
   await expect(page.getByText(`${body.length} / 1000`)).toBeVisible();
@@ -643,11 +643,11 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   const card = (name: string) => page.locator('section.st-hours-person').filter({ hasText: name });
   await expect(card('Fatima Test')).toBeVisible();
   await expect(card('Fatima Test').locator('tbody tr')).toHaveCount(1);
-  await expect(card('Jonas Test').getByText('Niet op school')).toBeVisible();
+  await expect(card('Jonas Test').getByText('Niet op de vestiging')).toBeVisible();
   await shot(page, '18-admin-hours-desktop');
 
   // The validation bar belongs to one school.
-  await expect(page.getByText('Kies een school om de periode te valideren.')).toBeVisible();
+  await expect(page.getByText('Kies een vestiging om de periode te valideren.')).toBeVisible();
   await page.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true }).click();
   const bar = page.getByRole('group', { name: /Validatie van/ });
   await expect(bar).toContainText('Niet gevalideerd');
@@ -709,7 +709,7 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
   await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
-  await expect(bar.getByText('1 dag niet op school')).toBeVisible();
+  await expect(bar.getByText('1 dag niet op de vestiging')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
   await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
   await expect(card('Amira Test').getByText('Gevalideerd', { exact: true })).toBeVisible();
@@ -784,7 +784,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
 
   // Cost centre of a school.
   await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
   await page.getByRole('button', { name: 'Bewerken: Basisschool Voorbeeld' }).click();
   await page.getByLabel('Kostenplaats').fill('KP-1');
   await page.getByRole('button', { name: 'Opslaan' }).click();
@@ -1014,7 +1014,7 @@ test('7i. admin makes an API key, sees it once, uses it and revokes it', async (
   const row = page.locator('li.st-key').filter({ hasText: 'Loonsync e2e' });
   await expect(row).toContainText('Actief');
   await expect(row).toContainText('Mensen lezen');
-  await expect(row).toContainText('Alle scholen');
+  await expect(row).toContainText('Alle vestigingen');
   await expect(row).not.toContainText(key);
 
   const auth = { Authorization: `Bearer ${key}` };
