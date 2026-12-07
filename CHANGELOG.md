@@ -15,6 +15,9 @@ Three database migrations (messages, contract types, signal settings) run by the
 no new environment variables. Message texts are kept for 365 days by default
 (`message_retention_days`) and removed by the same daily purge as the coordinates.
 
+The shipped `acerta-kalender` export profile is removed: define a payroll provider's layout as a
+custom export profile. API callers that used `acerta-kalender` switch to that profile's uuid.
+
 ### Added
 
 - Messages from staff to employees: managers write to people or a school of their own, HR and
@@ -27,8 +30,13 @@ no new environment variables. Message texts are kept for 365 days by default
   with a count on the Vandaag tab. Set per organisation, overridable or switched off per school.
 - The correction history shows the original time next to the corrected one.
 - The app install is offered again on the employee's home screen after onboarding.
+- `blank` export column: always empty, for fixed-position layouts.
 - Continuous integration on GitHub Actions (formatting, lints, tests and browser tests on every
   pull request), and container images on `ghcr.io/edugolo/tijdsregistratie` for every release tag.
+
+### Removed
+
+- The shipped `acerta-kalender` export profile; payroll provider layouts are custom profiles.
 
 ### Fixed
 

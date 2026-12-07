@@ -70,7 +70,7 @@ When the database has no active admin, the app is in **setup mode**: every route
 ### Next (needed for legal compliance, after version 1)
 
 Corrections with a mandatory reason and audit trail, validation by the manager before export,
-payroll export (registered time or contract time; first exporter: Acerta), contract hours per
+payroll export (registered time or contract time; generic CSV/Excel exporters), contract hours per
 employee, contract types, internal messages visible on login, signals for missing registrations.
 
 ### Later
@@ -368,7 +368,7 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
   registered-vs-contract mode, later absence codes.
 - **Export profiles** (declarative TOML, no code): format (CSV/XLSX), separator, encoding, decimal sign,
   columns and headers, date/duration formats, code mapping, per-day vs per-period. Shipped: generic CSV,
-  generic Excel, Acerta (see `docs/export-acerta.md`). Admins can copy and adapt a profile. An
+  generic Excel. Payroll provider layouts are custom profiles that admins define by copying and adapting one. An
   `Exporter` trait covers formats a profile cannot express and outbound connectors.
 - **Export batches** are recorded (who, when, period, profile, checksum); only validated periods export.
 - **Public REST API v1** under `/api/v1`, separate from the browser server functions:
@@ -389,8 +389,8 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
     RapiDoc). The Scalar script is vendored in `crates/app/vendor/scalar/` and embedded in the binary (no CDN) so the strict CSP stays intact; the
     docs page is **off by default** (`API_DOCS=on`), has its own CSP (no inline script) and Scalar is
     configured without agent, MCP, developer tools, client button, telemetry, fonts and proxy.
-- **Outbound connectors**: "send directly" next to "download" (e.g. Acerta REST API if access is
-  granted); connector credentials stored encrypted with the data key.
+- **Outbound connectors**: "send directly" next to "download" (e.g. a payroll provider's REST API if
+  access is granted); connector credentials stored encrypted with the data key.
 
 - **Built (screens)**: Uren › Export (HR/admin: profile, period up to 366 days, schools, basis, preview with
   plain-language problems, download from base64 via Blob, history with verify), Instellingen › Export

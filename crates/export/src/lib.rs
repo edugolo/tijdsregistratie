@@ -18,7 +18,7 @@ pub use profile::{
 };
 
 /// Profiles shipped in `config/export-profiles/`, as `(id, toml)`.
-pub const SHIPPED_PROFILES: [(&str, &str); 3] = [
+pub const SHIPPED_PROFILES: [(&str, &str); 2] = [
     (
         "generic-csv",
         include_str!("../../../config/export-profiles/generic-csv.toml"),
@@ -26,10 +26,6 @@ pub const SHIPPED_PROFILES: [(&str, &str); 3] = [
     (
         "generic-xlsx",
         include_str!("../../../config/export-profiles/generic-xlsx.toml"),
-    ),
-    (
-        "acerta-kalender",
-        include_str!("../../../config/export-profiles/acerta-kalender.toml"),
     ),
 ];
 
