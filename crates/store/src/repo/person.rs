@@ -155,10 +155,12 @@ pub async fn get_person_by_user_handle<'e>(
 }
 
 /// Returns false if the person does not exist. Takes a pool or a transaction. Deactivating also ends all open sessions of the
-/// person (they stay ended when the person is activated again).
+/// person (they stay ended when the person is activated again) and removes their push
+/// subscriptions (they opt in again after being activated).
 pub async fn set_active<'e>(db: impl PgExecutor<'e>, id: Uuid, active: bool) -> Result<bool> {
     let done = sqlx::query(
-        "UPDATE person SET active = $2, \
+        "WITH dropped AS (DELETE FROM push_subscription WHERE person_id = $1 AND NOT $2) \
+         UPDATE person SET active = $2, \
          sessions_valid_after = CASE WHEN $2 THEN sessions_valid_after ELSE clock_timestamp() END \
          WHERE id = $1",
     )

@@ -1,0 +1,364 @@
+//! The first Web Push notice: "forgot to stop". Every few minutes, when Web Push is configured,
+//! it looks at the people who have a subscription and nudges the ones whose day is still open past
+//! the moment `domain::forgot_stop_since` decides (the contract plus margin plus a grace, or the
+//! organisation's "Niet gestopt na" moment, whichever comes first). The decision reuses the
+//! day computation behind "Vandaag" (`staff::day_statuses`), so days off, the margin of the school
+//! of the day and the break rule are those of the rest of the app.
+//!
+//! A person gets the notice at most once per day: the `push_notice_sent` row is claimed first, so
+//! several app instances never both send it.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use i18n_embed_fl::fl;
+use push::{Notice, Transport};
+use store::repo::push as repo;
+use store::repo::settings;
+use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
+
+use super::hours::local_date;
+use super::push::Sender;
+use super::signals;
+use super::staff::{Result, StaffEnv, day_statuses};
+use super::state::AppState;
+use crate::client::i18n::LANGUAGE_LOADER;
+
+/// The kind of this notice in `push_notice_sent`, and the notification tag (a second one replaces
+/// the first instead of stacking).
+pub const KIND: &str = "forgot-stop";
+const RUN_EVERY: Duration = Duration::from_secs(5 * 60);
+const FIRST_RUN_AFTER: Duration = Duration::from_secs(30);
+
+/// Starts the background task when Web Push is configured; otherwise logs that it is off. Must be
+/// called inside the tokio runtime.
+pub fn spawn(state: &AppState) {
+    let Some(service) = state.push.clone() else {
+        tracing::info!("web push disabled");
+        return;
+    };
+    tracing::info!("web push enabled");
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + FIRST_RUN_AFTER, RUN_EVERY);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let env = StaffEnv::new(&state);
+            match run_once(&env, &service.sender, Utc::now()).await {
+                Ok(0) => {}
+                Ok(sent) => tracing::info!(sent, "forgot-stop notices sent"),
+                Err(e) => tracing::warn!(error = ?e, "forgot-stop run failed; retrying next time"),
+            }
+        }
+    });
+}
+
+/// The notice for somebody who started at `start` (local `HH:MM`) and has not stopped.
+pub fn notice(start: &str) -> Notice {
+    Notice {
+        title: fl!(LANGUAGE_LOADER, "push-forgot-stop-title"),
+        body: fl!(LANGUAGE_LOADER, "push-forgot-stop-body", start = start),
+        url: "/".to_string(),
+        tag: KIND.to_string(),
+    }
+}
+
+/// One run at `now`: sends the notice to everybody who should get it and has not got it today.
+/// Returns how many people were notified (claimed and sent, whatever the push services answered).
+pub async fn run_once<T: Transport + 'static>(
+    env: &StaffEnv<'_>,
+    sender: &Sender<T>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let people = repo::subscribed_people(env.pool).await?;
+    let statuses = day_statuses(env, &people, now).await?;
+    let tz = settings::get_settings(env.pool).await?.timezone;
+    let today = local_date(tz, now);
+    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+    let mut claimed = 0;
+    for (person, status) in people.into_iter().zip(statuses) {
+        let Some(since) = status.forgot_stop else {
+            continue;
+        };
+        if !repo::claim_notice(env.pool, person, KIND, today).await? {
+            continue;
+        }
+        claimed += 1;
+        let notice = notice(&signals::clock(since, tz));
+        let sender = sender.clone();
+        tasks.spawn(async move { send_one(&sender, person, &notice).await });
+    }
+    while let Some(done) = tasks.join_next().await {
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = ?e, "forgot-stop notice not sent"),
+            Err(e) => tracing::warn!(error = %e, "forgot-stop task failed"),
+        }
+    }
+    Ok(claimed)
+}
+
+async fn send_one<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &Notice) -> Result<()> {
+    sender.send(person, notice).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::{NaiveDate, TimeZone};
+    use crypto::{BlindIndexKey, DataKeys, generate_key_line};
+    use push::Outcome;
+    use sqlx::PgPool;
+    use store::repo::role::{self, Role};
+    use store::repo::site::{SiteInput, ZonePolicy};
+    use store::repo::{contract, day_off, person, site};
+
+    use super::*;
+    use crate::server::push as channel;
+    use crate::server::push::testing::Recording;
+
+    /// The generator point of P-256 and an authentication secret, base64url.
+    const POINT: &str =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+    const AUTH: &str = "_ordMnz7uTCmrpBTeUV4Bw";
+
+    struct Fixture {
+        keys: Arc<DataKeys>,
+        blind: BlindIndexKey,
+    }
+
+    fn fixture() -> Fixture {
+        Fixture {
+            keys: Arc::new(DataKeys::parse(&generate_key_line(1)).unwrap()),
+            blind: BlindIndexKey::parse(&generate_key_line(1)).unwrap(),
+        }
+    }
+
+    fn env<'a>(pool: &'a PgPool, f: &'a Fixture) -> StaffEnv<'a> {
+        StaffEnv {
+            pool,
+            keys: &f.keys,
+            blind: &f.blind,
+            app_origin: "https://tijd.example.org",
+        }
+    }
+
+    /// Tuesday 10 March 2026 at `h:m` UTC (Brussels is UTC+1 then).
+    fn at(h: u32, m: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 10, h, m, 0).unwrap()
+    }
+
+    async fn mk_site(pool: &PgPool, f: &Fixture) -> Uuid {
+        site::create_site(
+            pool,
+            &f.keys,
+            &SiteInput {
+                name: "School A".into(),
+                address: None,
+                lat: Some(51.0),
+                lng: Some(4.0),
+                radius_m: 100.0,
+                break_minutes: 0,
+                break_after_minutes: 0,
+                zone_policy: ZonePolicy::Flag,
+                active: true,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    /// An employee of `site_id` with a weekday contract of `minutes` (none for 0), a push
+    /// subscription and a start at `start`.
+    async fn started(
+        pool: &PgPool,
+        f: &Fixture,
+        site_id: Uuid,
+        name: &str,
+        minutes: u32,
+        start: DateTime<Utc>,
+    ) -> Uuid {
+        let id = person::create_person(pool, &f.keys, &f.blind, name, None)
+            .await
+            .unwrap()
+            .id;
+        role::assign(pool, id, Role::Employee, Some(site_id), None)
+            .await
+            .unwrap();
+        // The tests work on a fixed date in the past: the person existed long before it.
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        if minutes > 0 {
+            let mut conn = pool.acquire().await.unwrap();
+            let week = [minutes, minutes, minutes, minutes, minutes, 0, 0];
+            contract::set_schedule(&mut conn, id, &week).await.unwrap();
+        }
+        let endpoint = format!("https://push.example.org/send/{id}");
+        channel::subscribe(&env(pool, f), id, &endpoint, POINT, AUTH)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO time_event (id, person_id, kind, server_ts, zone_status, site_id) \
+             VALUES ($1, $2, 'start', $3, 'in_zone', $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(id)
+        .bind(start)
+        .bind(site_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn sent_rows(pool: &PgPool) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT person_id FROM push_notice_sent WHERE kind = $1")
+            .bind(KIND)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    fn recording_sender(
+        pool: &PgPool,
+        f: &Fixture,
+        outcome: Outcome,
+    ) -> (Sender<Recording>, Arc<Recording>) {
+        let transport = Arc::new(Recording::new(outcome));
+        (
+            Sender::new(pool.clone(), f.keys.clone(), transport.clone()),
+            transport,
+        )
+    }
+
+    #[test]
+    fn the_notice_is_dutch_and_names_the_start() {
+        let n = notice("07:42");
+        assert_eq!(n.title, "Nog aan het werk?");
+        assert_eq!(
+            n.body,
+            "Je bent sinds 07:42 gestart en nog niet gestopt. Vergeten te stoppen?"
+        );
+        assert_eq!((n.url.as_str(), n.tag.as_str()), ("/", "forgot-stop"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn someone_past_the_contract_plus_grace_is_notified_once_per_day(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let over = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        let under = started(&pool, &f, site_id, "Els Janssens", 480, at(8, 0)).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+
+        // 15:29: Jan worked 8 h 29, one minute short of contract plus the 30 minutes grace.
+        assert_eq!(run_once(&e, &sender, at(15, 29)).await.unwrap(), 0);
+        assert!(sent_rows(&pool).await.is_empty());
+
+        // 15:30: exactly there. Els (started an hour later) is not yet.
+        assert_eq!(run_once(&e, &sender, at(15, 30)).await.unwrap(), 1);
+        assert_eq!(sent_rows(&pool).await, vec![over]);
+        assert_eq!(transport.endpoints().len(), 1);
+        let payload = String::from_utf8(transport.sent.lock().unwrap()[0].1.clone()).unwrap();
+        assert!(payload.contains("Nog aan het werk?") && payload.contains("08:00"));
+
+        // Every run after that, also with the tick running twice: no second notice for Jan.
+        assert_eq!(run_once(&e, &sender, at(15, 35)).await.unwrap(), 0);
+        assert_eq!(run_once(&e, &sender, at(15, 35)).await.unwrap(), 0);
+        assert_eq!(transport.endpoints().len(), 1);
+
+        // Later Els crosses her own threshold.
+        assert_eq!(run_once(&e, &sender, at(16, 30)).await.unwrap(), 1);
+        let mut rows = sent_rows(&pool).await;
+        rows.sort();
+        let mut want = vec![over, under];
+        want.sort();
+        assert_eq!(rows, want);
+        assert_eq!(transport.endpoints().len(), 2);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_has_no_contract_threshold(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        let day = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        day_off::create(&pool, None, day, day, "Vrije dag", p)
+            .await
+            .unwrap();
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+        // Well past 8 h 30 of work, but the contract counts as 0 today.
+        assert_eq!(run_once(&e, &sender, at(17, 0)).await.unwrap(), 0);
+        assert!(sent_rows(&pool).await.is_empty() && transport.endpoints().is_empty());
+        // The "Niet gestopt na" moment (12 h by default) still applies.
+        assert_eq!(run_once(&e, &sender, at(19, 0)).await.unwrap(), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn without_a_contract_the_missing_stop_moment_decides(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 0, at(7, 0)).await;
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+        assert_eq!(run_once(&e, &sender, at(18, 59)).await.unwrap(), 0);
+        assert_eq!(run_once(&e, &sender, at(19, 0)).await.unwrap(), 1);
+        assert_eq!(sent_rows(&pool).await, vec![p]);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stopped_day_and_a_missing_subscription_get_nothing(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let stopped = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        sqlx::query(
+            "INSERT INTO time_event (id, person_id, kind, server_ts, zone_status, site_id) \
+             VALUES ($1, $2, 'stop', $3, 'in_zone', $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(stopped)
+        .bind(at(15, 0))
+        .bind(site_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Over the threshold but never opted in.
+        let quiet = started(&pool, &f, site_id, "Els Janssens", 480, at(7, 0)).await;
+        sqlx::query("DELETE FROM push_subscription WHERE person_id = $1")
+            .bind(quiet)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(20, 0)).await.unwrap(),
+            0
+        );
+        assert!(sent_rows(&pool).await.is_empty() && transport.endpoints().is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_gone_subscription_is_deleted_when_the_notice_is_sent(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Gone);
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            1
+        );
+        assert!(!channel::status(&env(&pool, &f), p).await.unwrap());
+        // The day's notice is spent: even a new subscription gets nothing more today.
+        assert_eq!(sent_rows(&pool).await, vec![p]);
+    }
+}

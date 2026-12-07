@@ -175,6 +175,21 @@ pub(super) fn rule_site<'a>(
     rule_site_id(events, person_sites).and_then(|id| sites.get(&id))
 }
 
+/// The break rule that applies to a person's day: that of the school of the day's first recorded
+/// event (else the person's first employee school), none without a rule.
+pub(super) fn break_rule_of(
+    raw: &[EventRow],
+    person_sites: &[Uuid],
+    rules: &HashMap<Uuid, BreakRule>,
+) -> BreakRule {
+    rule_site_id(raw, person_sites)
+        .and_then(|id| rules.get(&id).copied())
+        .unwrap_or(BreakRule {
+            minutes: 0,
+            applies_after_minutes: 0,
+        })
+}
+
 /// What the early or late stop of a person's day needs besides the day itself: the break rule and
 /// the signal overrides of every school and the organisation's signal settings.
 pub(super) struct StopContext<'a> {
@@ -211,12 +226,7 @@ pub(super) fn stop_deviation_of(
         context.organisation,
     )
     .difference_margin_minutes;
-    let rule = rule_site_id(raw, person_sites)
-        .and_then(|id| context.rules.get(&id).copied())
-        .unwrap_or(BreakRule {
-            minutes: 0,
-            applies_after_minutes: 0,
-        });
+    let rule = break_rule_of(raw, person_sites, context.rules);
     let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
     stop_deviation(&plain, &rule, contract_minutes, margin)
 }

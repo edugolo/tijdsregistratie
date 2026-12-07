@@ -46,6 +46,17 @@ pub struct AppConfig {
     /// Serve the interactive API reference and `openapi.json` under `/api/v1` (`API_DOCS`, off
     /// unless set to `on`).
     pub api_docs: bool,
+    /// Web Push is on when both `VAPID_KEY_FILE` and `VAPID_SUBJECT` are set: the file holds the
+    /// private key (mode 0600, see `admin generate-vapid-key`), the subject is the operator's
+    /// contact (`mailto:` or https URL) that push services may use.
+    pub vapid: Option<VapidConfig>,
+}
+
+/// The Web Push sender's identity.
+#[derive(Clone)]
+pub struct VapidConfig {
+    pub key_file: PathBuf,
+    pub subject: String,
 }
 
 /// The database URL carries credentials and the geocoder URL may carry a key: both are left out.
@@ -69,6 +80,7 @@ impl std::fmt::Debug for AppConfig {
                 &self.geocoder_url.as_ref().map(|_| "<redacted>"),
             )
             .field("api_docs", &self.api_docs)
+            .field("vapid_key_file", &self.vapid.as_ref().map(|v| &v.key_file))
             .finish()
     }
 }
@@ -97,6 +109,34 @@ fn parse_geocoder_url(value: Option<&str>) -> Result<Option<String>, ConfigError
         ));
     }
     Ok(Some(url.to_string()))
+}
+
+/// `VAPID_KEY_FILE` and `VAPID_SUBJECT`: both or neither. The subject is a `mailto:` address or an
+/// https URL, without whitespace.
+fn parse_vapid(
+    key_file: Option<&str>,
+    subject: Option<&str>,
+) -> Result<Option<VapidConfig>, ConfigError> {
+    let (key_file, subject) = match (key_file, subject.map(str::trim)) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => return Err(ConfigError::Missing("VAPID_SUBJECT")),
+        (None, Some(_)) => return Err(ConfigError::Missing("VAPID_KEY_FILE")),
+        (Some(key_file), Some(subject)) => (key_file, subject),
+    };
+    let contact = subject
+        .strip_prefix("mailto:")
+        .or_else(|| subject.strip_prefix("https://"))
+        .filter(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace));
+    if contact.is_none() {
+        return Err(ConfigError::Invalid(
+            "VAPID_SUBJECT",
+            "must be a mailto: address or an https URL",
+        ));
+    }
+    Ok(Some(VapidConfig {
+        key_file: key_file.into(),
+        subject: subject.to_string(),
+    }))
 }
 
 fn parse_bool(name: &'static str, value: Option<&str>, default: bool) -> Result<bool, ConfigError> {
@@ -185,6 +225,7 @@ impl AppConfig {
             Some(_) => return Err(ConfigError::Invalid("API_DOCS", "expected on or off")),
         };
         let geocoder_url = parse_geocoder_url(env.get("GEOCODER_URL").map(String::as_str))?;
+        let vapid = parse_vapid(get("VAPID_KEY_FILE"), get("VAPID_SUBJECT"))?;
         let ip = get("IP").unwrap_or("127.0.0.1");
         let port = get("PORT").unwrap_or("8080");
         let bind_addr = format!("{ip}:{port}")
@@ -204,6 +245,7 @@ impl AppConfig {
             auth_rate_limit_per_minute,
             geocoder_url,
             api_docs,
+            vapid,
         })
     }
 }
@@ -299,6 +341,50 @@ mod tests {
         let shown = format!("{:?}", AppConfig::from_map(&m).unwrap());
         assert!(!shown.contains("geo.internal") && !shown.contains("abc123"));
         assert!(shown.contains("geocoder_url"));
+    }
+
+    #[test]
+    fn web_push_needs_both_variables_and_a_proper_subject() {
+        let with = |key: Option<&str>, subject: Option<&str>| {
+            let mut m = base();
+            for (name, value) in [("VAPID_KEY_FILE", key), ("VAPID_SUBJECT", subject)] {
+                if let Some(v) = value {
+                    m.insert(name.into(), v.into());
+                }
+            }
+            AppConfig::from_map(&m).map(|c| c.vapid.map(|v| (v.key_file, v.subject)))
+        };
+        assert_eq!(with(None, None), Ok(None));
+        assert_eq!(
+            with(Some("/run/secrets/vapid"), Some("mailto:ict@example.org")),
+            Ok(Some((
+                PathBuf::from("/run/secrets/vapid"),
+                "mailto:ict@example.org".to_string()
+            )))
+        );
+        assert!(with(Some("/k"), Some("https://tijd.example.org")).is_ok());
+        assert_eq!(
+            with(Some("/k"), None),
+            Err(ConfigError::Missing("VAPID_SUBJECT"))
+        );
+        assert_eq!(
+            with(None, Some("mailto:ict@example.org")),
+            Err(ConfigError::Missing("VAPID_KEY_FILE"))
+        );
+        for bad in [
+            "ict@example.org",
+            "mailto:",
+            "http://example.org",
+            "mailto:a b",
+        ] {
+            assert!(
+                matches!(
+                    with(Some("/k"), Some(bad)),
+                    Err(ConfigError::Invalid("VAPID_SUBJECT", _))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,9 @@ Operator guide for the `admin` CLI. All commands read their configuration from e
 | `BLIND_INDEX_KEY_FILE` | `bootstrap-admin` | file with the single blind-index key |
 | `APP_ORIGIN` | `bootstrap-admin` | public origin, e.g. `https://tijd.example.org` |
 
+The app server also reads `VAPID_KEY_FILE` and `VAPID_SUBJECT` for Web Push (see
+[Web Push notifications](#web-push-notifications)); the CLI does not need them.
+
 Every command except `generate-key` applies pending database migrations first.
 
 ## First setup
@@ -137,6 +140,8 @@ shown with `admin setup-code`).
 
 - `admin list-admins` prints id, state and name of every admin (operator tool; names are decrypted).
 - `admin generate-key [--version N]` prints one key line to stdout; it never touches the database.
+- `admin generate-vapid-key` prints one `vapid:<base64url>` line (the private key of the Web Push
+  sender) to stdout and the public key to stderr; it never touches the database.
 
 ## Database hardening
 
@@ -265,10 +270,65 @@ does leave your server, so tell your data protection officer if you keep this on
 - `/api/geocode` is rate limited to 30 requests per minute and client address, on top of the
   global one request per second upstream.
 
+## Web Push notifications
+
+The app can send notifications to the phones of employees who switch them on ("Meldingen" card on
+the start screen). The first notice is "Nog aan het werk?" for somebody who forgot to stop. Web
+Push is off until both variables below are given.
+
+1. **Generate the sender's key** with mode 0600, like the other key files:
+
+   ```sh
+   (umask 077; admin generate-vapid-key > /etc/tijd/vapid.key)
+   ```
+
+   The file holds one line `vapid:<base64url>` (empty lines and `#` comments are ignored). The
+   public key printed on stderr is not secret and is not needed anywhere: the server derives it
+   from the private key and hands it to the browser. Keep the key: browsers subscribe to the
+   public key of the server, so a new key makes every existing subscription useless until people
+   switch the notifications on again.
+
+2. **Configure the app server** with two variables:
+
+   | Variable | Meaning |
+   | --- | --- |
+   | `VAPID_KEY_FILE` | path of the file above; the app warns at startup when group or others can read it |
+   | `VAPID_SUBJECT` | the operator's contact for the push services: `mailto:ict@example.org` or an `https://` URL |
+
+   Both or neither: one without the other stops the server at startup, naming the variable.
+
+3. **Without them Web Push is disabled**: the server logs `web push disabled` once at startup, the
+   app shows no "Meldingen" card and no scheduler runs. To disable it again, remove the variables.
+
+What is stored and sent:
+
+- `push_subscription` holds, per browser that opted in, the push service's endpoint URL and the
+  browser's keys, both encrypted like other personal data (associated data
+  `push_subscription || endpoint | keys || row id`), and an HMAC of the endpoint (blind-index key) so
+  subscribing the same browser twice updates one row. A person keeps at most 10 browsers.
+  Subscriptions are deleted when the push service answers 404 or 410, when the person switches the
+  notifications off, when the person is deactivated, and after 10 failed sends in a row. Rotating
+  the data key (`admin rotate-key`) re-encrypts them; one that cannot be decrypted is skipped.
+- `push_notice_sent` holds person id, kind and local day of each notice, so a notice goes at most
+  once per person per day, also with several instances. Rows older than 90 days are removed by the
+  daily purge.
+- The text of a notice ("Je bent sinds 07:42 gestart ...") is encrypted for the browser (RFC 8291)
+  and delivered through the browser vendor's push service; it is not stored. Endpoints are never
+  logged, only subscription ids.
+- The server connects to the endpoint a browser reports. To keep that from being used against your
+  own network, an endpoint must be `https` on the default port, without credentials and on a host
+  that is not local; the connection itself only goes to public addresses (a name that resolves to
+  a private address is refused), and redirects are not followed. If the server must use an
+  outgoing proxy, the proxy decides what it can reach.
+- The scheduler checks every 5 minutes. "Forgot to stop" fires when the open day has worked the
+  contract of that day plus the margin plus 30 minutes, or when "Niet gestopt na" is reached
+  (the moment "Niet gestopt" shows on Vandaag), whichever comes first. On a day off, or without
+  contract time, only the second applies.
+
 ## Key file permissions and blob format
 
-The app logs a warning at startup, and the admin CLI prints one on stderr, when `DATA_KEY_FILE` or
-`BLIND_INDEX_KEY_FILE` is readable or writable by group or others (use `chmod 600`).
+The app logs a warning at startup, and the admin CLI prints one on stderr, when `DATA_KEY_FILE`,
+`BLIND_INDEX_KEY_FILE` or `VAPID_KEY_FILE` is readable or writable by group or others (use `chmod 600`).
 
 - Key files must be readable by the app user only (`chmod 600`). The `crypto` crate provides
   `check_permissions(path)`, which returns a warning when group or others can access the file; the

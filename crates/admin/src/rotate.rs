@@ -11,10 +11,12 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// (table, column, aad column name) of every rotatable encrypted field.
-const FIELDS: [(&str, &str, &str); 3] = [
+const FIELDS: [(&str, &str, &str); 5] = [
     ("person", "display_name_enc", "display_name"),
     ("person", "email_enc", "email"),
     ("site", "address_enc", "address"),
+    ("push_subscription", "endpoint_enc", "endpoint"),
+    ("push_subscription", "keys_enc", "keys"),
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -22,10 +24,12 @@ pub struct RotateReport {
     pub person_display_name: u64,
     pub person_email: u64,
     pub site_address: u64,
+    /// Endpoints and keys of push subscriptions together.
+    pub push_subscription: u64,
 }
 
 pub async fn rotate(pool: &PgPool, keys: &DataKeys, batch: i64) -> Result<RotateReport> {
-    let mut counts = [0u64; 3];
+    let mut counts = [0u64; 5];
     for (i, (table, column, aad_column)) in FIELDS.into_iter().enumerate() {
         counts[i] = rotate_field(pool, keys, table, column, aad_column, batch).await?;
     }
@@ -33,6 +37,7 @@ pub async fn rotate(pool: &PgPool, keys: &DataKeys, batch: i64) -> Result<Rotate
         person_display_name: counts[0],
         person_email: counts[1],
         site_address: counts[2],
+        push_subscription: counts[3] + counts[4],
     })
 }
 
@@ -137,7 +142,8 @@ mod tests {
             RotateReport {
                 person_display_name: 1,
                 person_email: 1,
-                site_address: 1
+                site_address: 1,
+                push_subscription: 0
             }
         );
 

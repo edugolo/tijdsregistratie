@@ -19,6 +19,27 @@ pub enum PasskeyError {
     Failed,
 }
 
+/// This browser's push subscription, to hand to the server.
+// Only the browser build creates one; the server build never reaches it.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushKeys {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+/// Why notifications could not be switched on.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushFailure {
+    /// The browser blocks notifications.
+    Denied,
+    /// The permission prompt was closed without an answer.
+    Dismissed,
+    Failed,
+}
+
 #[cfg(feature = "web")]
 mod imp {
     use webauthn_rs_proto::{
@@ -26,8 +47,8 @@ mod imp {
         RequestChallengeResponse,
     };
 
-    use super::{FixDto, PasskeyError};
-    use crate::client::glue::{geolocation, platform, webauthn};
+    use super::{FixDto, PasskeyError, PushFailure, PushKeys};
+    use crate::client::glue::{geolocation, platform, push, webauthn};
 
     pub fn init_install_prompt() {
         platform::init_install_prompt();
@@ -92,6 +113,43 @@ mod imp {
         geolocation::permission_granted().await
     }
 
+    pub fn push_supported() -> bool {
+        push::supported()
+    }
+
+    /// `granted`, `denied` or `default`; `None` without the Notification API.
+    pub fn push_permission() -> Option<String> {
+        push::permission()
+    }
+
+    /// This browser's subscription, if it has one.
+    pub async fn push_current() -> Option<PushKeys> {
+        push::current().await.map(keys_of)
+    }
+
+    /// Asks for the permission when needed and subscribes with the server's public key.
+    pub async fn push_enable(public_key: &str) -> Result<PushKeys, PushFailure> {
+        match push::subscribe(public_key).await {
+            Ok(subscription) => Ok(keys_of(subscription)),
+            Err(push::PushError::Denied) => Err(PushFailure::Denied),
+            Err(push::PushError::Dismissed) => Err(PushFailure::Dismissed),
+            Err(push::PushError::Failed) => Err(PushFailure::Failed),
+        }
+    }
+
+    /// Ends this browser's subscription; the endpoint the server should forget.
+    pub async fn push_disable() -> Option<String> {
+        push::unsubscribe().await
+    }
+
+    fn keys_of(subscription: push::Subscription) -> PushKeys {
+        PushKeys {
+            endpoint: subscription.endpoint,
+            p256dh: subscription.p256dh,
+            auth: subscription.auth,
+        }
+    }
+
     pub fn init_foreground_listener() {
         platform::on_visible(|| {
             let mut count = super::FOREGROUND.signal();
@@ -131,7 +189,7 @@ mod imp {
         RequestChallengeResponse,
     };
 
-    use super::{FixDto, PasskeyError};
+    use super::{FixDto, PasskeyError, PushFailure, PushKeys};
 
     pub fn init_install_prompt() {}
 
@@ -173,6 +231,26 @@ mod imp {
 
     pub async fn location_granted() -> bool {
         false
+    }
+
+    pub fn push_supported() -> bool {
+        false
+    }
+
+    pub fn push_permission() -> Option<String> {
+        None
+    }
+
+    pub async fn push_current() -> Option<PushKeys> {
+        None
+    }
+
+    pub async fn push_enable(_public_key: &str) -> Result<PushKeys, PushFailure> {
+        Err(PushFailure::Failed)
+    }
+
+    pub async fn push_disable() -> Option<String> {
+        None
     }
 
     pub fn init_foreground_listener() {}

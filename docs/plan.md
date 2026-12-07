@@ -303,6 +303,7 @@ Cargo.toml            workspace
 crates/domain/        pure logic: zone calc, day totals, break deduction (no IO)
 crates/crypto/        field encryption, Encrypted<T>, key loading and rotation
 crates/theme/         Material 3 colour roles and CSS from a seed colour (no IO)
+crates/push/          Web Push: VAPID key, subscription validation, delivery (no database)
 crates/app/           Dioxus fullstack app (features: web, server)
   src/client/         screens, components, PWA glue, geolocation, WebAuthn glue
   src/server/         server functions, passkey auth, sessions, roles, repository (sqlx), audit
@@ -653,6 +654,65 @@ closed period: tab "Opvolging" in Uren. In-app only; notifying through Web Push 
   the margin per day), so nothing is computed twice. Only people with a contract whose difference is
   not 0 are listed, split into "Te veel" and "Te weinig", largest absolute difference first. Scope as
   Uren: managers their own sites (another school is forbidden), HR and admins everyone.
+
+## Web Push channel and "forgot to stop"
+
+The first use of Web Push: a generic channel (subscriptions, sender, scheduler) and one notice on
+it. Later notices (manager notice for early or late stops, a follow-up period that closed) reuse
+the channel: build a `push::Notice`, call `server::push::Sender::send`.
+
+- **Crate `push`** (no database, no personal data of its own): `VapidKey` (load, generate, public
+  key), `validate_subscription`, `Notice`, the `Transport` trait and `WebPush`, its real
+  implementation. Built on `web-push-native` (RFC 8030 with VAPID RFC 8292, `aes128gcm` payload
+  encryption RFC 8291; pure Rust, no OpenSSL) and the `reqwest` (rustls) client the app already
+  has. `Transport` is a trait so tests record instead of connecting.
+- **Configuration**: `VAPID_KEY_FILE` (0600 file `vapid:<base64url private key>`, like the other key
+  files) and `VAPID_SUBJECT` (`mailto:` or https URL), both or neither. Without them the channel
+  is off: `push_config` says `available: false`, the UI hides the opt-in, no scheduler runs, one
+  log line `web push disabled`. `admin generate-vapid-key` makes the key. The public key reaches
+  the browser through `push_config`; key material is never logged.
+- **Data** (migration `web_push`): `push_subscription` (id, person_id, `endpoint_enc` and `keys_enc`
+  encrypted with associated data `push_subscription || endpoint | keys || id`, `endpoint_hash` =
+  HMAC with the blind-index key, unique, created_at, last_success_at, failed_count). Re-subscribing
+  the same browser updates the row (also when another person signs in on that browser: it moves);
+  at most 10 per person, the oldest dropped. Deleted on 404/410, on opt-out, on deactivating the
+  person (`person::set_active`), and after 10 failed sends in a row. `push_notice_sent`
+  (person_id, kind, day; primary key on all three, sent_at) lets each notice go at most once per
+  person per day, also with several instances; purged after 90 days with the retention purge.
+- **Server functions** (`api::push`, the signed-in person only, any role): `push_config`,
+  `subscribe_push(endpoint, p256dh, auth)`, `unsubscribe_push(endpoint)` (only the own one),
+  `push_status`. No audit (self-service, no manager action). Subscribing validates: https only on
+  the default port, no credentials, at most 2048 characters, no local name (`localhost`, `.local`,
+  `.internal` ...), no IP literal that is not public (loopback, private, link-local, CGNAT,
+  unique local, mapped IPv4 ...), `p256dh` a valid uncompressed P-256 point, `auth` 16 bytes. The
+  sender's HTTP client also refuses to connect to a non-public address (custom resolver) and never
+  follows redirects, so a name that resolves to the internal network leads nowhere.
+- **Sender** (`server::push::Sender`): loads the person's subscriptions, sends the payload
+  `{title, body, url, tag}` (built from i18n on the server) with TTL 4 hours and urgency normal, 10
+  seconds timeout, at most 8 deliveries at the same time. 404/410 deletes the subscription, other
+  failures count in `failed_count`; logs carry subscription ids only. Sending never happens in a
+  request path.
+- **Scheduler** (`server::forgot_stop`): every 5 minutes, when the channel is on, over the active
+  people who have a subscription. The decision is `domain::forgot_stop_since` (pure, unit tested):
+  for a day that is open (last effective event a start) it returns the start when the worked time so
+  far (breaks deducted) reaches the contract minutes of the day plus the difference margin plus a
+  30 minutes grace, or when `domain::missing_signal` says "Niet gestopt" (`missing_stop_after`
+  minutes after the start), whichever comes first. The inputs are the ones of Vandaag
+  (`staff::day_statuses` fills `DayStatus::forgot_stop`): effective events with corrections, days
+  off (contract 0, so only the second rule), the margin and signal settings of the school of the
+  day and its break rule. Only today's open day counts (an earlier forgotten day is already
+  "Niet gestopt" on Vandaag). The notice is claimed in `push_notice_sent` first and sent only by
+  whoever inserted the row. Notice: "Nog aan het werk?" / "Je bent sinds {start} gestart en nog
+  niet gestopt. Vergeten te stoppen?", url `/`, tag `forgot-stop`.
+- **Client**: `public/sw.js` shows the notification (`push`) and focuses or opens the app
+  (`notificationclick`, same-origin paths only). The "Meldingen" card on E4 (see DESIGN.md) asks
+  for the permission only after the tap, subscribes through the service worker and hands endpoint
+  and keys to `subscribe_push`. The browser glue is `client/glue/push.rs` (wasm-bindgen, no
+  inline script, so the CSP stays as it is).
+- **Tests**: unit (domain decision, validation, VAPID file, config), sqlx (repository, validation
+  through the server logic, encrypted storage in the dump check, cap, idempotency, scheduler with a
+  recording transport, a 410 deleting the subscription), e2e (the card renders, the blocked path,
+  and subscribing when the browser allows it; delivery itself is never tested).
 
 ## Reason for an early or late stop
 

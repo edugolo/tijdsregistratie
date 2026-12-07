@@ -5,6 +5,7 @@
 pub mod correction;
 pub mod day;
 pub mod follow_up;
+pub mod forgot_stop;
 pub mod geo;
 pub mod signals;
 pub mod text;
@@ -16,6 +17,7 @@ pub use correction::{
 };
 pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, summarize_day};
 pub use follow_up::{FollowUpPeriod, period_containing, previous_period};
+pub use forgot_stop::{FORGOT_STOP_GRACE_MINUTES, forgot_stop_since};
 pub use geo::{GeoPoint, haversine_m};
 pub use signals::{
     MAX_DIFFERENCE_MARGIN_MINUTES, MissingSignal, SignalOverrides, SignalSettings, missing_signal,

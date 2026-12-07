@@ -1,12 +1,13 @@
 //! The retention purge: removes `time_event.location_enc` and `clock_note.note_enc` after the
 //! location retention period and `message.body_enc` after the message retention period, each in
-//! its own statement but in one transaction, and records the last run. Shared by the server's
+//! its own statement but in one transaction, and records the last run. It also removes the records
+//! of sent push notices after their retention period. Shared by the server's
 //! daily task and the `admin purge-locations` CLI.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgExecutor, PgPool};
 
-use super::{Result, clock_note, message, time_event};
+use super::{Result, clock_note, message, push, time_event};
 
 /// Advisory lock key ("tijdloc" as bytes) so only one instance purges at a time.
 pub const LOCK_KEY: i64 = 0x0074_696a_646c_6f63;
@@ -68,6 +69,8 @@ pub async fn run_location_purge(
         message_cutoff,
         messages: message::purge_bodies(&mut *tx, message_cutoff).await?,
     };
+    // Records of sent push notices follow the same daily run; they are not reported in the run.
+    push::purge_notices(&mut *tx, now.date_naive()).await?;
     record_run(&mut *tx, now, &run).await?;
     tx.commit().await?;
     Ok(Some(run))

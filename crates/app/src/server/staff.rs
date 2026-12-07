@@ -9,8 +9,9 @@ use chrono_tz::Tz;
 use crypto::{BlindIndexKey, DataKeys};
 use dioxus::prelude::ServerFnError;
 use domain::{
-    BreakRule, EffectiveEvent, Event, EventKind, MissingSignal, StopDeviation, ZoneStatus,
-    apply_corrections, contract_minutes_on, missing_signal, summarize_day,
+    BreakRule, EffectiveEvent, Event, EventKind, FORGOT_STOP_GRACE_MINUTES, MissingSignal,
+    StopDeviation, ZoneStatus, apply_corrections, contract_minutes_on, forgot_stop_since,
+    missing_signal, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::correction::CorrectionRow;
@@ -179,6 +180,9 @@ pub struct DayStatus {
     pub flagged: Option<Uuid>,
     /// The day is stopped outside the margin around the contract; filled in by [`day_statuses`].
     pub stop: Option<StopDeviation>,
+    /// The start that is still open when this person should be nudged to stop (see
+    /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
+    pub forgot_stop: Option<DateTime<Utc>>,
 }
 
 /// Status from the latest effective event of a day (one person). `zones` holds the zone status of
@@ -197,6 +201,7 @@ pub fn day_status(
             today: TodayStatusDto::NotStarted,
             flagged: None,
             stop: None,
+            forgot_stop: None,
         };
     };
     let time = signals::clock(latest.event.at, tz);
@@ -213,6 +218,7 @@ pub fn day_status(
         today,
         flagged,
         stop: None,
+        forgot_stop: None,
     }
 }
 
@@ -509,7 +515,7 @@ fn member_dto(p: &person::Person, device_linked: bool, today: TodayStatusDto) ->
 /// organisation (`signals::settings_for`). The forgotten stop of an earlier day is decided on that
 /// day's effective events and wins over a missing start of today; nobody gets a missing start from
 /// before the person was created.
-async fn day_statuses(
+pub(super) async fn day_statuses(
     env: &StaffEnv<'_>,
     ids: &[Uuid],
     now: DateTime<Utc>,
@@ -686,10 +692,19 @@ async fn day_statuses(
                 Some(_) => t.effective.last().map(|e| e.key),
                 None => flagged,
             };
+            let forgot_stop = forgot_stop_since(
+                &plain,
+                &signals::break_rule_of(&t.mine, t.own_sites, &rules),
+                if existed { contract_minutes } else { 0 },
+                &apply,
+                FORGOT_STOP_GRACE_MINUTES,
+                now,
+            );
             DayStatus {
                 today,
                 flagged,
                 stop,
+                forgot_stop,
             }
         })
         .collect())
