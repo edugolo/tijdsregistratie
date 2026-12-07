@@ -31,6 +31,67 @@ pub struct ExportProfileDto {
     pub toml: String,
 }
 
+/// One thing wrong with a profile, as the server reports it (details of a 400). Mirrors
+/// `export::ProfileProblem` on the wire; the client has no access to that crate.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ProfileProblemDto {
+    UnsupportedVersion {
+        found: u32,
+        expected: u32,
+    },
+    EmptyName,
+    NoColumns,
+    BadSeparator {
+        found: String,
+    },
+    BadDecimalSeparator {
+        found: String,
+    },
+    SeparatorsEqual,
+    EncodingOnlyCsv,
+    BomOnlyUtf8,
+    BadSheetName {
+        found: String,
+    },
+    /// `column` counts from 1.
+    FieldNotPerPeriod {
+        column: usize,
+        header: String,
+        field: String,
+    },
+    BadDatePattern {
+        field: String,
+        pattern: String,
+    },
+    BadTimePattern {
+        field: String,
+        pattern: String,
+    },
+    BadDurationFormat {
+        field: String,
+        format: String,
+    },
+    FormatNotAllowed {
+        field: String,
+        format: String,
+    },
+    CodeColumnNeedsWorked,
+    EmptyCodeMapping,
+    Parse {
+        detail: String,
+    },
+    MissingCode {
+        kind: String,
+    },
+    Unencodable {
+        encoding: String,
+    },
+    Format {
+        detail: String,
+    },
+}
+
 /// A site whose validation does not cover the whole period: `from..=to` is a stretch without an
 /// active validation.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

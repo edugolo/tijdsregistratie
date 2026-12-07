@@ -946,7 +946,7 @@ test('7h. admin copies a profile, sees the errors of a wrong one and deactivates
   await toml.fill(original + '\nonbekende_instelling = 1\n');
   await page.getByRole('button', { name: 'Bewaren' }).click();
   const errors = page.getByRole('alert').filter({ hasText: 'Het profiel klopt nog niet' });
-  await expect(errors.locator('li').first()).toBeVisible();
+  await expect(errors.locator('li').first()).toContainText('De tekst van het profiel kan niet gelezen worden.');
   await shot(page, '27-admin-profile-errors');
 
   await toml.fill(original);

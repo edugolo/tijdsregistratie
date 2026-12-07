@@ -406,6 +406,7 @@
 /* Uren tabs, export, profiles and integrations */
 .st-subnav { display: flex; flex-wrap: wrap; gap: 8px; }
 .st-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.st-issue-detail { margin: 6px 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 .st-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5; min-height: 320px; white-space: pre; overflow: auto; }
 .st-table-preview td, .st-table-preview th { white-space: nowrap; }
 .st-help > summary { cursor: pointer; min-height: 40px; display: flex; align-items: center; font-weight: 600; color: var(--st-primary); }

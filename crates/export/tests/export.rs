@@ -3,8 +3,8 @@ use std::io::Cursor;
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 use export::{
-    ExportError, ExportKind, ExportPeriod, ExportRow, Field, Profile, SHIPPED_PROFILES, SourceMode,
-    render,
+    ExportError, ExportKind, ExportPeriod, ExportRow, Field, Profile, ProfileProblem,
+    SHIPPED_PROFILES, SourceMode, render,
 };
 
 fn date(m: u32, d: u32) -> NaiveDate {
@@ -148,11 +148,19 @@ fn custom(extra: &str) -> Profile {
     Profile::from_toml(&format!("{BASE}{extra}")).unwrap()
 }
 
-fn invalid(extra: &str) -> Vec<String> {
+fn invalid_problems(extra: &str) -> Vec<ProfileProblem> {
     match Profile::from_toml(&format!("{BASE}{extra}")) {
         Err(ExportError::ProfileInvalid(v)) => v,
         other => panic!("expected ProfileInvalid, got {other:?}"),
     }
+}
+
+/// The English messages of the problems, as the public API shows them.
+fn invalid(extra: &str) -> Vec<String> {
+    invalid_problems(extra)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 // ---- profile parsing and validation ----
@@ -284,11 +292,63 @@ fn unsupported_version_and_no_columns() {
     let err =
         Profile::from_toml("profile_version = 2\nname = \"x\"\nformat = \"csv\"\ncolumns = []\n")
             .unwrap_err();
-    let ExportError::ProfileInvalid(errors) = err else {
+    let ExportError::ProfileInvalid(errors) = &err else {
         panic!("expected ProfileInvalid");
     };
-    assert!(errors.iter().any(|e| e.contains("profile_version")));
-    assert!(errors.iter().any(|e| e.contains("column")));
+    assert_eq!(
+        errors,
+        &[
+            ProfileProblem::UnsupportedVersion {
+                found: 2,
+                expected: 1
+            },
+            ProfileProblem::NoColumns
+        ]
+    );
+    assert_eq!(
+        err.to_string(),
+        "profile is invalid: profile_version 2 is not supported (expected 1); \
+         at least one column is required"
+    );
+}
+
+#[test]
+fn problems_carry_their_values() {
+    let problems = invalid_problems(
+        "separator = \"ab\"\ndecimal_separator = \";\"\n\
+         [[columns]]\nheader = \"d\"\nfield = \"date\"\nformat = \"%Q\"\n",
+    );
+    assert_eq!(
+        problems,
+        [
+            ProfileProblem::BadSeparator { found: "ab".into() },
+            ProfileProblem::BadDecimalSeparator { found: ";".into() },
+            ProfileProblem::BadDatePattern {
+                field: "date".into(),
+                pattern: "%Q".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn problems_serialize_with_a_code() {
+    let json = serde_json::to_value(ProfileProblem::FieldNotPerPeriod {
+        column: 2,
+        header: "d".into(),
+        field: "date".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "code": "field_not_per_period", "column": 2, "header": "d", "field": "date"
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(ProfileProblem::EmptyName).unwrap(),
+        serde_json::json!({"code": "empty_name"})
+    );
 }
 
 // ---- CSV golden output ----

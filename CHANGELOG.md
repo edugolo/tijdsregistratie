@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Settings, Export and the export screen show the shipped export profiles, and the problems found
+  in a profile, in Flemish.
 - The UI says "vestiging" instead of "school", so organisations other than schools can use the app.
 
 ## [0.1.0] - 2026-12-07
