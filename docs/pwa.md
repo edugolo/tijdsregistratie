@@ -28,6 +28,8 @@ building. The server may template it later.
 ## Installing
 
 - Android (Chrome): installs as a WebAPK; the app can capture `beforeinstallprompt` for its own button.
+  We call `preventDefault()` on it, which hides Chrome's own install banner, so the install hint card on
+  the employee home (E4, E7) is the way back in after the welcome screen; "Niet nu" hides it for 30 days.
 - iOS (Safari): no prompt. Share, then "Zet op beginscherm". Only Safari can install; the app shows the steps.
 
 ## Passkeys need the final domain

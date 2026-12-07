@@ -214,6 +214,9 @@ test('2. admin adds Fatima, links her phone through the enrollment link', async 
 test('3. employee in the zone: one START event, then STOP gives the day summary', async () => {
   const { page } = fatima;
   const before = await countEvents();
+  // Headless Chromium fires no beforeinstallprompt and is not iOS Safari: nothing to offer.
+  await expect(page.getByRole('button', { name: 'Start je dag' })).toBeVisible();
+  await expect(page.getByText('Zet de app op je gsm')).toHaveCount(0);
   // Both clicks of the double click run before dblclick() returns, so every clock request that
   // the app sends for them is already on the wire; the responses settle the count.
   const clockRequests: Promise<unknown>[] = [];

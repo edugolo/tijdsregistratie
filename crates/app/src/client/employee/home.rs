@@ -21,6 +21,7 @@ use crate::client::components::{
     StaffLinkVisible, install_hint_dismissed_at, store_install_hint_dismissed,
 };
 use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::impersonation::use_view_only;
 use crate::client::screens::employee::{
     EarlyLateStop, Home, IosInstall, LoadFailed, Loading, Message, MessageList, NoteState,
     OutOfZone, Stopped, Working, read_button_id,
@@ -237,6 +238,7 @@ fn Clocking(me: Me) -> Element {
     } = use_install_state();
     let ios_safari = use_hook(env::is_ios_safari);
     let mut dismissed_at = use_signal(install_hint_dismissed_at);
+    let view_only = use_view_only();
     let mut ios_steps = use_signal(|| false);
     // Counts the times the hint closed, to move focus after the DOM has changed.
     let mut hint_closed = use_signal(|| 0u32);
@@ -413,13 +415,15 @@ fn Clocking(me: Me) -> Element {
         };
     }
 
+    // Looking along as someone else must not offer to install the app on the admin's device.
     let hint = install_hint(
         standalone(),
         can_prompt(),
         ios_safari,
         dismissed_at(),
         now().timestamp(),
-    );
+    )
+    .filter(|_| !view_only);
 
     match phase() {
         Phase::Loading | Phase::LoadFailed => rsx! { Loading { org_name } },

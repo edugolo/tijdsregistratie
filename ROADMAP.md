@@ -21,10 +21,6 @@ The first organisation must be served well, but others must be able to adopt the
 behaviour below is configurable per organisation, overridable per site where that makes sense, with
 sensible defaults.
 
-- **Correction history shows the original.** Time events are never changed or deleted (append-only
-  triggers on `time_event`); a correction is a new row with a reason. The Uren day detail only says
-  "tijd aangepast naar 08:00": it should say "08:12 aangepast naar 08:00", with the original visible
-  next to the effective time and in the correction report. Small; may move into the core work.
 - **Early or late stop: individual agreements.** The reason, the in-app notice, the manager's Web
   Push and days off (school holidays, closed days) are shipped (see the changelog). Still to do:
   individual agreements (a person who stops early by arrangement) so they do not count as early or
@@ -38,11 +34,6 @@ sensible defaults.
   payroll provider. Keep the core neutral (employment type per person, work periods, declaration
   status and reference) and add country-specific connectors behind the outbound-connector design
   (`docs/plan.md` §14). First: find out who files it today and what they need from us.
-- **Install as an app.** We call `preventDefault()` on `beforeinstallprompt`
-  (`crates/app/src/client/glue/platform.rs`), which hides Chrome's own install banner, and our
-  install button only shows on the first welcome screen. Add a dismissible install hint while the app
-  is not installed. Only Chrome on Android makes a real installed app (WebAPK); other Android
-  browsers and every iPhone make a home-screen web app, which is all iOS allows.
 
 ### Decided
 

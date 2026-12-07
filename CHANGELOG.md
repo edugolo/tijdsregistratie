@@ -87,6 +87,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- The install hint on the employee home is hidden while an admin looks along.
 - Reopening an exported period through `POST /api/hours/reopen` now answers `409 period exported`
   (details: the exports); `POST /api/hours/reopen-exported` is the admin-only way.
 - An export now takes the validation lock of every site while it renders, so a batch never records
