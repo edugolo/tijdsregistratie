@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::download::save_file;
 use super::export_fmt::{
     DownloadHint, PreviewState, ProblemView, Refusal, basis_choice, blocked_problems,
-    download_gate, export_range_valid, problem_views, profile_name, refusal, safe_filename,
-    short_checksum,
+    download_gate, export_range_valid, history_profile_name, problem_views, profile_name, refusal,
+    safe_filename, short_checksum,
 };
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
@@ -649,7 +649,7 @@ fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element
                                                         time = time_label(batch.created_at_ms)
                                                     )}
                                                     if let Some(sup) = batch.superseded.clone() {
-                                                        p { class: "st-sub",
+                                                        div { class: "st-sub st-superseded",
                                                             span { class: "st-chip st-chip-warn",
                                                                 Icon { kind: IconKind::Alert, size: 14 }
                                                                 {fl!(LANGUAGE_LOADER, "export-history-superseded")}
@@ -670,7 +670,7 @@ fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element
                                                     }
                                                 }
                                                 td { "data-label": fl!(LANGUAGE_LOADER, "export-history-col-profile"),
-                                                    {batch.profile_name.clone().unwrap_or_else(|| fl!(LANGUAGE_LOADER, "export-history-profile-gone"))}
+                                                    {history_profile_name(&batch.profile_key, batch.profile_name.as_deref()).unwrap_or_else(|| fl!(LANGUAGE_LOADER, "export-history-profile-gone"))}
                                                 }
                                                 td { "data-label": fl!(LANGUAGE_LOADER, "export-history-col-period"),
                                                     {fl!(

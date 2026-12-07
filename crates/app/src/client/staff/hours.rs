@@ -707,7 +707,10 @@ fn ValidationBar(
                                                 aria_invalid: reason_problem().is_some(),
                                                 aria_describedby: reason_problem().map(|_| error_id("reopen-exported-reason")),
                                                 value: "{reason}",
-                                                oninput: move |e| reason.set(e.value()),
+                                                oninput: move |e| {
+                                                    reason.set(e.value());
+                                                    reason_problem.set(None);
+                                                },
                                             }
                                         }
                                         div { class: "st-inline",

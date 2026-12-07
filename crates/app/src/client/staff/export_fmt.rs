@@ -328,6 +328,14 @@ pub fn profile_name(profile: &ExportProfileDto) -> String {
     shipped_texts(profile).map_or_else(|| profile.name.clone(), |(name, _)| name)
 }
 
+/// The profile name of an earlier export: Flemish for a shipped profile, otherwise the name stored
+/// with the export. `None` when the profile is gone.
+pub fn history_profile_name(key: &str, stored: Option<&str>) -> Option<String> {
+    shipped_profile_texts(key)
+        .map(|(name, _)| name)
+        .or_else(|| stored.map(str::to_owned))
+}
+
 /// The description to show for a profile: Flemish for a shipped one, otherwise the stored one.
 pub fn profile_description(profile: &ExportProfileDto) -> String {
     shipped_texts(profile).map_or_else(
@@ -829,6 +837,15 @@ mod tests {
     fn shipped_profiles_show_flemish_texts() {
         let csv = profile_dto("generic-csv", true);
         assert_eq!(profile_name(&csv), "Algemeen CSV-bestand");
+        assert_eq!(
+            history_profile_name("generic-csv", Some("Generic CSV")).as_deref(),
+            Some("Algemeen CSV-bestand")
+        );
+        assert_eq!(
+            history_profile_name("0b0f6f3e-0000-4000-8000-000000000000", Some("Eigen")).as_deref(),
+            Some("Eigen")
+        );
+        assert_eq!(history_profile_name("generic-csv-old", None), None);
         assert!(profile_description(&csv).starts_with("Alle velden, één rij per persoon per dag."));
         assert_eq!(
             profile_name(&profile_dto("generic-xlsx", true)),
