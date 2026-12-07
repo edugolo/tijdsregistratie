@@ -1209,6 +1209,68 @@ test('7k. a manager can manage several schools and a school can have several man
   await expect(row(page, 'Mira Meester')).toHaveCount(0);
 });
 
+test('7l. an early stop with contract time: the employee may say why, the manager sees the chip and the reason', async ({
+  browser,
+}) => {
+  const { page } = admin;
+  const lotte = await enrollEmployee(browser, 'Lotte Test', AT_SCHOOL);
+  early.push(lotte);
+
+  // Contract time on today's weekday, so that stopping right after the start is far too early.
+  await openPeople(page);
+  await row(page, 'Lotte Test').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  const weekday = await page.evaluate(() =>
+    ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(
+      new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Brussels', weekday: 'short' }).format(new Date()),
+    ),
+  );
+  await panel.locator(`#contract-day-${weekday}`).fill('7:36');
+  await panel.getByRole('button', { name: 'Contract opslaan' }).click();
+  await expect(panel.getByText('Opgeslagen')).toBeVisible();
+
+  await lotte.page.getByRole('button', { name: 'Start je dag' }).click();
+  await expect(lotte.page.getByText(/Gestart om \d{2}:\d{2}/)).toBeVisible();
+  const before = await countEvents();
+  await lotte.page.getByRole('button', { name: 'Stop je dag' }).click();
+  // The stop is recorded first; then the screen asks for an optional reason.
+  await expect(
+    lotte.page.getByRole('heading', { name: /^Je stopt 7 u 3\d vroeger dan je contract$/ }),
+  ).toBeVisible();
+  expect(await countEvents()).toBe(before + 1);
+  await expect(lotte.page.getByText('Je verantwoordelijke ziet dit.', { exact: true })).toBeVisible();
+  await expect(lotte.page.getByLabel('Waarom? Dat hoeft niet.')).toHaveAttribute(
+    'placeholder',
+    'Bv. dokter, oudercontact',
+  );
+  await shot(lotte.page, '39-employee-early-stop');
+  await lotte.page.getByLabel('Waarom? Dat hoeft niet.').fill('Dokter');
+  await lotte.page.getByRole('button', { name: 'Reden bewaren' }).click();
+  await expect(lotte.page.getByText('Je reden is bewaard.')).toBeVisible();
+  await lotte.page.getByRole('button', { name: 'OK', exact: true }).click();
+  await expect(lotte.page.getByRole('heading', { name: /Gestopt om \d{2}:\d{2}/ })).toBeVisible();
+  expect(cspViolations(lotte)).toEqual([]);
+
+  // The manager is told in the app: "Vandaag" and the day in "Uren".
+  await openToday(page);
+  const today = row(page, 'Lotte Test');
+  await expect(today.getByText(/^7 u 3\d vroeger gestopt$/)).toBeVisible();
+  await expect(today.getByText('Dokter')).toBeVisible();
+  await shot(page, '40-admin-today-early-stop');
+
+  await page.goto('/beheer/uren');
+  await page
+    .locator('section.st-hours-person')
+    .filter({ hasText: 'Lotte Test' })
+    .locator('button.st-link')
+    .click();
+  const day = page.locator('aside.st-panel');
+  await expect(day.getByText(/^7 u 3\d vroeger gestopt$/)).toBeVisible();
+  await expect(day.getByText('Dokter').first()).toBeVisible();
+  await shot(page, '41-admin-hours-early-stop');
+  await day.getByRole('button', { name: 'Sluiten' }).click();
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

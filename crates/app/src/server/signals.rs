@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use domain::{
-    EffectiveEvent, MAX_DIFFERENCE_MARGIN_MINUTES, SignalOverrides, SignalSettings, most_lenient,
-    parse_hhmm, settings_at,
+    BreakRule, EffectiveEvent, Event, MAX_DIFFERENCE_MARGIN_MINUTES, SignalOverrides,
+    SignalSettings, StopDeviation, most_lenient, parse_hhmm, settings_at, stop_deviation,
 };
 use store::repo::audit;
 use store::repo::role::StaffScope;
@@ -143,19 +143,60 @@ pub(super) fn settings_for(
     }
 }
 
-/// The school whose break rule applies: the school of the day's first recorded event, otherwise the
-/// person's first employee school.
-pub(super) fn rule_site<'a>(
-    events: &[EventRow],
-    person_sites: &[Uuid],
-    sites: &'a HashMap<Uuid, Site>,
-) -> Option<&'a Site> {
+/// The id of the school whose break rule applies: the school of the day's first recorded event,
+/// otherwise the person's first employee school.
+fn rule_site_id(events: &[EventRow], person_sites: &[Uuid]) -> Option<Uuid> {
     events
         .iter()
         .min_by_key(|e| e.server_ts)
         .and_then(|e| e.site_id)
         .or_else(|| person_sites.first().copied())
-        .and_then(|id| sites.get(&id))
+}
+
+/// The school whose break rule applies, see [`rule_site_id`].
+pub(super) fn rule_site<'a>(
+    events: &[EventRow],
+    person_sites: &[Uuid],
+    sites: &'a HashMap<Uuid, Site>,
+) -> Option<&'a Site> {
+    rule_site_id(events, person_sites).and_then(|id| sites.get(&id))
+}
+
+/// What the early or late stop of a person's day needs besides the day itself: the break rule and
+/// the signal overrides of every school and the organisation's signal settings.
+pub(super) struct StopContext<'a> {
+    pub rules: &'a HashMap<Uuid, BreakRule>,
+    pub overrides: &'a HashMap<Uuid, SignalOverrides>,
+    pub organisation: &'a SignalSettings,
+}
+
+/// The early or late stop of a day, decided on the recorded events `raw` and the effective events
+/// as they are (the last of them a stop): the one decision behind the stop screen of the employee
+/// and the chips of the staff pages. The break rule and the margin are those of the school that
+/// applies to the day, as in the hours overview.
+pub(super) fn stop_deviation_of(
+    raw: &[EventRow],
+    effective: &[EffectiveEvent],
+    person_sites: &[Uuid],
+    context: &StopContext<'_>,
+    contract_minutes: u32,
+) -> Option<StopDeviation> {
+    let margin = settings_for(
+        raw,
+        effective,
+        person_sites,
+        context.overrides,
+        context.organisation,
+    )
+    .difference_margin_minutes;
+    let rule = rule_site_id(raw, person_sites)
+        .and_then(|id| context.rules.get(&id).copied())
+        .unwrap_or(BreakRule {
+            minutes: 0,
+            applies_after_minutes: 0,
+        });
+    let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
+    stop_deviation(&plain, &rule, contract_minutes, margin)
 }
 
 /// `HH:MM` in `tz` (the label of a start that is still open today).

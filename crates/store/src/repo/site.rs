@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveTime, Utc};
 use crypto::DataKeys;
-use domain::{GeoPoint, SignalOverrides, SiteZone};
+use domain::{BreakRule, GeoPoint, SignalOverrides, SiteZone};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -66,6 +66,14 @@ pub struct Site {
 }
 
 impl Site {
+    /// The school's unpaid break as the domain deducts it.
+    pub fn break_rule(&self) -> BreakRule {
+        BreakRule {
+            minutes: u32::try_from(self.break_minutes).unwrap_or(0),
+            applies_after_minutes: u32::try_from(self.break_after_minutes).unwrap_or(0),
+        }
+    }
+
     /// The school's signal overrides as the domain decides about them.
     pub fn overrides(&self) -> SignalOverrides {
         SignalOverrides {
@@ -294,6 +302,26 @@ pub async fn signal_overrides(pool: &PgPool) -> Result<HashMap<Uuid, SignalOverr
                     difference_margin_minutes: r
                         .difference_margin_minutes
                         .and_then(|m| u32::try_from(m).ok()),
+                },
+            )
+        })
+        .collect())
+}
+
+/// The break rule of every school, by id. A plain read: no address is decrypted.
+pub async fn break_rules(pool: &PgPool) -> Result<HashMap<Uuid, BreakRule>> {
+    let rows: Vec<(Uuid, i32, i32)> =
+        sqlx::query_as("SELECT id, break_minutes, break_after_minutes FROM site")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, minutes, after)| {
+            (
+                id,
+                BreakRule {
+                    minutes: u32::try_from(minutes).unwrap_or(0),
+                    applies_after_minutes: u32::try_from(after).unwrap_or(0),
                 },
             )
         })

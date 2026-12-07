@@ -607,6 +607,27 @@ settings (Instellingen › Organisatie and › Vestigingen) and are audited like
   school of the day's first recorded effective event; without a recorded event, the largest margin
   of the person's employee schools; without schools, the organisation's.
 
+## Reason for an early or late stop
+
+A stop that leaves the day outside the margin (above) gets an optional reason from the employee,
+and the manager sees it in the app. No migration: the reason is a `clock_note` on the stop event.
+
+- **Decision** (`domain::stop_deviation`, pure; `StopDeviation::{Early, Late}(minutes)`): the last
+  effective event of the day is a stop, the person has contract minutes that weekday and the
+  margined difference (`margined_deviation`, same margin as above) is not 0. Worked minutes are
+  those of the day so far with the break rule of the school that applies. Exactly at the margin is
+  no signal. The server decides in one place for all callers (`server::signals::stop_deviation_of`):
+  the stop itself (`clock_for`), the note check (`add_note_for`), "Vandaag" and the Uren day
+  detail, so they cannot drift. Corrections change the staff views, not the employee screen.
+- **Stop response**: `ClockResult.stop_deviation`; the stop is always recorded first. The
+  employee screen is E6b; with an out-of-zone stop one combined E6 with one reason field.
+- **Storage**: `clock_note` as for an out-of-zone event, so it is encrypted (`clock_note || note ||
+  id`), one per event, same day only, refused after validation, same free-text rules, and purged
+  with the coordinates. `add_clock_note` accepts a stop in the zone when it was early or late.
+- **Staff** (existing scope rules): `TodayRowDto.stop_deviation` and `DayDetailDto.stop_deviation`;
+  Vandaag lists the person under "Aandacht nodig" with the chip and the reason, the Uren day detail
+  shows the chip and the reason. Second channel (Web Push) and exceptions: ROADMAP.
+
 ## v0.0.1: signals for missing registrations (lastenboek 6.1)
 
 Staff already saw "Nog niet gestart" and "Niet gestopt"; from when a missing start or stop is a
