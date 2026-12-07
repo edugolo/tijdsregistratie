@@ -126,18 +126,23 @@ pub fn LocationHint(location: Option<LocationHintDto>, purged: bool, days: u32) 
                 view_box: "0 0 160 160",
                 role: "img",
                 "aria-label": "{text}",
-                circle { class: "st-loc-zone", cx: "{CENTRE}", cy: "{CENTRE}", r: "{d.zone_r}" }
+                circle { class: "st-loc-edge", cx: "{CENTRE}", cy: "{CENTRE}", r: "{EDGE}",
+                    style: "fill: none; stroke: var(--st-outline-variant); stroke-width: 1; stroke-dasharray: 3 3;" }
+                circle { class: "st-loc-zone", cx: "{CENTRE}", cy: "{CENTRE}", r: "{d.zone_r}",
+                    style: "fill: var(--st-primary-container); stroke: var(--st-primary); stroke-width: 1.5;" }
+                circle { cx: "{CENTRE}", cy: "{CENTRE}", r: "2", style: "fill: var(--st-primary);" }
                 if d.halo_r > 2.0 {
-                    circle { class: "st-loc-halo", cx: "{d.x}", cy: "{d.y}", r: "{d.halo_r}" }
+                    circle { class: "st-loc-halo", cx: "{d.x}", cy: "{d.y}", r: "{d.halo_r}",
+                        style: "fill: var(--st-error); fill-opacity: 0.18; stroke: var(--st-error); stroke-width: 1;" }
                 }
-                circle { class: "st-loc-dot", cx: "{d.x}", cy: "{d.y}", r: "4" }
+                circle { class: "st-loc-dot", cx: "{d.x}", cy: "{d.y}", r: "4", style: "fill: var(--st-error);" }
                 if d.clamped {
                     g { transform: "{arrow}",
-                        polygon { class: "st-loc-arrow", points: "{arrow_points}" }
+                        polygon { class: "st-loc-arrow", points: "{arrow_points}", style: "fill: var(--st-error);" }
                     }
                 }
-                polygon { class: "st-loc-north", points: "80,2 76,10 84,10" }
-                text { class: "st-loc-north-label", x: "80", y: "21", "N" }
+                polygon { class: "st-loc-north", points: "10,2 6,10 14,10", style: "fill: var(--st-on-variant);" }
+                text { class: "st-loc-north-label", x: "10", y: "21", style: "fill: var(--st-on-variant); font-size: 11px; text-anchor: middle;", "N" }
             }
             p { class: "st-sub", "{text}" }
         }
