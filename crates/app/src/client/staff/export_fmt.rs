@@ -181,12 +181,39 @@ pub fn profile_problems(error: &ServerFnError) -> Vec<ProfileProblemDto> {
     }
 }
 
-/// The problems of a refused profile (400) as Flemish sentences.
-pub fn profile_messages(error: &ServerFnError) -> Vec<String> {
+/// One profile problem as shown to staff: a Flemish sentence, plus the parser's own technical
+/// text (multi-line, untranslated) when there is one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileMessage {
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+impl ProfileMessage {
+    pub fn plain(text: String) -> Self {
+        Self { text, detail: None }
+    }
+}
+
+/// The problems of a refused profile (400) as Flemish messages.
+pub fn profile_messages(error: &ServerFnError) -> Vec<ProfileMessage> {
     profile_problems(error)
         .iter()
-        .map(profile_problem_text)
+        .map(|problem| ProfileMessage {
+            text: profile_problem_text(problem),
+            detail: profile_problem_detail(problem).map(str::to_owned),
+        })
         .collect()
+}
+
+/// The technical text of a parse or format problem, shown apart from the sentence.
+pub fn profile_problem_detail(problem: &ProfileProblemDto) -> Option<&str> {
+    match problem {
+        ProfileProblemDto::Parse { detail } | ProfileProblemDto::Format { detail } => {
+            Some(detail.as_str())
+        }
+        _ => None,
+    }
 }
 
 /// One profile problem as a Flemish sentence.
@@ -258,11 +285,7 @@ pub fn profile_problem_text(problem: &ProfileProblemDto) -> String {
             fl!(LANGUAGE_LOADER, "profile-problem-code-column-needs-worked")
         }
         P::EmptyCodeMapping => fl!(LANGUAGE_LOADER, "profile-problem-empty-code-mapping"),
-        P::Parse { detail } => fl!(
-            LANGUAGE_LOADER,
-            "profile-problem-parse",
-            detail = detail.as_str()
-        ),
+        P::Parse { .. } => fl!(LANGUAGE_LOADER, "profile-problem-parse"),
         P::MissingCode { kind } => fl!(
             LANGUAGE_LOADER,
             "profile-problem-missing-code",
@@ -273,11 +296,7 @@ pub fn profile_problem_text(problem: &ProfileProblemDto) -> String {
             "profile-problem-unencodable",
             encoding = encoding.as_str()
         ),
-        P::Format { detail } => fl!(
-            LANGUAGE_LOADER,
-            "profile-problem-format",
-            detail = detail.as_str()
-        ),
+        P::Format { .. } => fl!(LANGUAGE_LOADER, "profile-problem-format"),
     }
 }
 
@@ -730,8 +749,10 @@ mod tests {
         assert_eq!(
             profile_messages(&error),
             [
-                "De separator moet één ASCII-teken zijn, geen aanhalingsteken en geen nieuwe regel. Nu: “ab”.",
-                "Geef het profiel een naam (name)."
+                ProfileMessage::plain(
+                    "De separator moet één ASCII-teken zijn, geen aanhalingsteken en geen nieuwe regel. Nu: “ab”.".into()
+                ),
+                ProfileMessage::plain("Geef het profiel een naam (name).".into())
             ]
         );
     }
@@ -781,8 +802,15 @@ mod tests {
             profile_problem_text(&ProfileProblemDto::Parse {
                 detail: "line 1".into()
             }),
-            "De tekst van het profiel kan niet gelezen worden. line 1"
+            "De tekst van het profiel kan niet gelezen worden."
         );
+        assert_eq!(
+            profile_problem_detail(&ProfileProblemDto::Parse {
+                detail: "line 1\n  | x".into()
+            }),
+            Some("line 1\n  | x")
+        );
+        assert_eq!(profile_problem_detail(&ProfileProblemDto::EmptyName), None);
     }
 
     fn profile_dto(key: &str, shipped: bool) -> ExportProfileDto {

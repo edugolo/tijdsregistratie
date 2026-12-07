@@ -5,8 +5,9 @@ use dioxus::prelude::*;
 use uuid::Uuid;
 
 use super::export_fmt::{
-    ProfileFileError, decode_profile_file, profile_description, profile_file_size_ok,
-    profile_messages, profile_name, profile_name_from_file_name, profile_name_from_toml,
+    ProfileFileError, ProfileMessage, decode_profile_file, profile_description,
+    profile_file_size_ok, profile_messages, profile_name, profile_name_from_file_name,
+    profile_name_from_toml,
 };
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
@@ -177,7 +178,7 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
     let mut name = use_signal(|| draft.name.clone());
     let mut toml = use_signal(|| draft.toml.clone());
     let mut name_problem = use_signal(|| false);
-    let mut problems = use_signal(Vec::<String>::new);
+    let mut problems = use_signal(Vec::<ProfileMessage>::new);
     let mut busy = use_signal(|| false);
     let mut loaded_file = use_signal(|| None::<String>);
     let mut file_problem = use_signal(|| None::<ProfileFileError>);
@@ -215,7 +216,7 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
                                 problems
                                     .set(
                                         if found.is_empty() {
-                                            vec![fl!(LANGUAGE_LOADER, "profiles-err-toml")]
+                                            vec![ProfileMessage::plain(fl!(LANGUAGE_LOADER, "profiles-err-toml"))]
                                         } else {
                                             found
                                         },
@@ -326,8 +327,13 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
                     div { class: "st-form",
                         h3 { {fl!(LANGUAGE_LOADER, "profiles-problems-title")} }
                         ul { class: "st-issues",
-                            for (index, text) in problems.read().iter().enumerate() {
-                                li { key: "{index}", "{text}" }
+                            for (index, problem) in problems.read().iter().enumerate() {
+                                li { key: "{index}",
+                                    "{problem.text}"
+                                    if let Some(detail) = &problem.detail {
+                                        pre { class: "st-issue-detail", "{detail}" }
+                                    }
+                                }
                             }
                         }
                     }

@@ -540,10 +540,10 @@ profile-problem-bad-duration-format = Kolom “{ $field }”: “{ $format }” 
 profile-problem-format-not-allowed = Kolom “{ $field }” heeft geen opmaak (format), maar je gaf “{ $format }”.
 profile-problem-code-column-needs-worked = Een kolom met het veld “code” heeft de sectie [codes] nodig, met een code bij worked.
 profile-problem-empty-code-mapping = Een code in [codes] mag niet leeg zijn.
-profile-problem-parse = De tekst van het profiel kan niet gelezen worden. { $detail }
+profile-problem-parse = De tekst van het profiel kan niet gelezen worden.
 profile-problem-missing-code = Het profiel heeft geen code voor “{ $kind }”. Vul die aan in [codes].
 profile-problem-unencodable = Een waarde past niet in de codering van het profiel ({ $encoding }).
-profile-problem-format = Een waarde kan niet opgemaakt worden. { $detail }
+profile-problem-format = Een waarde kan niet opgemaakt worden.
 profiles-help-title = Hoe werkt een profiel?
 profiles-help-format = Een profiel is een tekst in TOML. Elke regel is een instelling, bijvoorbeeld separator = ";".
 profiles-help-columns = Onder [[columns]] kies je de kolommen: een titel (header), het veld (field) en eventueel een opmaak (format).
