@@ -20,6 +20,7 @@ pub mod role;
 pub mod settings;
 pub mod setup;
 pub mod site;
+pub mod site_group;
 #[cfg(test)]
 mod tests;
 pub mod time_event;

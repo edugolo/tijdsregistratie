@@ -153,7 +153,8 @@ validated period; unvalidated days are returned too (they may still change).
 
 Scope `hours:read`. Validation status per site (at most 366 days): the active validations that
 touch the range, the `unvalidated` stretches inside it and `fully_validated`. Only validated days
-can be exported.
+can be exported. `group_name` and `group_cost_centre` are those of the group the site belongs to
+(`null` without a group, or without a cost centre for the group).
 
 ```json
 [
@@ -161,6 +162,8 @@ can be exported.
     "site_id": "3f1d6a52-6c1e-4f6e-8a3f-0b8c5d2e9a11",
     "site_name": "School A",
     "cost_centre": "A-100",
+    "group_name": "Scholengroep Voorbeeld",
+    "group_cost_centre": "G-10",
     "validated": [{ "from": "2026-03-01", "to": "2026-03-07", "validated_at": "2026-03-08T09:00:00Z" }],
     "unvalidated": [{ "from": "2026-03-08", "to": "2026-03-10" }],
     "fully_validated": false

@@ -85,6 +85,10 @@ pub enum Field {
     ContractType,
     #[serde(rename = "site_code")]
     SiteCode,
+    #[serde(rename = "group_name")]
+    GroupName,
+    #[serde(rename = "group_cost_centre")]
+    GroupCostCentre,
     #[serde(rename = "date")]
     Date,
     #[serde(rename = "start")]
@@ -121,6 +125,8 @@ impl Field {
             Field::PersonName => "person_name",
             Field::ContractType => "contract_type",
             Field::SiteCode => "site_code",
+            Field::GroupName => "group_name",
+            Field::GroupCostCentre => "group_cost_centre",
             Field::Date => "date",
             Field::Start => "start",
             Field::Stop => "stop",
@@ -140,7 +146,13 @@ impl Field {
     fn per_day_only(self) -> bool {
         matches!(
             self,
-            Field::SiteCode | Field::Date | Field::Start | Field::Stop | Field::SourceMode
+            Field::SiteCode
+                | Field::GroupName
+                | Field::GroupCostCentre
+                | Field::Date
+                | Field::Start
+                | Field::Stop
+                | Field::SourceMode
         )
     }
 }

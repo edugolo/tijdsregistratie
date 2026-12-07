@@ -582,6 +582,23 @@ pub async fn hours(
     hours_of(env, tz, people, from, to, now).await
 }
 
+/// [`hours`] for the sites of a group, limited to the caller's scope: the same people as picking
+/// each of those sites in turn.
+pub async fn hours_group(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    from: NaiveDate,
+    to: NaiveDate,
+    group_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<HoursDto> {
+    check_period(from, to, MAX_RANGE_DAYS)?;
+    let sites = super::site_groups::sites_in_scope(env, scope, group_id).await?;
+    let tz = settings::get_settings(env.pool).await?.timezone;
+    let people = person::list_people_for_sites(env.pool, env.keys, &sites).await?;
+    hours_of(env, tz, people, from, to, now).await
+}
+
 /// The overview of `people` (already scope-checked by the caller) over `[from, to]`.
 pub(super) async fn hours_of(
     env: &StaffEnv<'_>,

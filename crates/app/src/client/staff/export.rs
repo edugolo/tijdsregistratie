@@ -20,7 +20,7 @@ use super::hours_fmt::{Preset, parse_date, preset_range};
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
-use super::map::toggle_site;
+use super::map::{group_selected, toggle_group, toggle_site};
 use super::timing::{date_label, time_label, today_date};
 use crate::api::export::{
     ExportBatchDto, ExportPreviewDto, ExportProblemsDto, SupersededDto, export_file,
@@ -338,6 +338,20 @@ pub fn ExportTab(
                                         move |_| {
                                             let on = !sites.read().contains(&id);
                                             let next = toggle_site(&sites.read(), id, on);
+                                            sites.set(next);
+                                        }
+                                    },
+                                }
+                            }
+                            for group in ctx.groups.iter() {
+                                Chip {
+                                    key: "{group.id}",
+                                    label: fl!(LANGUAGE_LOADER, "group-filter-entry", name = group.name.as_str()),
+                                    active: group_selected(&sites.read(), &group.site_ids),
+                                    on_click: {
+                                        let members = group.site_ids.clone();
+                                        move |_| {
+                                            let next = toggle_group(&sites.read(), &members);
                                             sites.set(next);
                                         }
                                     },

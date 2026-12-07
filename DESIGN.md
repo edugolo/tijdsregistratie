@@ -158,6 +158,7 @@ Admin:
 |---|---|---|
 | A1 | Vestigingen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
 | A2 | Personen en rollen | assign manager to sites, make admin, deactivate |
+| A4 | Groepen | Instellingen › Vestigingen, below the list of schools: "Groepen" with a short hint, "Nieuwe groep" (Naam, "Kostenplaats (optioneel)", Opslaan, Annuleren), a list of groups (name, cost centre, the sites in it or "Nog geen vestigingen") with "Bewerken" and "Verwijderen" ("Zeker?"); a group with sites says "Maak de groep eerst leeg." instead. In the site editor a select "Groep" ("Geen groep" first). Vandaag, Uren and Export offer "Groep: {naam}" next to the schools |
 | A3 | Vrije dagen | Instellingen, after Vestigingen: list of recent and upcoming days off (date range, omschrijving, "Hele organisatie" or the school), "Vrije dag toevoegen" (Van, Tot en met, Omschrijving, Geldt voor), delete with "Zeker?"; hint that the contract does not count on such a day; Uren shows a neutral chip "Vrije dag" and contract "-", Vandaag lists nobody as "Nog niet gestart" or "Geen start", Mijn uren marks the day "vrije dag" |
 | A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count, the margin on the difference and "Opvolging" (Elke week, Om de twee weken, Elke maand; a school may override it in Vestigingen, "Zoals de organisatie" by default) |
 

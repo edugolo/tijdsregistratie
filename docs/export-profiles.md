@@ -38,10 +38,10 @@ problems are listed together.
 | `skip_zero` | bool | `false` | Drop rows whose `amount` is zero. |
 
 **Granularity.** `per_day`: rows with the same person, date, kind (and site, only when a `site_code`
-column exists) are merged: minutes are summed, start is the earliest, stop the latest. Upstream should
+column exists; and group, only when a group column exists) are merged: minutes are summed, start is the earliest, stop the latest. Upstream should
 therefore give contract minutes on one row per day only. `per_period`: after the per-day merge and
-rounding, minutes are summed per person and kind; `date`, `start`, `stop`, `site_code` and
-`source_mode` are not available (use `period_from` / `period_to`).
+rounding, minutes are summed per person and kind; `date`, `start`, `stop`, `site_code`,
+`group_name`, `group_cost_centre` and `source_mode` are not available (use `period_from` / `period_to`).
 
 ### Code mapping
 
@@ -72,6 +72,8 @@ format = "%d/%m/%Y"
 | `person_name` | name | none |
 | `contract_type` | code of the person's contract type (Instellingen > Contracttypes), empty if none | none |
 | `site_code` | site (cost centre), empty if none | none |
+| `group_name` | name of the group the site belongs to (Instellingen > Vestigingen > Groepen), empty if none | none |
+| `group_cost_centre` | cost centre of that group, empty if none | none |
 | `date` | day | strftime, default `%Y-%m-%d` |
 | `start`, `stop` | clock times, empty if missing | strftime, default `%H:%M` |
 | `break`, `worked`, `contract` | durations | duration, default `hours_decimal` |

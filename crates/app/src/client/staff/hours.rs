@@ -25,7 +25,7 @@ use super::timing::{date_label, local_ms, time_label, today_date};
 use crate::api::hours::{
     CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayHoursDto,
     EffectiveEventDto, ExportedBatchDto, PersonHoursDto, ValidationDto, correct, day_detail, hours,
-    period_status, reopen_exported_period, reopen_period, validate_period,
+    hours_group, period_status, reopen_exported_period, reopen_period, validate_period,
 };
 use crate::client::fmt::{Sign, day_label, format_deviation, format_duration, sign_of};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -172,6 +172,8 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             _ => None,
         })
     });
+    // A group of schools instead of one school; the server limits it to the caller's schools.
+    let mut group = use_signal(|| None::<Uuid>);
     // Bumped after every change so an open day panel loads the day again.
     let generation = use_signal(|| 0u32);
     let mut query = use_signal(String::new);
@@ -186,10 +188,12 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
     let loaded = use_loaded(move || {
         let range = range();
         let site = site();
+        let group = group();
         async move {
-            match range {
-                Some((from, to)) => hours(from, to, site, None).await,
-                None => Err(ServerFnError::new("range")),
+            match (range, group) {
+                (Some((from, to)), Some(group_id)) => hours_group(from, to, group_id).await,
+                (Some((from, to)), None) => hours(from, to, site, None).await,
+                (None, _) => Err(ServerFnError::new("range")),
             }
         }
     });
@@ -304,8 +308,11 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                     div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "people-filter"),
                         FilterChip {
                             label: fl!(LANGUAGE_LOADER, "people-all-sites"),
-                            active: site().is_none(),
-                            on_click: move |_| site.set(None),
+                            active: site().is_none() && group().is_none(),
+                            on_click: move |_| {
+                                site.set(None);
+                                group.set(None);
+                            },
                         }
                         for option in ctx.sites.iter() {
                             FilterChip {
@@ -314,7 +321,24 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                                 active: site() == Some(option.id),
                                 on_click: {
                                     let id = option.id;
-                                    move |_| site.set(Some(id))
+                                    move |_| {
+                                        site.set(Some(id));
+                                        group.set(None);
+                                    }
+                                },
+                            }
+                        }
+                        for option in ctx.groups.iter() {
+                            FilterChip {
+                                key: "{option.id}",
+                                label: fl!(LANGUAGE_LOADER, "group-filter-entry", name = option.name.as_str()),
+                                active: group() == Some(option.id),
+                                on_click: {
+                                    let id = option.id;
+                                    move |_| {
+                                        group.set(Some(id));
+                                        site.set(None);
+                                    }
                                 },
                             }
                         }

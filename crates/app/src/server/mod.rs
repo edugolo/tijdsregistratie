@@ -18,6 +18,7 @@ pub mod push;
 pub mod session;
 pub mod setup;
 pub mod signals;
+pub mod site_groups;
 pub mod staff;
 pub mod staff_notices;
 pub mod state;

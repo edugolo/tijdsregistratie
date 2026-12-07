@@ -1504,6 +1504,57 @@ test('7q. admin looks along as an employee: banner, no clocking, every change re
   }
 });
 
+test('7r. admin groups two schools: the group lists them, cannot be deleted while filled, and filters Uren', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await page.getByRole('button', { name: 'Nieuwe groep' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Scholengroep Noord');
+  await page.getByLabel('Kostenplaats (optioneel)').fill('SG-1');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  const group = page.locator('li.st-row').filter({ hasText: 'Scholengroep Noord' });
+  await expect(group).toContainText('Nog geen vestigingen');
+
+  // A school gets its group in its own editor.
+  for (const school of ['Basisschool Voorbeeld', 'Tweede School bis']) {
+    await page.getByRole('button', { name: `Bewerken: ${school}` }).click();
+    await page.getByLabel('Groep', { exact: true }).selectOption({ label: 'Scholengroep Noord' });
+    await page.getByRole('button', { name: 'Opslaan' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  }
+  await expect(group).toContainText('Basisschool Voorbeeld, Tweede School bis');
+
+  // A group with schools is not deleted.
+  await group.getByRole('button', { name: 'Verwijderen' }).click();
+  await expect(page.getByText('Maak de groep eerst leeg.')).toBeVisible();
+  await shot(page, '49-site-groups');
+
+  // Uren can be filtered by the group.
+  await page.goto('/beheer/uren');
+  const chip = page.getByRole('button', { name: 'Groep: Scholengroep Noord', exact: true });
+  await chip.click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'true');
+  await expect(
+    page.locator('section.st-hours-person').filter({ hasText: 'Fatima Test' }),
+  ).toBeVisible();
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT action FROM audit_log WHERE action LIKE 'site_group.%' OR action = 'site.group_changed'
+       ORDER BY at, id`,
+    );
+    expect(res.rows.map((r) => r.action)).toEqual([
+      'site_group.created',
+      'site.group_changed',
+      'site.group_changed',
+    ]);
+  } finally {
+    await db.end();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();
