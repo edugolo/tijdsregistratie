@@ -3,7 +3,8 @@ use std::io::Cursor;
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 use export::{
-    ExportError, ExportKind, ExportPeriod, ExportRow, Profile, SHIPPED_PROFILES, SourceMode, render,
+    ExportError, ExportKind, ExportPeriod, ExportRow, Field, Profile, SHIPPED_PROFILES, SourceMode,
+    render,
 };
 
 fn date(m: u32, d: u32) -> NaiveDate {
@@ -221,6 +222,41 @@ fn code_column_needs_mapping() {
 }
 
 #[test]
+fn blank_parses() {
+    let p = custom("[[columns]]\nheader = \"\"\nfield = \"blank\"\n");
+    assert_eq!(p.columns.len(), 1);
+    assert_eq!(p.columns[0].field, Field::Blank);
+}
+
+#[test]
+fn blank_with_a_format_is_rejected() {
+    let errors = invalid("[[columns]]\nheader = \"\"\nfield = \"blank\"\nformat = \"%Y\"\n");
+    assert!(
+        errors.iter().any(|e| e.contains("does not take a format")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn blank_is_allowed_per_period() {
+    let p = custom(
+        "granularity = \"per_period\"\nheader = false\nseparator = \";\"\n[[columns]]\nheader = \"\"\nfield = \"blank\"\n\
+         [[columns]]\nheader = \"k\"\nfield = \"person_key\"\n",
+    );
+    assert_eq!(text(&p, &sample()), ";1001\r\n;1002\r\n");
+}
+
+#[test]
+fn blank_columns_are_empty_in_csv() {
+    let p = custom(
+        "separator = \";\"\n[[columns]]\nheader = \"\"\nfield = \"blank\"\n\
+         [[columns]]\nheader = \"k\"\nfield = \"person_key\"\n",
+    );
+    let out = text(&p, &sample());
+    assert!(out.starts_with(";k\r\n;1001\r\n"), "{out}");
+}
+
+#[test]
 fn per_period_rejects_per_day_fields() {
     let errors =
         invalid("granularity = \"per_period\"\n[[columns]]\nheader = \"d\"\nfield = \"date\"\n");
@@ -299,10 +335,37 @@ fn contract_type_column_holds_the_code_or_nothing() {
     );
 }
 
+const CALENDAR_CSV: &str = r#"
+skip_zero = true
+[codes]
+worked = "100"
+[[columns]]
+header = "contract_no"
+field = "person_key"
+[[columns]]
+header = "date"
+field = "date"
+format = "%Y-%m-%d"
+[[columns]]
+header = "code"
+field = "code"
+[[columns]]
+header = "hours"
+field = "amount"
+format = "hours_decimal(2)"
+"#;
+
+fn calendar_csv() -> Profile {
+    Profile::from_toml(&format!(
+        "{BASE}separator = \";\"\ndecimal_separator = \",\"\n{CALENDAR_CSV}"
+    ))
+    .unwrap()
+}
+
 #[test]
-fn acerta_golden_and_checksum() {
-    let out = render(&shipped("acerta-kalender"), &sample(), &period()).unwrap();
-    let expected = "overeenkomst;datum;looncode;uren\r\n\
+fn custom_csv_golden_and_checksum() {
+    let out = render(&calendar_csv(), &sample(), &period()).unwrap();
+    let expected = "contract_no;date;code;hours\r\n\
 1001;2026-03-28;100;8,00\r\n\
 1001;2026-03-30;100;4,12\r\n\
 1002;2026-03-28;100;7,50\r\n\
@@ -312,7 +375,7 @@ fn acerta_golden_and_checksum() {
     assert_eq!(out.extension, "csv");
     assert_eq!(
         out.sha256,
-        "7c36f4350e21256074a9b4ca4d00803b0ffed3cc11a8c169458ff19e77b95981"
+        "68d418df9f0b0ffb5bc9b4b9e0705453fca4fa8b503b39a0b396562052a0fe95"
     );
 }
 
@@ -409,7 +472,7 @@ fn missing_person_key_lists_persons() {
 fn missing_absence_code_is_an_error() {
     let mut rows = sample();
     rows[0].kind = ExportKind::Absence("VAC".into());
-    let err = render(&shipped("acerta-kalender"), &rows, &period()).unwrap_err();
+    let err = render(&calendar_csv(), &rows, &period()).unwrap_err();
     assert!(matches!(err, ExportError::MissingCode { kind } if kind == "absence.VAC"));
 }
 
@@ -455,6 +518,75 @@ fn xlsx_has_typed_cells_and_is_deterministic() {
     assert_eq!(range.get_value((1, 8)), Some(&Data::Float(7.6)));
     // Empty stop on the DST day stays an empty cell.
     assert!(matches!(range.get_value((2, 5)), None | Some(Data::Empty)));
+}
+
+#[test]
+fn xlsx_fixed_position_layout_keeps_blank_columns_empty() {
+    let p = Profile::from_toml(
+        r#"
+profile_version = 1
+name = "Fixed"
+format = "xlsx"
+sheet_name = "Import"
+header = true
+granularity = "per_day"
+[codes]
+worked = "100"
+[[columns]]
+header = ""
+field = "blank"
+[[columns]]
+header = ""
+field = "blank"
+[[columns]]
+header = "key"
+field = "person_key"
+[[columns]]
+header = "name"
+field = "person_name"
+[[columns]]
+header = "date"
+field = "date"
+format = "%d/%m/%Y"
+[[columns]]
+header = "code"
+field = "code"
+[[columns]]
+header = "hours"
+field = "amount"
+format = "hours_decimal(2)"
+[[columns]]
+header = ""
+field = "blank"
+[[columns]]
+header = ""
+field = "blank"
+"#,
+    )
+    .unwrap();
+    let a = render(&p, &sample(), &period()).unwrap();
+    let b = render(&p, &sample(), &period()).unwrap();
+    assert_eq!(a.bytes, b.bytes);
+    assert_eq!(a.sha256, b.sha256);
+
+    let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(a.bytes)).unwrap();
+    let range = wb.worksheet_range("Import").unwrap();
+    // `get_value` takes absolute positions, so the empty leading columns are addressed as such.
+    let at = |r: u32, c: u32| range.get_value((r, c)).cloned().unwrap_or(Data::Empty);
+    assert_eq!(at(0, 0), Data::Empty);
+    assert_eq!(at(0, 2), Data::String("key".into()));
+    for r in 1..=4 {
+        for c in [0, 1, 7, 8] {
+            assert_eq!(at(r, c), Data::Empty, "row {r} col {c}");
+        }
+        assert!(matches!(at(r, 2), Data::String(_)));
+        assert!(matches!(at(r, 3), Data::String(_)));
+        assert!(matches!(at(r, 5), Data::String(_)));
+        assert!(matches!(at(r, 4), Data::DateTime(_)), "{:?}", at(r, 4));
+        assert!(matches!(at(r, 6), Data::Float(_)));
+    }
+    assert_eq!(at(1, 2), Data::String("1001".into()));
+    assert_eq!(at(1, 6), Data::Float(8.0));
 }
 
 // ---- spreadsheet formula injection ----
@@ -516,9 +648,9 @@ fn generic_csv_neutralises_formulas() {
 }
 
 #[test]
-fn acerta_csv_neutralises_the_contract_number() {
-    let out = text(&shipped("acerta-kalender"), &attack_rows());
-    let expected = "overeenkomst;datum;looncode;uren\r\n\
+fn custom_csv_neutralises_the_contract_number() {
+    let out = text(&calendar_csv(), &attack_rows());
+    let expected = "contract_no;date;code;hours\r\n\
 '+1;2026-03-03;100;7,50\r\n\
 1003;2026-03-04;100;7,50\r\n\
 '=cmd|' /C calc'!A0;2026-03-02;100;7,50\r\n";
