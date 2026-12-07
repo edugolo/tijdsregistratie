@@ -5,7 +5,7 @@
 
 use chrono::NaiveDate;
 use dioxus::prelude::*;
-use domain::{EventKind, ZoneStatus};
+use domain::{EventKind, StopDeviation, ZoneStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -127,6 +127,9 @@ pub struct DayDetailDto {
     pub events: Vec<RawEventDto>,
     pub corrections: Vec<CorrectionDto>,
     pub effective: Vec<EffectiveEventDto>,
+    /// The day ended with a stop outside the margin around the contract (early or late). The
+    /// employee's reason, if any, is the note of the last recorded stop in `events`.
+    pub stop_deviation: Option<StopDeviation>,
 }
 
 /// A change to one day. `event_id` is a key from `DayDetailDto::effective`.

@@ -5,6 +5,7 @@
 //! milliseconds (the web target has no chrono). The logic lives in `crate::server::staff`.
 
 use dioxus::prelude::*;
+use domain::StopDeviation;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -62,8 +63,10 @@ pub struct TodayRowDto {
     pub id: Uuid,
     pub name: String,
     pub today: TodayStatusDto,
-    /// The employee's own explanation of a start outside the zone.
+    /// The employee's own explanation of a start outside the zone, or of an early or late stop.
     pub note: Option<String>,
+    /// The day was stopped outside the margin around the contract (the stop that `note` explains).
+    pub stop_deviation: Option<StopDeviation>,
 }
 
 /// Counters and lists of the "Vandaag" page.
@@ -75,7 +78,8 @@ pub struct TodayOverviewDto {
     pub not_stopped: u32,
     /// People with a signal (not stopped or no start) in this overview.
     pub signals: u32,
-    /// Not stopped, out of the zone, then not started; each group sorted by name.
+    /// Not stopped, out of the zone, not started, then stopped early or late; each group sorted by
+    /// name.
     pub attention: Vec<TodayRowDto>,
     pub working_rows: Vec<TodayRowDto>,
 }

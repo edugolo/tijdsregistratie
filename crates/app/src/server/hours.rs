@@ -12,9 +12,9 @@ use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
-    SignalOverrides, SignalSettings, ZoneStatus, apply_corrections, contract_minutes_on,
-    correction_history, free_text, margined_deviation, missing_signal, single_line_allowed,
-    summarize_day,
+    SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
+    contract_minutes_on, correction_history, free_text, margined_deviation, missing_signal,
+    single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
@@ -29,7 +29,7 @@ use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
 
 use super::clock::today_bounds;
-use super::signals::{self, rule_site};
+use super::signals::{self, StopContext, rule_site, stop_deviation_of};
 use super::staff::{self, StaffEnv};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
@@ -287,10 +287,7 @@ fn break_rule(site: Option<&Site>) -> BreakRule {
             minutes: 0,
             applies_after_minutes: 0,
         },
-        |s| BreakRule {
-            minutes: u32::try_from(s.break_minutes).unwrap_or(0),
-            applies_after_minutes: u32::try_from(s.break_after_minutes).unwrap_or(0),
-        },
+        Site::break_rule,
     )
 }
 
@@ -802,6 +799,35 @@ async fn load_day(
     })
 }
 
+/// The early or late stop that ends the day of `data`, decided like the one on the employee's stop
+/// screen and the "Vandaag" page.
+async fn day_stop_deviation(
+    env: &StaffEnv<'_>,
+    person_id: Uuid,
+    person_sites: &[Uuid],
+    date: NaiveDate,
+    data: &DayData,
+) -> Result<Option<StopDeviation>> {
+    let rules = site::break_rules(env.pool).await?;
+    let overrides = site::signal_overrides(env.pool).await?;
+    let organisation = settings::get_settings(env.pool).await?.signals;
+    let contract_minutes = contract::schedules(env.pool, &[person_id])
+        .await?
+        .get(&person_id)
+        .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    Ok(stop_deviation_of(
+        &data.raw,
+        &data.effective,
+        person_sites,
+        &StopContext {
+            rules: &rules,
+            overrides: &overrides,
+            organisation: &organisation,
+        },
+        contract_minutes,
+    ))
+}
+
 async fn detail(
     conn: &mut PgConnection,
     env: &StaffEnv<'_>,
@@ -847,7 +873,9 @@ async fn detail(
     }
     let event_ids: Vec<Uuid> = data.raw.iter().map(|e| e.id).collect();
     let mut notes = clock_note::notes_for_events(&mut *conn, env.keys, &event_ids).await?;
+    let stop_deviation = day_stop_deviation(env, person_id, sites, date, &data).await?;
     Ok(DayDetailDto {
+        stop_deviation,
         person_id,
         name,
         date,
@@ -1832,6 +1860,35 @@ mod tests {
             p.days[0].deviation_minutes,
             p.deviation_minutes,
         )
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_day_detail_names_an_early_stop_outside_the_margin_with_the_reason(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        let stop: Uuid =
+            sqlx::query_scalar("SELECT id FROM time_event WHERE person_id = $1 AND kind = 'stop'")
+                .bind(s.emp_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        clock_note::add(&pool, &k.0, stop, s.emp_a, "dokter")
+            .await
+            .unwrap();
+        // No margin: one minute short counts.
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
+        let reason = det.events.iter().find(|ev| ev.id == stop).unwrap();
+        assert_eq!(reason.note.as_deref(), Some("dokter"));
+        // Within the margin of the school: no signal.
+        set_org_margin(&pool, 1).await;
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, None);
+        // A manager of another school cannot open the day at all.
+        assert!(day_detail(&e, &s.mgr_b, s.emp_a, d(2)).await.is_err());
     }
 
     #[sqlx::test(migrations = "../../migrations")]

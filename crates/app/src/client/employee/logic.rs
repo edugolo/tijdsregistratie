@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Timelike, Utc};
 use dioxus::prelude::ServerFnError;
-use domain::{EventKind, ZoneStatus};
+use domain::{EventKind, StopDeviation, ZoneStatus};
 use uuid::Uuid;
 
 use super::env::PasskeyError;
@@ -234,9 +234,11 @@ pub fn card_after_read(unread: &[Uuid], read: Uuid) -> Option<Uuid> {
 pub enum Aftermath {
     /// Back to the home screen, which now shows the new state.
     Ready,
-    /// The warning screen (E6), then `after_zone_ok`.
+    /// The warning screen (E6) for a registration outside the zone, for a stop that was early or
+    /// late, or both on one screen; then `after_zone_ok`.
     Zone {
-        notice: ZoneNotice,
+        notice: Option<ZoneNotice>,
+        deviation: Option<StopDeviation>,
         kind: EventKind,
         at: DateTime<Utc>,
     },
@@ -244,10 +246,21 @@ pub enum Aftermath {
     Summary { stopped: DateTime<Utc> },
 }
 
-pub fn after_accepted(kind: EventKind, zone: ZoneStatus, at: DateTime<Utc>) -> Aftermath {
-    match zone_notice(zone) {
-        Some(notice) => Aftermath::Zone { notice, kind, at },
-        None => after_zone_ok(kind, at),
+pub fn after_accepted(
+    kind: EventKind,
+    zone: ZoneStatus,
+    deviation: Option<StopDeviation>,
+    at: DateTime<Utc>,
+) -> Aftermath {
+    let notice = zone_notice(zone);
+    if notice.is_none() && deviation.is_none() {
+        return after_zone_ok(kind, at);
+    }
+    Aftermath::Zone {
+        notice,
+        deviation,
+        kind,
+        at,
     }
 }
 
@@ -509,7 +522,7 @@ mod tests {
     #[test]
     fn accepted_in_zone_start_returns_home() {
         assert_eq!(
-            after_accepted(EventKind::Start, ZoneStatus::InZone, at(7, 42)),
+            after_accepted(EventKind::Start, ZoneStatus::InZone, None, at(7, 42)),
             Aftermath::Ready
         );
     }
@@ -517,7 +530,7 @@ mod tests {
     #[test]
     fn accepted_in_zone_stop_shows_summary() {
         assert_eq!(
-            after_accepted(EventKind::Stop, ZoneStatus::InZone, at(15, 30)),
+            after_accepted(EventKind::Stop, ZoneStatus::InZone, None, at(15, 30)),
             Aftermath::Summary {
                 stopped: at(15, 30)
             }
@@ -527,9 +540,10 @@ mod tests {
     #[test]
     fn out_of_zone_shows_warning_first() {
         assert_eq!(
-            after_accepted(EventKind::Start, ZoneStatus::OutOfZone, at(7, 42)),
+            after_accepted(EventKind::Start, ZoneStatus::OutOfZone, None, at(7, 42)),
             Aftermath::Zone {
-                notice: ZoneNotice::OutOfZone,
+                notice: Some(ZoneNotice::OutOfZone),
+                deviation: None,
                 kind: EventKind::Start,
                 at: at(7, 42)
             }
@@ -541,6 +555,42 @@ mod tests {
             }
         );
         assert_eq!(after_zone_ok(EventKind::Start, at(7, 42)), Aftermath::Ready);
+    }
+
+    #[test]
+    fn an_early_stop_in_the_zone_shows_the_reason_screen() {
+        assert_eq!(
+            after_accepted(
+                EventKind::Stop,
+                ZoneStatus::InZone,
+                Some(StopDeviation::Early(25)),
+                at(15, 5)
+            ),
+            Aftermath::Zone {
+                notice: None,
+                deviation: Some(StopDeviation::Early(25)),
+                kind: EventKind::Stop,
+                at: at(15, 5)
+            }
+        );
+    }
+
+    #[test]
+    fn an_early_stop_outside_the_zone_shows_one_combined_screen() {
+        assert_eq!(
+            after_accepted(
+                EventKind::Stop,
+                ZoneStatus::OutOfZone,
+                Some(StopDeviation::Late(40)),
+                at(17, 0)
+            ),
+            Aftermath::Zone {
+                notice: Some(ZoneNotice::OutOfZone),
+                deviation: Some(StopDeviation::Late(40)),
+                kind: EventKind::Stop,
+                at: at(17, 0)
+            }
+        );
     }
 
     #[test]

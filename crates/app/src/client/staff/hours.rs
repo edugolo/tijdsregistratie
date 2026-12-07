@@ -13,7 +13,7 @@ use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
     Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, exported_batches, is_same_time,
     join_unique, open_issues, parse_clock, parse_date, preset_range, range_is_valid, reason_error,
-    validation_range,
+    stop_chip, validation_range,
 };
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
@@ -981,6 +981,28 @@ fn DayBody(
                             on_ask: move |_| on_ask_reopen.call(true),
                             on_cancel: move |_| on_ask_reopen.call(false),
                             on_confirm: move |_| on_reopen.call(()),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(deviation) = day.stop_deviation {
+            {
+                let (tone, icon, label) = stop_chip(deviation);
+                let reason = day
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == EventKind::Stop)
+                    .and_then(|e| e.note.clone());
+                rsx! {
+                    div { class: "st-event",
+                        span { class: "st-chip {tone}",
+                            Icon { kind: icon, size: 14 }
+                            "{label}"
+                        }
+                        if let Some(reason) = reason {
+                            FreeText { class: "st-reason", label: note_label(), text: reason }
                         }
                     }
                 }

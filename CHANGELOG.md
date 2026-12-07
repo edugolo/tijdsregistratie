@@ -9,6 +9,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Reason for an early or late stop: when an employee with contract time stops outside the margin
+  on the daily difference (worked time so far, breaks deducted, against that weekday's contract),
+  the stop is recorded as usual and the screen says "Je stopt 25 min vroeger dan je contract" (or
+  later) with an optional "Waarom? Dat hoeft niet." field. The reason is stored like a clock note
+  (encrypted, same day only, not after validation, purged with the coordinates); one note per
+  event, so an early stop outside the zone shows one combined screen. Managers in scope see a chip
+  ("25 min vroeger gestopt") and the reason on Vandaag and in the day detail of Uren. No new
+  migration.
 - Margin on the daily difference: the organisation sets a tolerance in minutes (0 to 60, default
   0) under Instellingen, Organisatie, and a school may override it ("Zoals de organisatie" when
   empty). A day that deviates from the contract by that many minutes or fewer counts as on time in

@@ -9,8 +9,8 @@ use chrono_tz::Tz;
 use crypto::{BlindIndexKey, DataKeys};
 use dioxus::prelude::ServerFnError;
 use domain::{
-    BreakRule, EffectiveEvent, Event, EventKind, MissingSignal, ZoneStatus, apply_corrections,
-    contract_minutes_on, missing_signal, summarize_day,
+    BreakRule, EffectiveEvent, Event, EventKind, MissingSignal, StopDeviation, ZoneStatus,
+    apply_corrections, contract_minutes_on, missing_signal, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::correction::CorrectionRow;
@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::AppState;
 use super::session::Reauth;
+use super::signals::StopContext;
 use super::{hours, signals};
 use crate::api::staff::{
     DeviceDto, EnrollStateDto, EnrollmentDto, PersonRowDto, RoleDto, RoleRowDto, SiteFormDto,
@@ -169,12 +170,14 @@ async fn keep_one_working_admin(conn: &mut PgConnection, person_id: Uuid) -> Res
     Ok(())
 }
 
-/// One person's status of today, with the recorded start outside the zone that an employee's
-/// note explains, if any.
+/// One person's status of today, with the recorded event that an employee's note explains, if
+/// any: a start outside the zone, or the stop that was early or late (`stop`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DayStatus {
     pub today: TodayStatusDto,
     pub flagged: Option<Uuid>,
+    /// The day is stopped outside the margin around the contract; filled in by [`day_statuses`].
+    pub stop: Option<StopDeviation>,
 }
 
 /// Status from the latest effective event of a day (one person). `zones` holds the zone status of
@@ -192,6 +195,7 @@ pub fn day_status(
         return DayStatus {
             today: TodayStatusDto::NotStarted,
             flagged: None,
+            stop: None,
         };
     };
     let time = signals::clock(latest.event.at, tz);
@@ -204,7 +208,11 @@ pub fn day_status(
         },
     };
     let flagged = matches!(today, TodayStatusDto::OutOfZone(_)).then_some(latest.key);
-    DayStatus { today, flagged }
+    DayStatus {
+        today,
+        flagged,
+        stop: None,
+    }
 }
 
 /// `MissingStop` for a day that is over with a start still open at `open_since`; `since` is like
@@ -520,6 +528,7 @@ async fn day_statuses(
     let overrides = site::signal_overrides(env.pool).await?;
     let employee_sites = hours::employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let rules = site::break_rules(env.pool).await?;
     let created = person::created_at(env.pool, ids).await?;
     let local = now.with_timezone(&tz);
     let (today, local_time) = (local.date_naive(), local.time());
@@ -644,7 +653,32 @@ async fn day_statuses(
                 },
                 (plain, None) => plain,
             };
-            DayStatus { today, flagged }
+            // The stop that explains itself: the day ended with it and it left the day outside the
+            // margin; its note is the reason.
+            let stop = matches!(today, TodayStatusDto::Stopped(_))
+                .then(|| {
+                    signals::stop_deviation_of(
+                        &t.mine,
+                        &t.effective,
+                        t.own_sites,
+                        &StopContext {
+                            rules: &rules,
+                            overrides: &overrides,
+                            organisation: &settings.signals,
+                        },
+                        contract_minutes,
+                    )
+                })
+                .flatten();
+            let flagged = match stop {
+                Some(_) => t.effective.last().map(|e| e.key),
+                None => flagged,
+            };
+            DayStatus {
+                today,
+                flagged,
+                stop,
+            }
         })
         .collect())
 }
@@ -689,7 +723,7 @@ pub async fn today_overview(
     let flagged: Vec<Uuid> = statuses.iter().filter_map(|s| s.flagged).collect();
     let mut notes = clock_note::notes_for_events(env.pool, env.keys, &flagged).await?;
     let mut overview = TodayOverviewDto::default();
-    let mut attention = [Vec::new(), Vec::new(), Vec::new()];
+    let mut attention = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (p, status) in people.iter().zip(statuses) {
         overview.signals += u32::from(is_signal(&status.today));
         let row = TodayRowDto {
@@ -697,13 +731,18 @@ pub async fn today_overview(
             name: p.display_name.clone(),
             today: status.today.clone(),
             note: status.flagged.and_then(|id| notes.remove(&id)),
+            stop_deviation: status.stop,
         };
         match status.today {
             TodayStatusDto::Started(_) => {
                 overview.working += 1;
                 overview.working_rows.push(row);
             }
-            TodayStatusDto::Stopped(_) => {}
+            TodayStatusDto::Stopped(_) => {
+                if row.stop_deviation.is_some() {
+                    attention[3].push(row);
+                }
+            }
             TodayStatusDto::MissingStop { .. } => {
                 overview.not_stopped += 1;
                 attention[0].push(row);
@@ -1808,6 +1847,86 @@ mod tests {
             .unwrap();
         let bob = o.working_rows.iter().find(|r| r.id == s.emp_b).unwrap();
         assert_eq!(bob.note, None);
+    }
+
+    async fn insert_event(
+        pool: &PgPool,
+        person: Uuid,
+        site: Uuid,
+        kind: &str,
+        at: DateTime<Utc>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO time_event (id, person_id, kind, server_ts, zone_status, site_id) \
+             VALUES ($1, $2, $3, $4, 'in_zone', $5)",
+        )
+        .bind(id)
+        .bind(person)
+        .bind(kind)
+        .bind(at)
+        .bind(site)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// A day started at 07:30 UTC and stopped at `stop`; returns the id of the stop.
+    async fn stopped_day(pool: &PgPool, person: Uuid, site: Uuid, stop: (u32, u32)) -> Uuid {
+        insert_event(pool, person, site, "start", ts(7, 30)).await;
+        insert_event(pool, person, site, "stop", ts(stop.0, stop.1)).await
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn today_overview_lists_an_early_stop_with_its_reason_for_the_managers_in_scope(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let mut conn = pool.acquire().await.unwrap();
+        for person in [s.emp_a, s.emp_b] {
+            contract::set_schedule(&mut conn, person, &[480; 7])
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        settings::update_signals(
+            &pool,
+            &SignalSettings {
+                difference_margin_minutes: 5,
+                ..SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+        let now = ts(20, 0);
+        // 07:30-15:35 less the 30 minute break is 455 against 480: 25 minutes early. The other
+        // school stops within the margin.
+        let early = stopped_day(&pool, s.emp_a, s.site_a, (15, 35)).await;
+        stopped_day(&pool, s.emp_b, s.site_b, (15, 57)).await;
+        store::repo::clock_note::add(&pool, &k.0, early, s.emp_a, "dokter")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.mgr_a, None, now).await.unwrap();
+        assert_eq!(o.attention.len(), 1);
+        let row = &o.attention[0];
+        assert_eq!(row.id, s.emp_a);
+        assert_eq!(row.stop_deviation, Some(StopDeviation::Early(25)));
+        assert_eq!(row.note.as_deref(), Some("dokter"));
+        // The admin sees the early stop only: the one within the margin gives no signal.
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(
+            o.attention.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![s.emp_a]
+        );
+        // The manager of school A may not ask for school B.
+        assert!(
+            today_overview(&e, &s.mgr_a, Some(s.site_b), now)
+                .await
+                .is_err()
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

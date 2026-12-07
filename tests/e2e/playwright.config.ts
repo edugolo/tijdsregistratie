@@ -22,7 +22,8 @@ export default defineConfig({
     timezoneId: 'Europe/Brussels',
     launchOptions: {
       executablePath,
-      args: ['--no-sandbox', '--disable-gpu'],
+      // Chrome formats <input type=time> by its UI language, not by the context locale.
+      args: ['--no-sandbox', '--disable-gpu', '--lang=nl-BE'],
     },
   },
 });

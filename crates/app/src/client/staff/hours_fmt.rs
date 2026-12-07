@@ -5,12 +5,27 @@
 use chrono::{Datelike, Duration, NaiveDate};
 use dioxus::prelude::ServerFnError;
 
+use super::icons::IconKind;
 use crate::api::hours::{ExportedBatchDto, PersonHoursDto};
 use crate::client::fmt::monday_of;
+use crate::client::i18n::{LANGUAGE_LOADER, format_duration};
+use domain::StopDeviation;
+use i18n_embed_fl::fl;
 
 /// Longest range the overview shows, in days (the server refuses more).
 pub const MAX_RANGE_DAYS: i64 = 62;
 const MAX_CONTRACT_MINUTES: u32 = 1440;
+
+/// Chip modifier class, icon and label of an early or late stop ("25 min vroeger gestopt"), on
+/// "Vandaag" and in the day detail. Never colour only.
+pub fn stop_chip(deviation: StopDeviation) -> (&'static str, IconKind, String) {
+    let duration = format_duration(deviation.minutes());
+    let label = match deviation {
+        StopDeviation::Early(_) => fl!(LANGUAGE_LOADER, "chip-stopped-early", duration = duration),
+        StopDeviation::Late(_) => fl!(LANGUAGE_LOADER, "chip-stopped-late", duration = duration),
+    };
+    ("st-chip-warn", IconKind::Stop, label)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Preset {
@@ -500,5 +515,14 @@ mod tests {
             .to_vec();
         assert_eq!(join_unique(labels), "di 3 mrt, wo 4 mrt");
         assert_eq!(join_unique(Vec::new()), "");
+    }
+
+    #[test]
+    fn the_stop_chip_says_how_early_or_late_in_one_label() {
+        assert_eq!(
+            stop_chip(StopDeviation::Early(25)).2,
+            "25 min vroeger gestopt"
+        );
+        assert_eq!(stop_chip(StopDeviation::Late(65)).2, "1 u 05 later gestopt");
     }
 }

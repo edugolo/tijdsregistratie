@@ -635,6 +635,19 @@ clock-note-save = Uitleg bewaren
 clock-note-saved = Je uitleg is bewaard.
 clock-note-failed = Bewaren lukte niet. Probeer het opnieuw.
 
+# --- early or late stop ---
+stop-dev-early-title = Je stopt { $duration } vroeger dan je contract
+stop-dev-late-title = Je stopt { $duration } later dan je contract
+stop-dev-early-line = Je stopt { $duration } vroeger dan je contract.
+stop-dev-late-line = Je stopt { $duration } later dan je contract.
+stop-dev-manager = Je verantwoordelijke ziet dit.
+stop-dev-reason-label = Waarom? Dat hoeft niet.
+stop-dev-reason-placeholder = Bv. dokter, oudercontact
+stop-dev-reason-save = Reden bewaren
+stop-dev-reason-saved = Je reden is bewaard.
+chip-stopped-early = { $duration } vroeger gestopt
+chip-stopped-late = { $duration } later gestopt
+
 # --- enrollment code ---
 enroll-code-label = Geen camera? Typ deze code:
 enroll-code-hint = Ga op het toestel dat je wil koppelen naar { $address } en typ daar de code.

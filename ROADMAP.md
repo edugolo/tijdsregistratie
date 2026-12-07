@@ -29,11 +29,10 @@ sensible defaults.
   triggers on `time_event`); a correction is a new row with a reason. The Uren day detail only says
   "tijd aangepast naar 08:00": it should say "08:12 aangepast naar 08:00", with the original visible
   next to the effective time and in the correction report. Small; may move into the core work.
-- **Reason for an early or late stop.** Outside the difference margin (shipped, see the changelog)
-  the employee gives a reason; the manager
-  is told ("X left earlier/later, reason Y") in the app and through a second channel. Week and month
-  totals must add up, and the manager can steer. Exceptions (school holidays, open days, individual
-  agreements) are still to design.
+- **Early or late stop: second channel and exceptions.** The reason and the in-app notice are
+  shipped (see the changelog). Still to do: tell the manager through a second channel (Web Push for
+  installed PWAs, see "Forgot to stop") and design exceptions (school holidays, open days,
+  individual agreements) so they do not count as early or late.
 - **Forgot to stop.** Notify the employee (and later the manager) when a day runs past the contract
   minutes (`work_schedule`) plus the margin. Web Push works for installed PWAs (Android; iOS 16.4+
   only when installed), otherwise e-mail.

@@ -4,6 +4,7 @@ use dioxus::prelude::*;
 use uuid::Uuid;
 
 use super::free_text::{FreeText, note_label};
+use super::hours_fmt::stop_chip;
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
@@ -167,7 +168,10 @@ fn Stat(value: u32, label: String, tone: &'static str) -> Element {
 
 #[component]
 fn TodayRow(row: TodayRowDto, attention: bool) -> Element {
-    let (class, icon, mut label) = status_chip(&row.today);
+    let (class, icon, mut label) = match row.stop_deviation {
+        Some(deviation) => stop_chip(deviation),
+        None => status_chip(&row.today),
+    };
     let since = started_at(&row.today).map(|time| fl!(LANGUAGE_LOADER, "today-since", time = time));
     if since.is_some() {
         // The time is already in "sinds 07:42" below the name.

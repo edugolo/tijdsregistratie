@@ -128,6 +128,7 @@ Employee (mobile first):
 | E4 | Startscherm | greeting, site chip, START, optional install hint, unread messages as notice cards with "Gelezen" |
 | E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
 | E6 | Niet op de vestiging | warning after an out-of-zone registration; never blocks |
+| E6b | Je stopt … vroeger/later dan je contract | after a stop outside the difference margin; "Je verantwoordelijke ziet dit.", optional "Waarom? Dat hoeft niet." field with "Reden bewaren", "OK"; combined with E6 when the stop was also outside the zone; never blocks |
 | E7 | Gestopt | day summary, unread messages; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
 | E9 | Mijn uren | own hours of this week and the three before, one week at a time; quiet link at the bottom of E4 and E7 |
