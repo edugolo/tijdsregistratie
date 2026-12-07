@@ -2054,12 +2054,15 @@ mod tests {
         let now = ts(20, 0);
         // 455 worked against 480: 25 minutes early.
         stopped_day(&pool, s.emp_a, s.site_a, (15, 35)).await;
+        // Only Eva's stop matters here; the other employee has not started and is listed too.
+        let deviation = |o: &TodayOverviewDto| {
+            o.attention
+                .iter()
+                .find(|r| r.id == s.emp_a)
+                .map(|r| r.stop_deviation)
+        };
         let o = today_overview(&e, &s.admin, None, now).await.unwrap();
-        assert_eq!(o.attention.len(), 1);
-        assert_eq!(
-            o.attention[0].stop_deviation,
-            Some(StopDeviation::Early(25))
-        );
+        assert_eq!(deviation(&o), Some(Some(StopDeviation::Early(25))));
         // The first event was recorded at school A: a day off of school B changes nothing, one
         // of school A removes the signal.
         let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
@@ -2067,12 +2070,12 @@ mod tests {
             .await
             .unwrap();
         let o = today_overview(&e, &s.admin, None, now).await.unwrap();
-        assert_eq!(o.attention.len(), 1);
+        assert_eq!(deviation(&o), Some(Some(StopDeviation::Early(25))));
         days_off::create(&e, &s.admin, Some(s.site_a), today, today, "Studiedag")
             .await
             .unwrap();
         let o = today_overview(&e, &s.admin, None, now).await.unwrap();
-        assert!(o.attention.is_empty());
+        assert_eq!(deviation(&o), None);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
