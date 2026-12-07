@@ -18,7 +18,7 @@ pub enum SourceMode {
 /// One person, one day, one kind (and site). The neutral input of every profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportRow {
-    /// Payroll / contract number (e.g. the Acerta overeenkomstnummer). Must not be empty.
+    /// Payroll / contract number (the number the payroll provider knows the employee by). Must not be empty.
     pub person_key: String,
     pub person_name: String,
     /// Code of the person's contract type; empty without one.

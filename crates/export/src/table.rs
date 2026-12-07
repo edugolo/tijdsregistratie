@@ -223,6 +223,7 @@ fn cell_for(
         Field::PeriodFrom => date(period.from),
         Field::PeriodTo => date(period.to),
         Field::Organisation => Cell::Text(period.organisation.clone()),
+        Field::Blank => Cell::Empty,
     })
 }
 

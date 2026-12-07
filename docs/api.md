@@ -170,7 +170,7 @@ can be exported.
 ### `GET /api/v1/exports/{profile}?from=&to=&site=&basis=`
 
 Scope `export:read`. Downloads the payroll export as a file (`Content-Disposition: attachment`).
-`profile` is a shipped profile id (`generic-csv`, `generic-xlsx`, `acerta-kalender`) or the uuid of
+`profile` is a shipped profile id (`generic-csv`, `generic-xlsx`) or the uuid of
 an active custom profile (see `docs/export-profiles.md`). `site` limits to one site (default: every
 site with employees that the key may see); `basis` (`registered` or `contract`) overrides the
 profile's time basis. At most 366 days and 200 000 rows.

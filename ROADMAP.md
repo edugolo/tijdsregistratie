@@ -17,12 +17,6 @@ priority. Details of what shipped live in `docs/plan.md`.
 
 ## Planned
 
-### Acerta payroll profile
-
-The shipped `acerta-kalender` profile is an inferred layout with a placeholder looncode. Needed from
-Acerta or payroll: the import definition (separator, column order, date format) and the employer's
-looncodes for presence and absences. Then add a custom profile through the app's profile screen.
-
 ### Map of the registration location
 
 Show staff where a flagged registration happened, while the coordinates still exist (31 days).

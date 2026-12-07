@@ -95,7 +95,7 @@ pub async fn export(
 
 /// Download a payroll export.
 ///
-/// `profile` is the id of a shipped profile (`generic-csv`, `generic-xlsx`, `acerta-kalender`) or
+/// `profile` is the id of a shipped profile (`generic-csv`, `generic-xlsx`) or
 /// the uuid of an active custom profile. Only days before today (organisation time zone) are
 /// exported: later days are left out, and a period that ends today or later is cut off at
 /// yesterday (the batch records the cut period). Days must be in a validated period of the site

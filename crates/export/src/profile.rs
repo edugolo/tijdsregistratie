@@ -108,6 +108,9 @@ pub enum Field {
     PeriodTo,
     #[serde(rename = "organisation")]
     Organisation,
+    /// Always empty; keeps a column position for fixed-position layouts.
+    #[serde(rename = "blank")]
+    Blank,
 }
 
 impl Field {
@@ -129,6 +132,7 @@ impl Field {
             Field::PeriodFrom => "period_from",
             Field::PeriodTo => "period_to",
             Field::Organisation => "organisation",
+            Field::Blank => "blank",
         }
     }
 

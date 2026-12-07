@@ -80,6 +80,7 @@ format = "%d/%m/%Y"
 | `source_mode` | `registered` or `contract` | none |
 | `period_from`, `period_to` | export period | strftime |
 | `organisation` | organisation name | none |
+| `blank` | always empty; for fixed-position layouts | none |
 
 Duration formats: `minutes` (integer), `hours_decimal` (2 decimals), `hours_decimal(n)` with n 0..6
 (half-up rounding), `hh:mm`. In XLSX, dates are real date cells (the strftime pattern is translated to an
@@ -131,7 +132,6 @@ People are never silently dropped.
 
 - `generic-csv`: all fields, one row per person per day, `;`, decimal comma, UTF-8.
 - `generic-xlsx`: the same as one typed Excel sheet.
-- `acerta-kalender`: see below.
 
 The shipped profiles have no `contract_type` column: their layout stays as it is, so files made
 earlier keep verifying. To hand the contract type code to your payroll software, copy a profile and
@@ -139,26 +139,14 @@ add a column with `field = "contract_type"`. The cell holds the code (also of a 
 deactivated after it was assigned) or stays empty. Like the payroll number, it is the person's current
 type at export time, so changing someone's type makes older batches fail `export_verify`.
 
-## Acerta
+## Payroll provider layouts
 
-Acerta Connect imports through configurable import definitions; the exact layout is not public (see
-`docs/export-acerta.md`). `acerta-kalender` is an **inferred** layout:
-`overeenkomst;datum;looncode;uren`, one row per employee per day per looncode, decimal comma, ISO date,
-UTF-8. The person key must hold the Acerta overeenkomstnummer. The looncode `100` is a placeholder
-(marked TODO in the file).
-
-Knobs to change once Acerta's import definition is known: `separator`, `encoding` (maybe
-`windows-1252`) and `bom`, `header`, `decimal_separator`, the `date` format (`%d/%m/%Y` is the likely
-alternative), column order and headers, `[codes]` for presence and absence looncodes, `rounding`,
-`skip_zero`, and `format = "xlsx"` if Excel is preferred.
-
-What to ask Acerta:
-
-1. The technical specification of the calendar import and a sample import definition (text or Excel).
-2. Whether a standard definition exists or one is set up per customer.
-3. The looncodes for presence and each absence type used by this employer.
-4. Whether begin/end times are accepted or only date + looncode + hours.
-5. Access to the REST API for prestaties, if available.
+A payroll provider's import layout is not shipped: an admin defines it as a custom profile (copy a
+shipped profile, edit the TOML). For fixed-position layouts, use `blank` for the columns that must
+stay empty (`header = ""` gives an empty header cell). The knobs: `format` (CSV or XLSX), `sheet_name`,
+`separator`, `encoding` and `bom`, `header`, `decimal_separator`, the `date` format, decimal hours
+(`hours_decimal(n)`), column order and headers, `[codes]` for presence and absence codes, `rounding`
+and `skip_zero`.
 
 ## Custom profiles and batches in the app
 

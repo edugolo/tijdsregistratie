@@ -1512,13 +1512,17 @@ mod tests {
             basis: Some(TimeBasisDto::Contract),
             ..sel(&sites)
         };
-        let out = file(&e, &s.hr, "acerta-kalender", &contract, now())
+        let out = file(&e, &s.hr, "generic-csv", &contract, now())
             .await
             .unwrap();
         let text = decode(&out);
-        // Contract hours of Eva on Monday (456 min); Bob has no contract (skip_zero).
-        assert!(text.contains("P001;2026-03-02;100;7,60"), "{text}");
-        assert!(!text.contains("P002"), "{text}");
+        // Contract hours of Eva on Monday (456 min).
+        assert!(
+            text.lines().any(|l| l.starts_with("P001;")
+                && l.contains(";2026-03-02;")
+                && l.contains(";7,60;WORK")),
+            "{text}"
+        );
         let batch = export_batch::get(&pool, out.batch_id)
             .await
             .unwrap()
