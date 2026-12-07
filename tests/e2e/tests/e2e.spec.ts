@@ -1140,6 +1140,62 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
   }
 });
 
+/** Adds a manager of one school through the "Persoon toevoegen" form. */
+async function addManager(page: Page, fullName: string, school: string) {
+  await openPeople(page);
+  await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill(fullName);
+  await page.getByLabel('Vestiging', { exact: true }).selectOption({ label: school });
+  await page.locator('label.st-seg', { hasText: 'Verantwoordelijke' }).click();
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await expect(row(page, fullName)).toContainText('Verantwoordelijke');
+}
+
+test('7k. a manager can manage several schools and a school can have several managers', async () => {
+  const { page } = admin;
+  const first = 'Basisschool Voorbeeld';
+  const second = 'Tweede School bis';
+  const third = 'Derde School';
+  await addManager(page, 'Mira Meester', first);
+  await addManager(page, 'Marc Meester', first);
+
+  // Mira also manages the second school: the school is added with her role, nothing is replaced.
+  await row(page, 'Mira Meester').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await panel.getByRole('button', { name: second, exact: true }).click();
+  await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(panel.getByRole('button', { name: third, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(panel.getByRole('radio', { name: 'Verantwoordelijke' })).toBeChecked();
+  await shot(page, '37-admin-manager-of-two-schools');
+
+  // The filter on a school lists the managers of that school: both on the shared school, only Mira
+  // on the second, nobody on the third.
+  await openPeople(page);
+  const filter = page.getByRole('group', { name: 'Filter op vestiging' });
+  await filter.getByRole('button', { name: first, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toBeVisible();
+  await expect(row(page, 'Marc Meester')).toBeVisible();
+  await shot(page, '38-admin-two-managers-of-one-school');
+  await filter.getByRole('button', { name: second, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toBeVisible();
+  await expect(row(page, 'Marc Meester')).toHaveCount(0);
+  await filter.getByRole('button', { name: third, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toHaveCount(0);
+  await expect(row(page, 'Marc Meester')).toHaveCount(0);
+
+  // Taking the second school away leaves her the first, still as manager.
+  await filter.getByRole('button', { name: 'Alle vestigingen', exact: true }).click();
+  await row(page, 'Mira Meester').getByRole('button').click();
+  await panel.getByRole('button', { name: second, exact: true }).click();
+  await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(row(page, 'Mira Meester')).toContainText('Verantwoordelijke');
+  await filter.getByRole('button', { name: second, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toHaveCount(0);
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

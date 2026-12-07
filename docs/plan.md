@@ -122,6 +122,9 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
 - `role_assignment(person_id, role, site_id)`: `employee` at a site, `manager` of a site,
   `hr` (personeelsdienst) and `admin` of the organisation (site null).
 - A person can have several roles (a manager who also clocks their own time).
+- There is no regional-manager role (decided 2026-12-07): a site can have several managers and a
+  manager can manage several sites. The scope is rebuilt from `role_assignment` on every request,
+  so removing a site takes effect at once.
 - Employee: own events only. Manager: people and events of their own sites only. Admin: everything.
 - HR (personeelsdienst), decided 2026-11-24: sees Vandaag and Mensen for all sites, and (when built)
   views, corrects and exports hours for all sites; adds people and links devices for employees and
