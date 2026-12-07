@@ -20,6 +20,7 @@ pub mod exports;
 pub mod hours;
 pub mod keys;
 pub mod people;
+pub mod profiles;
 
 use axum::Extension;
 use axum::Router;
@@ -38,7 +39,7 @@ use super::AppState;
 const DESCRIPTION: &str = "Read and sync data of one Tijdsregistratie deployment.\n\n\
 Authenticate with an API key created under Instellingen > Integraties: \
 `Authorization: Bearer tr_live_...`. Browser sessions and cookies are not accepted.\n\n\
-Scopes: `people:read`, `people:write`, `hours:read`, `export:read`. A key can also be \
+Scopes: `people:read`, `people:write`, `hours:read`, `export:read`, `export-profiles:write`. A key can also be \
 restricted to some sites. Each key is limited to 120 requests per minute (429, `Retry-After`). \
 Errors are `{ \"error\": \"code\" }` with the codes `unauthorized` (401), `forbidden` (403), \
 `not_found` (404), `conflict` (409), `rate_limited` (429), `invalid_request` (400) and `internal` (500). \
@@ -78,6 +79,9 @@ impl Modify for SecurityAddon {
         people::PersonUpsert,
         people::WritableRole,
         exports::BasisParam,
+        profiles::ProfileDto,
+        profiles::ProfileBody,
+        profiles::InvalidProfileBody,
     )),
     modifiers(&SecurityAddon),
 )]
@@ -94,6 +98,8 @@ fn build_parts() -> (Router, utoipa::openapi::OpenApi) {
         .routes(routes!(hours::get_hours))
         .routes(routes!(hours::get_periods))
         .routes(routes!(exports::get_export))
+        .routes(routes!(profiles::list_profiles, profiles::create_profile))
+        .routes(routes!(profiles::put_profile))
         .split_for_parts()
 }
 

@@ -12,7 +12,8 @@ pub struct ApiKeyDto {
     pub name: String,
     /// Display prefix like `tr_live_Ab3dEf9h`.
     pub prefix: String,
-    /// Scope names: `people:read`, `people:write`, `hours:read`, `export:read`.
+    /// Scope names: `people:read`, `people:write`, `hours:read`, `export:read`,
+    /// `export-profiles:write`.
     pub scopes: Vec<String>,
     /// `None`: all sites.
     pub site_ids: Option<Vec<Uuid>>,

@@ -1804,3 +1804,282 @@ async fn exports_have_their_own_stricter_rate_limit_per_key(pool: PgPool) {
     let res = bearer(&app, &format!("/api/v1/exports/nope?{q}"), &other.raw).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+const PROFILE_TOML: &str = include_str!("../../../../../config/export-profiles/generic-csv.toml");
+
+fn profile_body(name: &str, toml: &str) -> Value {
+    serde_json::json!({ "name": name, "toml": toml })
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn profiles_are_created_listed_and_updated_through_the_api(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(
+        &pool,
+        &[ApiScope::ExportProfilesWrite, ApiScope::ExportRead],
+        None,
+    )
+    .await;
+
+    let res = send(
+        &app,
+        "POST",
+        "/api/v1/export-profiles",
+        &k.raw,
+        Some(profile_body("  Mijn profiel ", PROFILE_TOML)),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = json(res).await;
+    assert_eq!(created["name"], "Mijn profiel");
+    assert_eq!(created["shipped"], false);
+    assert_eq!(created["active"], true);
+    assert_eq!(created["format"], "csv");
+    assert!(created.get("toml").is_none());
+    let id = created["key"].as_str().unwrap().to_string();
+    Uuid::parse_str(&id).unwrap();
+
+    let list = json(bearer(&app, "/api/v1/export-profiles", &k.raw).await).await;
+    let keys: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["key"].as_str().unwrap())
+        .collect();
+    assert!(keys.contains(&"generic-csv") && keys.contains(&"generic-xlsx"));
+    assert!(keys.contains(&id.as_str()));
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("toml").is_none())
+    );
+
+    let res = send(
+        &app,
+        "PUT",
+        &format!("/api/v1/export-profiles/{id}"),
+        &k.raw,
+        Some(profile_body("Hernoemd", PROFILE_TOML)),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated = json(res).await;
+    assert_eq!(
+        (updated["key"].as_str(), updated["name"].as_str()),
+        (Some(id.as_str()), Some("Hernoemd"))
+    );
+    let stored: String = sqlx::query_scalar("SELECT name FROM export_profile WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "Hernoemd");
+
+    // The created profile is usable for exports by its key.
+    let list = json(bearer(&app, "/api/v1/export-profiles", &k.raw).await).await;
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "Hernoemd")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn profile_writes_audit_without_the_toml(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(&pool, &[ApiScope::ExportProfilesWrite], None).await;
+    let res = send(
+        &app,
+        "POST",
+        "/api/v1/export-profiles",
+        &k.raw,
+        Some(profile_body("Mijn profiel", PROFILE_TOML)),
+    )
+    .await;
+    let id = json(res).await["key"].as_str().unwrap().to_string();
+    send(
+        &app,
+        "PUT",
+        &format!("/api/v1/export-profiles/{id}"),
+        &k.raw,
+        Some(profile_body("Mijn profiel 2", PROFILE_TOML)),
+    )
+    .await;
+
+    assert_eq!(
+        audit_actions_of(&pool, "export_profile.").await,
+        ["export_profile.created", "export_profile.updated"]
+    );
+    let actors: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT actor_id FROM audit_log WHERE action LIKE 'export_profile.%'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(actors.iter().all(Option::is_none));
+    let calls: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT changed_fields FROM audit_log WHERE action = 'api.call' ORDER BY at, id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        calls,
+        [
+            vec![
+                "path:/api/v1/export-profiles".to_string(),
+                "status:201".to_string()
+            ],
+            vec![
+                "path:/api/v1/export-profiles/{id}".to_string(),
+                "status:200".to_string()
+            ],
+        ]
+    );
+    let dump: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(changed_fields::text, ' '), '') FROM audit_log",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!dump.contains("profile_version"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn profile_writes_need_the_scope_and_an_unrestricted_key(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let read_only = key(&pool, &[ApiScope::ExportRead], None).await;
+    let restricted = key(
+        &pool,
+        &[ApiScope::ExportProfilesWrite, ApiScope::ExportRead],
+        Some(&[f.site_a]),
+    )
+    .await;
+    for raw in [&read_only.raw, &restricted.raw] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/export-profiles",
+            raw,
+            Some(profile_body("Mijn profiel", PROFILE_TOML)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(json(res).await["error"], "forbidden");
+    }
+    // A restricted key may still list: profiles hold no personal data.
+    let res = bearer(&app, "/api/v1/export-profiles", &restricted.raw).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // The write scope alone does not list.
+    let write_only = key(&pool, &[ApiScope::ExportProfilesWrite], None).await;
+    let res = bearer(&app, "/api/v1/export-profiles", &write_only.raw).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM export_profile")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn profile_puts_of_shipped_or_unknown_keys_are_not_found(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(&pool, &[ApiScope::ExportProfilesWrite], None).await;
+    let unknown = Uuid::new_v4().to_string();
+    for id in ["generic-csv", unknown.as_str()] {
+        let res = send(
+            &app,
+            "PUT",
+            &format!("/api/v1/export-profiles/{id}"),
+            &k.raw,
+            Some(profile_body("Mijn profiel", PROFILE_TOML)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{id}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn invalid_profiles_are_refused_with_their_problems(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(&pool, &[ApiScope::ExportProfilesWrite], None).await;
+    let bad = PROFILE_TOML.replace("separator = \";\"", "separator = \"ab\"");
+    let res = send(
+        &app,
+        "POST",
+        "/api/v1/export-profiles",
+        &k.raw,
+        Some(profile_body("Mijn profiel", &bad)),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = json(res).await;
+    assert_eq!(body["error"], "invalid_request");
+    let problem = &body["problems"][0];
+    assert_eq!(problem["code"], "bad_separator");
+    assert_eq!(problem["found"], "ab");
+    assert!(problem["message"].as_str().unwrap().contains("separator"));
+
+    let res = send(
+        &app,
+        "POST",
+        "/api/v1/export-profiles",
+        &k.raw,
+        Some(profile_body("Mijn profiel", "not toml = = =")),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json(res).await["problems"][0]["code"], "parse");
+
+    for body in [
+        profile_body("  ", PROFILE_TOML),
+        profile_body("x", ""),
+        profile_body(&"x".repeat(101), PROFILE_TOML),
+        serde_json::json!({ "name": "x" }),
+    ] {
+        let res = send(&app, "POST", "/api/v1/export-profiles", &k.raw, Some(body)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json(res).await["error"], "invalid_request");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM export_profile")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn openapi_lists_the_export_profile_operations(pool: PgPool) {
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let spec = json(get(&app, "/api/v1/openapi.json", &[]).await).await;
+    let scope = |path: &str, method: &str| {
+        spec["paths"][path][method]["security"][0]["bearer"][0]
+            .as_str()
+            .map(str::to_string)
+    };
+    assert_eq!(
+        scope("/api/v1/export-profiles", "get").as_deref(),
+        Some("export:read")
+    );
+    assert_eq!(
+        scope("/api/v1/export-profiles", "post").as_deref(),
+        Some("export-profiles:write")
+    );
+    assert_eq!(
+        scope("/api/v1/export-profiles/{id}", "put").as_deref(),
+        Some("export-profiles:write")
+    );
+    for schema in ["ProfileDto", "ProfileBody", "InvalidProfileBody"] {
+        assert!(
+            spec["components"]["schemas"][schema].is_object(),
+            "{schema}"
+        );
+    }
+}

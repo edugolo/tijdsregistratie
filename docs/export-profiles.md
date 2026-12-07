@@ -148,6 +148,25 @@ stay empty (`header = ""` gives an empty header cell). The knobs: `format` (CSV 
 (`hours_decimal(n)`), column order and headers, `[codes]` for presence and absence codes, `rounding`
 and `skip_zero`.
 
+## Via the API
+
+A key with the scope `export-profiles:write` (not restricted to sites) can create and replace
+custom profiles; `export:read` lists them. The TOML travels as a JSON string:
+
+```sh
+curl -X POST https://tijd.example.org/api/v1/export-profiles \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg toml "$(cat my-profile.toml)" '{name: "My payroll", toml: $toml}')"
+# 201 { "key": "<uuid>", "name": "My payroll", "format": "csv", ... }
+
+curl -X PUT https://tijd.example.org/api/v1/export-profiles/<uuid> \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg toml "$(cat my-profile.toml)" '{name: "My payroll", toml: $toml}')"
+```
+
+An invalid profile gives `400` with `problems` (`code`, `message` and the values involved). See
+`docs/api.md`.
+
 ## Custom profiles and batches in the app
 
 Admins can start a new profile, load its TOML from a `.toml` file (up to 64 KiB, UTF-8; the name is

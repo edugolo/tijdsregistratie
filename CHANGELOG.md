@@ -11,6 +11,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - Settings, Export: admins can start a new export profile from scratch and load its TOML from a
   file, next to copying a shipped profile.
+- API: `GET`, `POST` and `PUT /api/v1/export-profiles` to list, create and update export profiles,
+  with the new key scope `export-profiles:write`.
 
 ### Changed
 

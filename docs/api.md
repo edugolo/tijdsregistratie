@@ -36,7 +36,8 @@ ignored, and the browser cross-site (Origin) check does not apply to `/api/v1`.
 | `people:read` | read people |
 | `people:write` | create, update and deactivate employees by payroll number (HR sync) |
 | `hours:read` | read hours and the validation status of periods |
-| `export:read` | download payroll exports |
+| `export:read` | download payroll exports and list export profiles |
+| `export-profiles:write` | create and update custom export profiles (key not restricted to sites) |
 
 A key restricted to sites only sees data of those sites. Asking for another site gives `403`
 (also for a site that does not exist, so nothing leaks about other sites). A key without the
@@ -205,6 +206,28 @@ generated at a time on the whole server; beyond that the API answers `429`. More
 `export.created`; HR and admins see it in the export history, marked as made through the API.
 In the browser app, exports (preview, download, history, custom profiles) are limited to HR and
 admins; managers have no export for now.
+
+### `GET /api/v1/export-profiles`
+
+Scope `export:read`. Lists shipped and custom profiles (deactivated ones too) as
+`{ key, name, description, format, shipped, active }`; the profile source is not included. Profiles
+hold no personal data, so a key restricted to sites may list them.
+
+### `POST /api/v1/export-profiles` and `PUT /api/v1/export-profiles/{id}`
+
+Scope `export-profiles:write`, on a key that is not restricted to sites (profiles are
+organisation-wide; otherwise `403`). Body `{ "name": "...", "toml": "..." }`, validated like in the
+admin screen (name 1 to 100 characters, TOML at most 64 KiB). `POST` creates a custom profile
+(`201`, `key` is the new id), `PUT` replaces name and TOML of a custom profile (`200`); a shipped
+or unknown key gives `404`. An invalid profile gives `400` with every problem:
+
+```json
+{ "error": "invalid_request",
+  "problems": [{ "code": "bad_separator", "found": "ab", "message": "separator must be ..." }] }
+```
+
+The audit rows are `export_profile.created` / `export_profile.updated` (no actor, no TOML) and
+the `api.call` row.
 
 ## Rate limit
 
