@@ -354,6 +354,30 @@ The app logs a warning at startup, and the admin CLI prints one on stderr, when 
   before this change cannot be read; there was no production data when it was introduced. A database
   that already holds encrypted data from an older build has to be re-created.
 
+## Reviewing impersonations
+
+An admin can look along as an employee or manager (view-only, 30 minutes at most). Every session of
+looking along is a row in `impersonation`; the reason is encrypted, so it is only readable through
+the application's key. Review with SQL (ids and times only):
+
+```sql
+-- who looked along as whom, when and how it ended (open rows past expires_at: the session lapsed)
+SELECT admin_id, target_id, started_at, expires_at, ended_at, end_reason
+FROM impersonation ORDER BY started_at DESC;
+
+-- what happened meanwhile: every request (and every refused one) with the function path
+SELECT at, action, changed_fields
+FROM audit_log
+WHERE action IN ('impersonation.start', 'impersonation.end', 'impersonation.request',
+                 'impersonation.refused')
+  AND actor_id = '<admin id>' AND entity_id = '<target id>'
+ORDER BY at;
+```
+
+`impersonation.refused` rows are attempts to change something while looking along; the server
+refused them. Rows in `impersonation` cannot be changed or deleted afterwards, except that an open
+row is ended once. The design is in `docs/plan.md`.
+
 ## Deployment
 
 The `deploy/` directory holds a multi-stage `Dockerfile` and a `compose.yaml` (app and PostgreSQL);

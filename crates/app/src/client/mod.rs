@@ -7,6 +7,7 @@ pub(crate) mod fmt;
 #[cfg(feature = "web")]
 pub mod glue;
 pub mod i18n;
+mod impersonation;
 mod preview;
 mod pwa;
 mod screens;
@@ -76,6 +77,7 @@ pub fn App() -> Element {
     use_hook(employee::init_install_prompt);
     use_hook(employee::init_foreground_listener);
     employee::provide_branding();
+    impersonation::provide_impersonation();
     use_hook(components::apply_stored_appearance);
     rsx! {
         document::Stylesheet { href: THEME_CSS }

@@ -16,6 +16,7 @@ mod free_text;
 mod hours;
 mod hours_fmt;
 mod icons;
+mod impersonate;
 mod integrations;
 pub mod layout;
 mod load;

@@ -9,6 +9,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Impersonation (view-only): an admin can look along as an active employee or manager to help them,
+  from the person's panel in Mensen ("Meekijken als ..."), after a reason (5 to 500 characters) and
+  a passkey check. The app then shows what that person sees, with a banner ("... kijkt mee als ...
+  · loopt af om ...") and a button "Stoppen met meekijken". It ends after 30 minutes, when the admin
+  stops or signs out. Nothing can be changed meanwhile: the server refuses every call that is not a
+  listed read with a 403, and the START/STOP button is disabled. HR, admins, the admin themselves and
+  inactive people cannot be looked along as. Every start, end and request is in the audit log (ids
+  and function names only); the reason is stored encrypted. New migration `impersonation`.
 - Web Push, first use: "forgot to stop". An employee can switch on notifications on the start
   screen ("Meldingen aanzetten", on iPhone only after installing the app). Someone whose day is
   still open gets "Nog aan het werk?" once that day, when the worked time reaches the contract plus

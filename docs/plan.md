@@ -815,3 +815,62 @@ problem is now configurable, and the app draws attention to it.
   the person was created (`person.created_at`; moving someone to another school does not change
   that).
 - No push or e-mail (roadmap); the API gets nothing new.
+
+## Impersonation (view-only)
+
+An admin looks along as an employee or manager to help them: the app shows exactly what that
+person sees. Decided 2026-12-07: **view-only**. Time events are legal records, so an admin never
+clocks, notes or changes anything as someone else.
+
+- **Who**: only admins start it. Targets are active people whose roles are only employee and/or
+  manager: never admin or HR, never the admin themselves, never inactive people (checked again on
+  every request, so a target who is deactivated or promoted ends it at once).
+- **Start**: `POST /api/impersonation/start` (person id, reason). Needs the step-up passkey check
+  of the last five minutes (`reauth-required`, 403, like sensitive device changes) and a reason of 5
+  to 500 characters by the free text rules (`domain::check_look_along_reason`), stored encrypted
+  (`impersonation.reason_enc`, associated data `impersonation || reason || id`). It cannot be
+  nested.
+- **Session**: the session keeps the admin's own login (`session::current`) and gets an
+  `ImpersonationMark { id, target_id, started_at, expires_at }`. `session::effective` (used by
+  `auth::current_user`, `require_staff`, `require_admin`, `/api/auth/me`) is the target, as a
+  `SessionUser` with `impersonated_by: Some(admin)` and the kind of the target (staff for a
+  manager, employee otherwise). The step-up check, signing out and ending use the real person.
+  Reads therefore run as the target, and the admin is not an admin in there (admin pages answer 403).
+- **Expiry**: 30 minutes hard (`IMPERSONATION_MAX_MINUTES`), checked on the server on every
+  request; it also ends on logout, when the admin stops (`POST /api/impersonation/end`, "Stoppen
+  met meekijken") and when the admin or target stops being eligible. The session then simply is the
+  admin's again (not signed out). The banner polls `POST /api/impersonation/status` every 30 seconds
+  and returns to Mensen when it ended. A session that lapses without a logout leaves a row without
+  `ended_at` whose `expires_at` has passed.
+- **The guard** (fail closed, not per function): the session guard in `server/auth.rs`
+  (`HttpGuard::view_only_refusal`) runs on every request. While the session is in impersonation mode
+  only `server::impersonation::VIEW_ONLY_ALLOWED` and pages or assets (GET/HEAD outside `/api/`) pass;
+  everything else, including server functions that do not exist yet, gets `403 view-only`
+  (`api::impersonation::VIEW_ONLY`, shown as "Dit kan niet terwijl je meekijkt."). An unreadable
+  mark, or no database to audit with, refuses too. The public API (`/api/v1/`, API keys) is not
+  touched. A new server function is refused while looking along until it is added to the list;
+  a test checks that every listed name is a declared server function and that known mutations
+  stay refused.
+- **Allowlist** (reads, plus ending and signing out): `/api/health`, `/api/auth/me`,
+  `/api/auth/logout`, `/api/impersonation/end`, `/api/impersonation/status`, `/api/branding`,
+  `/api/setup/required`, `/api/geocode/enabled`, `/api/clock/today`, `/api/hours/my`,
+  `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,
+  `/api/days-off`, `/api/follow-up`, `/api/staff/context`, `/api/staff/today`,
+  `/api/staff/today/signal-count`, `/api/staff/people`, `/api/staff/devices`, `/api/hours/overview`,
+  `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
+  `/api/hours/period-status`.
+- **Audit**: table `impersonation` (id, admin_id, target_id, reason_enc, started_at, expires_at,
+  ended_at, end_reason `ended|expired|logout`); the only allowed update ends a row once (trigger),
+  no deletes. `audit_log` rows (actor = the admin, entity `person` = the target, ids only):
+  `impersonation.start` (field `reason`), `impersonation.end` (field = how it ended),
+  `impersonation.request` for every request to `/api/` made meanwhile and `impersonation.refused`
+  for every refused one, with the function path in `changed_fields` (never a payload; the banner's
+  status poll is not recorded). Per-request rows are cheap enough: only an admin looking along
+  writes them.
+- **UI**: Mensen, a person's panel, admins only and only for eligible people: "Meekijken als
+  {voornaam}" opens a form (reason, then "Starten"; the passkey check is asked when needed) and
+  goes to the person's home. A banner on every screen (not dismissable) names who looks along as
+  whom and until when. Buttons that would change something stay visible and show the refusal when
+  used; the START/STOP button is disabled with "Meekijken: je kan niet starten of stoppen.".
+- Key rotation does not rotate `impersonation.reason_enc` (the row is append-mostly), like
+  correction reasons.

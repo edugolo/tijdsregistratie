@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use super::AppearancePicker;
 use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::impersonation::ImpersonationBanner;
 use i18n_embed_fl::fl;
 
 /// Context flag set by pages whose person may open the staff screens: shows a small "Beheer"
@@ -36,6 +37,7 @@ pub fn AppHeader(org_name: String, person_name: Option<String>) -> Element {
 pub fn Screen(org_name: String, person_name: Option<String>, children: Element) -> Element {
     rsx! {
         div { class: "app",
+            ImpersonationBanner {}
             AppHeader { org_name, person_name }
             main { class: "screen-body", {children} }
         }

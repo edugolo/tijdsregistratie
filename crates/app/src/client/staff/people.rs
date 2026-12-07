@@ -11,6 +11,7 @@ use super::flow::{
     EnrollFlow, ErrorNotice, ReauthGate, ask_reauth, is_reauth_required, report_error,
 };
 use super::icons::{Icon, IconKind};
+use super::impersonate::{LookAlong, can_look_along, first_name};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::{
@@ -163,6 +164,7 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                     PersonPanel {
                         key: "{person.id}",
                         is_self: person.id == ctx.person_id,
+                        can_look_along: can_look_along(ctx.is_admin, person.id == ctx.person_id, &person),
                         person,
                         sites: ctx.sites.clone(),
                         grantable,
@@ -432,10 +434,12 @@ fn PersonPanel(
     grantable: Vec<RoleDto>,
     can_view_all: bool,
     is_self: bool,
+    can_look_along: bool,
     on_close: EventHandler<()>,
     on_changed: EventHandler<()>,
 ) -> Element {
     let mut linking = use_signal(|| false);
+    let mut looking = use_signal(|| false);
     let mut pending = use_signal(|| None::<Pending>);
     let reauth = use_signal(|| None::<Callback<()>>);
     let message = use_signal(|| None::<String>);
@@ -493,6 +497,25 @@ fn PersonPanel(
                         to: format!("{MESSAGES_VIEW}&to={id}"),
                         Icon { kind: IconKind::Message, size: 18 }
                         {fl!(LANGUAGE_LOADER, "msg-send-person")}
+                    }
+                }
+            }
+
+            if can_look_along {
+                section { class: "st-panel-section",
+                    if looking() {
+                        LookAlong {
+                            person_id: id,
+                            name: person.name.clone(),
+                            on_close: move |_| looking.set(false),
+                        }
+                    } else {
+                        button {
+                            class: "st-btn st-btn-tonal",
+                            r#type: "button",
+                            onclick: move |_| looking.set(true),
+                            {fl!(LANGUAGE_LOADER, "impersonation-open", name = first_name(&person.name))}
+                        }
                     }
                 }
             }

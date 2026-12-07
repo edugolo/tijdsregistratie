@@ -319,7 +319,7 @@ pub async fn request_reauth(person_id: Uuid) -> std::result::Result<Reauth, Serv
 
 /// Sensitive device changes need a passkey check from the last five minutes, on top of the
 /// session: a stolen session alone cannot add a permanent device or remove the victim's.
-fn require_reauth(reauth: Reauth) -> Result<()> {
+pub(super) fn require_reauth(reauth: Reauth) -> Result<()> {
     reauth
         .is_fresh()
         .then_some(())
@@ -3278,6 +3278,7 @@ mod tests {
                 kind,
                 authenticated_at: now,
                 passkey_id: Uuid::nil(),
+                impersonated_by: None,
             };
             match auth::staff_scope_of(&pool, &user).await.unwrap_err() {
                 ServerFnError::ServerError { code, .. } => assert_eq!(code, 403),
@@ -3290,6 +3291,7 @@ mod tests {
             kind: session::SessionKind::Staff,
             authenticated_at: now,
             passkey_id: Uuid::nil(),
+            impersonated_by: None,
         };
         assert_eq!(
             auth::staff_scope_of(&pool, &manager).await.unwrap(),

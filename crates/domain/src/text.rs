@@ -9,6 +9,8 @@ pub const FREE_TEXT_MAX_CHARS: usize = 500;
 /// characters after trimming, with the same character rules as free text.
 const MESSAGE_MIN_CHARS: usize = 1;
 pub const MESSAGE_MAX_CHARS: usize = 1000;
+/// The reason an admin gives for looking along as someone is at least this many characters.
+pub const LOOK_ALONG_REASON_MIN_CHARS: usize = 5;
 /// The most combining marks (`Mn`/`Me`) allowed on one base character.
 pub const FREE_TEXT_MAX_MARKS: usize = 4;
 
@@ -86,6 +88,16 @@ pub fn single_line_allowed(value: &str) -> bool {
 /// (letters, numbers, punctuation and symbols).
 pub fn check_free_text(value: &str) -> Result<&str, FreeTextError> {
     check_text(value, FREE_TEXT_MIN_CHARS, FREE_TEXT_MAX_CHARS)
+}
+
+/// Checks the reason for looking along as someone: the rules of [`check_free_text`], but at least
+/// [`LOOK_ALONG_REASON_MIN_CHARS`] characters. Returns it trimmed.
+pub fn check_look_along_reason(value: &str) -> Result<&str, FreeTextError> {
+    let text = check_free_text(value)?;
+    if text.chars().count() < LOOK_ALONG_REASON_MIN_CHARS {
+        return Err(FreeTextError::TooShort);
+    }
+    Ok(text)
 }
 
 /// Checks the body of an internal message: the character rules of [`check_free_text`], but 1 to
@@ -255,6 +267,17 @@ fn is_visible(c: char) -> bool {
 mod tests {
     use super::*;
     use FreeTextError::*;
+
+    #[test]
+    fn a_look_along_reason_needs_five_characters() {
+        assert_eq!(check_look_along_reason("  hulp  "), Err(TooShort));
+        assert_eq!(check_look_along_reason("hulpje"), Ok("hulpje"));
+        assert_eq!(check_look_along_reason(&"x".repeat(501)), Err(TooLong));
+        assert_eq!(
+            check_look_along_reason("hulp\u{7}nodig"),
+            Err(InvalidCharacters)
+        );
+    }
 
     /// The tag characters (`U+E0000` + ASCII) that spell `ascii`.
     fn tags(ascii: &str) -> String {

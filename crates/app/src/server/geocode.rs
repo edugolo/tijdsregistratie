@@ -508,6 +508,7 @@ mod tests {
                 kind,
                 authenticated_at: chrono::Utc::now(),
                 passkey_id,
+                impersonated_by: None,
             },
         )
         .await

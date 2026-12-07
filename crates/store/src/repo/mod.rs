@@ -10,6 +10,7 @@ pub mod day_off;
 pub mod enrollment;
 pub mod export_batch;
 pub mod export_profile;
+pub mod impersonation;
 pub mod location_purge;
 pub mod message;
 pub mod passkey;

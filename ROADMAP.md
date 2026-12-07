@@ -40,10 +40,6 @@ sensible defaults.
 - **Campuses.** A campus is a site with its own coordinates and radius, and a person can be linked
   to several sites; the clock check uses all of them. Missing: grouping sites under one unit for
   overviews and cost centres.
-- **Impersonation.** An admin acts as a person to see what they see: a separate session that
-  expires after 30 minutes, needs a reason, audits every request with both ids, shows a banner
-  ("<beheerder> is aangemeld als <naam> · loopt af om 14:30"), cannot change passkeys or roles and
-  cannot target admins or HR. Identity stays decided on the server.
 - **Employment declarations.** Some governments require the employer to declare the start and end of
   work, for example the Belgian Dimona (with its own type for flexi-jobs), usually filed by the
   payroll provider. Keep the core neutral (employment type per person, work periods, declaration

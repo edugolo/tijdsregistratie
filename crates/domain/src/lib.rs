@@ -24,8 +24,9 @@ pub use signals::{
     most_lenient, parse_hhmm, settings_at,
 };
 pub use text::{
-    FREE_TEXT_MAX_CHARS, FREE_TEXT_MIN_CHARS, FreeTextError, MESSAGE_MAX_CHARS, characters_allowed,
-    check_free_text, check_message, free_text, single_line_allowed,
+    FREE_TEXT_MAX_CHARS, FREE_TEXT_MIN_CHARS, FreeTextError, LOOK_ALONG_REASON_MIN_CHARS,
+    MESSAGE_MAX_CHARS, characters_allowed, check_free_text, check_look_along_reason, check_message,
+    free_text, single_line_allowed,
 };
 pub use zone::{Fix, SiteZone, ZoneConfig, ZoneResult, ZoneStatus, classify};
 

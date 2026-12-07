@@ -6,6 +6,9 @@
 //! [`refresh_expiry`] re-applies it on every request. Beyond expiry, a session is only
 //! honoured while [`current`] confirms against the database that the person is active, the
 //! passkey it signed in with is not revoked and nothing ended the person's sessions since.
+//!
+//! An admin can look along as an employee or manager (impersonation, view-only). The session
+//! keeps the admin's own login ([`current`]); [`effective`] is the person a request acts as.
 
 use std::time::Duration as StdDuration;
 
@@ -18,18 +21,23 @@ use tower_sessions_sqlx_store::PostgresStore;
 use uuid::Uuid;
 
 use super::config::AppConfig;
-use store::repo::{RepoError, person};
+use store::repo::impersonation::{self, EndReason, TargetKind};
+use store::repo::{RepoError, audit, person, role};
 
 const USER_KEY: &str = "user";
 /// Set once this session entered a valid setup code; lets the wizard use admin-only helpers.
 const SETUP_CODE_KEY: &str = "setup_code_ok";
 /// Time of the last successful step-up passkey check, bound to the person who did it.
 const REAUTH_KEY: &str = "reauth";
+/// Impersonation (looking along as someone else) of this session, see [`ImpersonationMark`].
+const IMPERSONATION_KEY: &str = "impersonation";
 const ANONYMOUS_MINUTES: i64 = 10;
 const EMPLOYEE_INACTIVITY_DAYS: i64 = 30;
 const STAFF_MAX_HOURS: i64 = 12;
 /// A step-up passkey check (re-authentication) stays good for this long.
 pub const REAUTH_MAX_MINUTES: i64 = 5;
+/// An impersonation ends this long after it started, whatever the admin does.
+pub const IMPERSONATION_MAX_MINUTES: i64 = 30;
 /// A WebAuthn ceremony must be finished within this time of being started.
 const CEREMONY_MAX_AGE_MINUTES: i64 = 5;
 const DELETE_EXPIRED_EVERY: StdDuration = StdDuration::from_secs(3600);
@@ -47,6 +55,10 @@ pub struct SessionUser {
     pub authenticated_at: DateTime<Utc>,
     /// Row id of the passkey this session signed in (or registered) with.
     pub passkey_id: Uuid,
+    /// Only set on the effective user of an impersonation (see [`effective`]): the admin who is
+    /// looking along as `person_id`. Never stored with the session's own user.
+    #[serde(default)]
+    pub impersonated_by: Option<Uuid>,
 }
 
 /// Failure while checking a session.
@@ -165,6 +177,125 @@ pub async fn current(
     Ok(Some(user))
 }
 
+/// The impersonation a session is in, as stored in the session next to the admin's own login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpersonationMark {
+    /// Row id in `impersonation`.
+    pub id: Uuid,
+    pub target_id: Uuid,
+    pub started_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The raw impersonation state of the session. An unreadable record is an error, never "none":
+/// the callers that restrict a session in impersonation mode must fail closed.
+pub async fn impersonation_mark(
+    session: &Session,
+) -> Result<Option<ImpersonationMark>, tower_sessions::session::Error> {
+    session.get(IMPERSONATION_KEY).await
+}
+
+/// Puts the session in impersonation mode.
+pub async fn set_impersonation(
+    session: &Session,
+    mark: ImpersonationMark,
+) -> Result<(), tower_sessions::session::Error> {
+    session.insert(IMPERSONATION_KEY, mark).await
+}
+
+/// Ends the session's impersonation, if any: marks the row ended (once, with an `audit_log`
+/// row in the same transaction) and takes the session out of impersonation mode. Returns the
+/// mark it ended.
+pub async fn end_impersonation(
+    pool: &PgPool,
+    session: &Session,
+    reason: EndReason,
+) -> Result<Option<ImpersonationMark>, SessionError> {
+    let Some(mark) = impersonation_mark(session).await? else {
+        return Ok(None);
+    };
+    let admin = get_user(session).await?.map(|u| u.person_id);
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| SessionError::Repo(e.into()))?;
+    if impersonation::end(&mut *tx, mark.id, Utc::now(), reason).await? {
+        audit::record(
+            &mut *tx,
+            admin,
+            "impersonation.end",
+            "person",
+            Some(mark.target_id),
+            &[reason.as_str()],
+        )
+        .await?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| SessionError::Repo(e.into()))?;
+    session
+        .remove::<serde_json::Value>(IMPERSONATION_KEY)
+        .await?;
+    Ok(Some(mark))
+}
+
+/// The impersonation of `session` that is still in force at `now`, with the kind of its target.
+/// One that ran out, whose admin lost the admin role or whose target stopped being eligible
+/// (deactivated, became HR or admin) is ended here and the session is back to the admin.
+pub async fn active_impersonation(
+    pool: &PgPool,
+    session: &Session,
+    real: &SessionUser,
+    now: DateTime<Utc>,
+) -> Result<Option<(ImpersonationMark, TargetKind)>, SessionError> {
+    let Some(mark) = impersonation_mark(session).await? else {
+        return Ok(None);
+    };
+    if now >= mark.expires_at {
+        end_impersonation(pool, session, EndReason::Expired).await?;
+        return Ok(None);
+    }
+    let kind = if role::is_admin(pool, real.person_id).await? {
+        impersonation::target_kind(pool, mark.target_id).await?
+    } else {
+        None
+    };
+    match kind {
+        Some(kind) => Ok(Some((mark, kind))),
+        None => {
+            end_impersonation(pool, session, EndReason::Ended).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// The person this request acts as: the session's own user, or while an admin is looking along
+/// the person they look along as (with `impersonated_by` set to the admin). Reads of the app run
+/// as this person; step-up checks, signing out and ending the impersonation use [`current`].
+pub async fn effective(
+    pool: &PgPool,
+    session: &Session,
+) -> Result<Option<SessionUser>, SessionError> {
+    let Some(real) = current(pool, session).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        match active_impersonation(pool, session, &real, Utc::now()).await? {
+            None => real,
+            Some((mark, kind)) => SessionUser {
+                person_id: mark.target_id,
+                kind: match kind {
+                    TargetKind::Manager => SessionKind::Staff,
+                    TargetKind::Employee => SessionKind::Employee,
+                },
+                authenticated_at: real.authenticated_at,
+                passkey_id: real.passkey_id,
+                impersonated_by: Some(real.person_id),
+            },
+        },
+    ))
+}
+
 /// Stores the user, cycling the session id (prevents fixation), and upgrades the expiry from
 /// the short anonymous one to the one for the user's kind.
 pub async fn set_user(
@@ -174,6 +305,9 @@ pub async fn set_user(
     session.cycle_id().await?;
     // A step-up check never carries over to another sign-in.
     session.remove::<serde_json::Value>(REAUTH_KEY).await?;
+    session
+        .remove::<serde_json::Value>(IMPERSONATION_KEY)
+        .await?;
     session.set_expiry(Some(expiry_for(Some(&user))));
     session.insert(USER_KEY, user).await
 }
@@ -322,6 +456,7 @@ mod tests {
             kind,
             authenticated_at: at,
             passkey_id: Uuid::new_v4(),
+            impersonated_by: None,
         }
     }
 

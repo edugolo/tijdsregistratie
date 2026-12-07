@@ -161,3 +161,10 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
   border: 1px solid var(--md-outline); border-radius: var(--radius);
 }
 .code-input:focus { outline: 2px solid var(--md-primary); outline-offset: 1px; }
+
+/* An admin looks along as someone (view-only): the banner cannot be dismissed. */
+.impersonation-banner { position: sticky; top: 0; z-index: 30; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px; padding: 10px 16px; background: var(--md-warn-container, #ffdcc2); color: var(--md-on-warn-container, #2b1700); font-size: 0.875rem; text-align: left; }
+.impersonation-banner p { margin: 0; font-weight: 600; }
+.impersonation-banner button { min-height: 48px; padding: 0 16px; border: 2px solid currentColor; border-radius: var(--radius); background: transparent; color: inherit; font: inherit; font-weight: 700; cursor: pointer; }
+.impersonation-banner button:disabled { opacity: 0.6; cursor: progress; }
+.view-only-note { color: var(--md-on-surface-variant); font-size: 0.875rem; }

@@ -10,6 +10,7 @@ pub mod follow_up;
 pub mod forgot_stop;
 pub mod geocode;
 pub mod hours;
+pub mod impersonation;
 pub mod location_purge;
 pub mod messages;
 pub mod passkey;
