@@ -1,6 +1,6 @@
 # Tijdsregistratie — plan (v0.4)
 
-Open-source time registration for schools and school groups with multiple sites. Built for the Belgian
+Open-source time registration for organisations with multiple sites (built for schools and school groups, usable by any organisation; the UI says "vestiging"). Built for the Belgian
 obligation of objective, reliable and accessible working-time registration (expected from
 1 January 2027, transition until 1 April 2027). Designs: `docs/design/`.
 
@@ -9,7 +9,7 @@ obligation of objective, reliable and accessible working-time registration (expe
 - **Super simple for the employee.** Start or stop in at most 2–3 taps, under 10 seconds. Big
   buttons, very simple language, no technical words. Many users have low digital skills or another
   home language.
-- **Self-hosted, one deployment per organisation.** Data stays with the school; each deployment has
+- **Self-hosted, one deployment per organisation.** Data stays with the organisation; each deployment has
   its own domain. Shipped as a container image plus a compose file (app + PostgreSQL).
 - **Everything organisation-specific is configuration**: name, logo, colours, sites, break rules,
   retention periods, zone policy. No organisation names or ids in code.
@@ -54,11 +54,11 @@ When the database has no active admin, the app is in **setup mode**: every route
   stranger who reaches the URL first cannot claim the installation.
 - **Steps** (one question per screen, can go back):
   1. S1 Welkom + setup code.
-  2. S2 Organisatie: name (e.g. scholengroep or school), short name for the app header, brand colour
+  2. S2 Organisatie: name (e.g. a group or a single organisation), short name for the app header, brand colour
      (preset swatches + custom), optional logo upload (PNG/SVG, max 512 KB), time zone
      (default Europe/Brussels).
-  3. S3 Eerste school (site): name, address, location by "Gebruik mijn huidige locatie" (stand at the
-     school) or entering coordinates, radius (default 150 m), fixed break (default 30 min after 6 h).
+  3. S3 Eerste vestiging (site): name, address, location by "Gebruik mijn huidige locatie" (stand at the
+     vestiging) or entering coordinates, radius (default 150 m), fixed break (default 30 min after 6 h).
      More sites later in A1.
   4. S4 Jij: your name. You become admin (and optionally manager of the first site).
   5. S5 Maak je sleutel aan: passkey registration on this device; the setup code is consumed in the
@@ -392,7 +392,7 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
 - **Outbound connectors**: "send directly" next to "download" (e.g. a payroll provider's REST API if
   access is granted); connector credentials stored encrypted with the data key.
 
-- **Built (screens)**: Uren › Export (HR/admin: profile, period up to 366 days, schools, basis, preview with
+- **Built (screens)**: Uren › Export (HR/admin: profile, period up to 366 days, vestigingen, basis, preview with
   plain-language problems, download from base64 via Blob, history with verify), Instellingen › Export
   (admin: copy shipped profile, TOML editor with server-side validation, deactivate) and
   Instellingen › Integraties (admin: API keys shown once, revoke, links to `/api/v1/docs`). Staff
@@ -539,7 +539,7 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   after the day state and never delay a registration, again after every registration and
   whenever the app returns to the foreground (`visibilitychange`).
   On Mensen, a second view `?view=berichten` holds the compose card (Eén persoon via the name
-  search, Een school, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
+  search, Eén vestiging, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
   and the server's rule checked client-side; submitting shows every problem at once, and
   "Verstuurd." is a status region that is always in the page) and the sent list (audience, author,
   date and time, "x van y gelezen", the text or "Deze tekst is niet meer bewaard.", "Ingetrokken
@@ -552,7 +552,7 @@ Employees consult their own history (lastenboek 6.5) on `/mijn-uren`: a quiet te
 bottom of E4 and E7 opens a screen with this week and the three weeks before it, one week at a
 time ("Week ervoor" / "Week erna", no date pickers). One row per day with events or contract
 time (`ma 24 nov · 07:42 – 15:30 · 7 u 18`) with the marks "aangepast", "geen start", "niet
-gestopt", "bezig" (today, started and not stopped) and "buiten de school", and the totals of the
+gestopt", "bezig" (today, started and not stopped) and "buiten de vestiging", and the totals of the
 week (worked, contract, difference; the current week says "(tot vandaag)").
 
 - **Server**: `POST /api/hours/my` (`my_hours(from, to)`) is for any signed-in person and reads
@@ -564,7 +564,7 @@ week (worked, contract, difference; the current week says "(tot vandaag)").
   today is refused. The answer names that today and
   holds no coordinates, no correction reasons or authors (only that a day was corrected) and
   nothing of other people; start and stop are `HH:MM` on the wall clock of the organisation time
-  zone. "Buiten de school" is only for a registration strictly outside the zone; an inaccurate
+  zone. "Buiten de vestiging" is only for a registration strictly outside the zone; an inaccurate
   location reading is not flagged here (the staff overview keeps counting it). Reading writes no
   audit row.
 - **Days and weeks**: a day is listed when it has events or corrections, or (up to and including
@@ -587,7 +587,7 @@ problem is now configurable, and the app draws attention to it.
   recorded effective event; without events, the most lenient of the person's employee schools
   (off as soon as one school is off, else the latest start time, the largest stop time); without
   schools, the organisation. Configuration, not personal data, so plaintext. Admins change them
-  under Instellingen › Organisatie ("Signalen") and › Scholen; the audit rows (`settings.updated`,
+  under Instellingen › Organisatie ("Signalen") and › Vestigingen; the audit rows (`settings.updated`,
   `site.updated`) name the changed fields only, and an unchanged save writes nothing.
 - **Decision** (`domain::missing_signal`, pure): a day with an open start is "niet gestopt" once
   the day is over, or today once `missing_stop_after_minutes` have passed since the open start; a

@@ -207,7 +207,7 @@ mod tests {
     fn chips_carry_text_and_a_tone() {
         let (class, _, label) = status_chip(&TodayStatusDto::OutOfZone("07:58".into()));
         assert_eq!(class, "st-chip-warn");
-        assert_eq!(label, "Niet op school om 07:58");
+        assert_eq!(label, "Niet op de vestiging om 07:58");
         let (class, _, label) = status_chip(&TodayStatusDto::MissingStop {
             since: "ma 17:02".into(),
         });

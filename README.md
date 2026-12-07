@@ -1,6 +1,7 @@
 # Tijdsregistratie
 
-Open-source, self-hosted time registration for schools and school groups with multiple sites.
+Open-source, self-hosted time registration for organisations with several sites (built for schools and school
+groups, usable by any organisation). The UI calls a site a "vestiging".
 Employees start and stop their working day with one tap in an installable web app (PWA), with a
 location check at the moment of clocking. Managers enroll employees in person and follow up their
 own sites; admins configure the organisation. One deployment per organisation, shipped as a

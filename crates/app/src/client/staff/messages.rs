@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(To::choices(false), vec![To::Person, To::Site]);
         assert_eq!(To::choices(true), vec![To::Person, To::Site, To::Everyone]);
         assert_eq!(To::Person.label(), "Eén persoon");
-        assert_eq!(To::Site.label(), "Een school");
+        assert_eq!(To::Site.label(), "Eén vestiging");
         assert_eq!(To::Everyone.label(), "Iedereen");
     }
 
@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn problems_have_plain_words() {
         assert_eq!(Problem::Person.text(), "Kies een persoon.");
-        assert_eq!(Problem::Site.text(), "Kies een school.");
+        assert_eq!(Problem::Site.text(), "Kies een vestiging.");
         assert_eq!(Problem::Empty.text(), "Schrijf een bericht.");
         assert_eq!(Problem::Long.text(), "Je bericht is te lang.");
         assert_eq!(

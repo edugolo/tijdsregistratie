@@ -8,7 +8,7 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 - **Employees**: cleaning, technical, kitchen and supervision staff, often with limited digital skills,
   not always Dutch as home language, usually only a smartphone (sometimes old). They use the app twice
   a day for a few seconds.
-- **Managers**: school principals or site coordinators. Busy, on a laptop or phone, want an overview at
+- **Managers**: site managers (for a school: its principal). Busy, on a laptop or phone, want an overview at
   a glance and no extra admin.
 - **Admins**: HR or IT for the whole organisation. Occasional use.
 
@@ -43,11 +43,11 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 | linked | gekoppeld | geregistreerd |
 | log in | aanmelden | inloggen, sign in |
 | start / stop working | starten / stoppen | in- / uitklokken |
-| site | school (or the configured site label) | vestigingsplaats, locatie-ID |
+| site | vestiging (fixed neutral word) | vestigingsplaats, locatie-ID |
 | manager | verantwoordelijke | manager, admin |
 | HR role | personeelsdienst | HR, admin |
 | admin role | beheerder | admin |
-| out of zone | niet op school | buiten geofence |
+| out of zone | niet op de vestiging | buiten geofence |
 
 ### Standard messages
 
@@ -55,7 +55,7 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 |---|---|
 | Started | Gestart om 07:42 |
 | Stopped | Gestopt om 15:30 |
-| Out of zone | Je bent niet op school. We hebben je start toch bewaard. Je verantwoordelijke ziet dit. |
+| Out of zone | Je bent niet op de vestiging. We hebben je start toch bewaard. Je verantwoordelijke ziet dit. |
 | Location denied | We weten niet waar je bent. We hebben je start toch bewaard. |
 | Offline | Bewaard. We sturen het door zodra je internet hebt. |
 | Enrollment code expired | Deze code werkt niet meer. Vraag een nieuwe aan je verantwoordelijke. |
@@ -110,7 +110,7 @@ flash briefly on load.
   soft shadow. Disabled state with spinner while the location is read (max 10 s).
 - **Primary button**: full width on mobile, 48 px minimum height, brand colour.
 - **Secondary button**: outlined, same size.
-- **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op school).
+- **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op de vestiging).
 - **Notice card**: icon + one or two sentences; used for messages and warnings.
 - **Day summary card**: rows Gestart / Gestopt / Pauze / Gewerkt.
 - **QR panel**: QR code at least 200 px, name of the person next to it, countdown, cancel.
@@ -127,7 +127,7 @@ Employee (mobile first):
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
 | E4 | Startscherm | greeting, site chip, START, optional install hint, unread messages as notice cards with "Gelezen" |
 | E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
-| E6 | Niet op school | warning after an out-of-zone registration; never blocks |
+| E6 | Niet op de vestiging | warning after an out-of-zone registration; never blocks |
 | E7 | Gestopt | day summary, unread messages; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
 | E9 | Mijn uren | own hours of this week and the three before, one week at a time; quiet link at the bottom of E4 and E7 |
@@ -143,7 +143,7 @@ Admin:
 
 | Id | Screen | Notes |
 |---|---|---|
-| A1 | Scholen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
+| A1 | Vestigingen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
 | A2 | Personen en rollen | assign manager to sites, make admin, deactivate |
 | A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count |
 
@@ -153,8 +153,8 @@ First-run setup (only when there is no admin yet; laptop first, works on phone):
 |---|---|---|
 | S1 | Welkom | asks the setup code from the server log; explains what follows (5 short steps) |
 | S2 | Je organisatie | name, short name, colour swatches, optional logo, time zone |
-| S3 | Je eerste school | name, address, "Gebruik mijn huidige locatie" or coordinates, radius, break |
-| S4 | Over jou | your name; checkbox "Ik ben ook verantwoordelijke van deze school" |
+| S3 | Je eerste vestiging | name, address, "Gebruik mijn huidige locatie" or coordinates, radius, break |
+| S4 | Over jou | your name; checkbox "Ik ben ook verantwoordelijke van deze vestiging" |
 | S5 | Maak je sleutel aan | passkey on this device |
 | S6 | Klaar | next steps: verantwoordelijken toevoegen, medewerkers toevoegen, toestellen koppelen |
 
