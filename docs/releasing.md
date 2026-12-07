@@ -45,10 +45,14 @@ for operators who run their own deployment.
 4. Tag the merge commit: `git tag -s vX.Y.Z -m "vX.Y.Z"`, push the tag.
 5. Publish a GitHub Release for the tag with that version's changelog section as its text.
 
-Still to build: a GitHub Actions workflow that, on a `v*` tag, runs the gates, builds the container
-image from `deploy/Dockerfile`, pushes it to the GitHub Container Registry tagged `X.Y.Z` and `X.Y`,
-and drafts the GitHub Release from the changelog. Until then steps 4 and 5 and the image build are
-done by hand.
+Pushing the tag starts `.github/workflows/release.yml`: it runs the gates of
+`.github/workflows/ci.yml`, builds the image from `deploy/Dockerfile`, pushes it to
+`ghcr.io/edugolo/tijdsregistratie` tagged `X.Y.Z` and `X.Y`, and drafts the GitHub Release from the
+version's changelog section. Step 5 is then: read the draft and publish it. A tag without a
+changelog section fails the release job.
+
+The same gates run on every pull request and every push to `main` (`ci.yml`), including the browser
+tests; their screenshots and traces are kept as a workflow artifact for 14 days.
 
 ## Deploying a release
 

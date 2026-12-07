@@ -7,6 +7,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Continuous integration on GitHub Actions (formatting, lints, tests and browser tests on every
+  pull request), and container images on `ghcr.io/edugolo/tijdsregistratie` for every release tag.
+
 ## [0.0.1] - 2026-11-25
 
 First tagged version. The core it builds on (clocking with a location check, enrollment with
