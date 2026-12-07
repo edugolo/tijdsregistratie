@@ -2156,7 +2156,8 @@ mod tests {
         // export still waits, because a site outside the selection may turn out to be needed.
         let mut other = pool.begin().await.unwrap();
         validation::lock_site(&mut other, s.site_b).await.unwrap();
-        let exporting = file(&e, &s.hr, "generic-csv", &sel(&a_only), now());
+        let selection = sel(&a_only);
+        let exporting = file(&e, &s.hr, "generic-csv", &selection, now());
         let releasing = async {
             for _ in 0..1000 {
                 let waiting: i64 = sqlx::query_scalar(
