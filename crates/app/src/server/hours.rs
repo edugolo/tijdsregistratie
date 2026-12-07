@@ -4387,7 +4387,7 @@ mod tests {
         let e = env(&pool, &k);
         // Monday starts from a reading that is too inaccurate to tell; Tuesday clearly elsewhere.
         for (day, zone) in [(2, ZoneStatus::Uncertain), (3, ZoneStatus::OutOfZone)] {
-            for (kind, h, m) in [(EventKind::Start, 7, 0), (EventKind::Stop, 15, 30)] {
+            for (kind, h) in [(EventKind::Start, 7), (EventKind::Stop, 15)] {
                 clock(
                     &pool,
                     &k,

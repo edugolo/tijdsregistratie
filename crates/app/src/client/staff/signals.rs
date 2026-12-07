@@ -353,18 +353,27 @@ pub fn FollowUpSelect(
     #[props(default)] inherit: bool,
     on_change: EventHandler<Option<FollowUpPeriod>>,
 ) -> Element {
-    let current = value.map_or(INHERIT, FollowUpPeriod::as_str);
     rsx! {
         select {
             id,
             class: "st-input",
-            value: current,
             onchange: move |e| on_change.call(parse_follow_up(&e.value())),
+            // `selected` per option, like the other selects: a `value` on the select is applied
+            // before its options exist and is lost.
             if inherit {
-                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                option {
+                    value: INHERIT,
+                    selected: value.is_none(),
+                    {fl!(LANGUAGE_LOADER, "signal-inherit")}
+                }
             }
             for period in FollowUpPeriod::ALL {
-                option { key: "{period:?}", value: period.as_str(), {follow_up_label(period)} }
+                option {
+                    key: "{period:?}",
+                    value: period.as_str(),
+                    selected: value == Some(period),
+                    {follow_up_label(period)}
+                }
             }
         }
     }
