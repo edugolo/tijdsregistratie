@@ -2,10 +2,15 @@
 //! personal data. The file is regenerated from these inputs.
 
 use chrono::{DateTime, NaiveDate, Utc};
+use crypto::DataKeys;
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
 use super::Result;
+use crate::crypto_ext::{open_str, seal_str};
+
+const SUPERSESSION_TABLE: &str = "export_batch_supersession";
+const REASON_COLUMN: &str = "reason";
 
 pub struct NewBatch<'a> {
     pub profile: &'a str,
@@ -86,4 +91,239 @@ pub async fn recent<'e>(db: impl PgExecutor<'e>, limit: i64) -> Result<Vec<Batch
     .bind(limit)
     .fetch_all(db)
     .await?)
+}
+
+/// What the UI needs to say when a batch was made.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct BatchSummary {
+    pub id: Uuid,
+    pub period_from: NaiveDate,
+    pub period_to: NaiveDate,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The batches that cover part of `[from, to]` for the site and are not superseded yet: the
+/// exports a reopen of that period would change the hours of. Oldest first. Call
+/// `validation::lock_site` first in the same transaction, so no export of the site runs between
+/// this check and the reopen.
+pub async fn overlapping<'e>(
+    db: impl PgExecutor<'e>,
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<BatchSummary>> {
+    Ok(sqlx::query_as(
+        "SELECT b.id, b.period_from, b.period_to, b.created_at FROM export_batch b \
+         WHERE $1 = ANY(b.site_ids) AND b.period_from <= $3 AND b.period_to >= $2 \
+         AND NOT EXISTS (SELECT 1 FROM export_batch_supersession s WHERE s.batch_id = b.id) \
+         ORDER BY b.created_at, b.id",
+    )
+    .bind(site_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await?)
+}
+
+/// A batch that was superseded, with its decrypted reason. Never log it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Supersession {
+    pub batch_id: Uuid,
+    pub superseded_at: DateTime<Utc>,
+    pub superseded_by: Uuid,
+    pub reason: String,
+}
+
+/// Marks a batch as superseded, with an encrypted reason. Returns the id of the new row, or
+/// `None` when the batch already was superseded (the first mark stays).
+pub async fn supersede<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    batch_id: Uuid,
+    by: Uuid,
+    reason: &str,
+) -> Result<Option<Uuid>> {
+    let id = Uuid::new_v4();
+    let reason_enc = seal_str(keys, SUPERSESSION_TABLE, REASON_COLUMN, id, reason)?;
+    Ok(sqlx::query_scalar(
+        "INSERT INTO export_batch_supersession (id, batch_id, superseded_by, reason_enc) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (batch_id) DO NOTHING RETURNING id",
+    )
+    .bind(id)
+    .bind(batch_id)
+    .bind(by)
+    .bind(reason_enc)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// The supersessions of the given batches, reasons decrypted.
+pub async fn supersessions<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    batch_ids: &[Uuid],
+) -> Result<Vec<Supersession>> {
+    let rows: Vec<(Uuid, Uuid, DateTime<Utc>, Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, batch_id, superseded_at, superseded_by, reason_enc \
+         FROM export_batch_supersession WHERE batch_id = ANY($1)",
+    )
+    .bind(batch_ids)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(
+            |(id, batch_id, superseded_at, superseded_by, blob)| -> Result<Supersession> {
+                Ok(Supersession {
+                    batch_id,
+                    superseded_at,
+                    superseded_by,
+                    reason: open_str(keys, SUPERSESSION_TABLE, REASON_COLUMN, id, &blob)?,
+                })
+            },
+        )
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crypto::{BlindIndexKey, generate_key_line};
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::repo::person;
+
+    const REASON: &str = "payroll got a wrong total";
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 3, d).unwrap()
+    }
+
+    async fn mk_site(pool: &PgPool) -> Uuid {
+        sqlx::query_scalar("INSERT INTO site (name, radius_m) VALUES ('Site', 100) RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn mk_batch(pool: &PgPool, sites: &[Uuid], from: u32, to: u32) -> Batch {
+        insert(
+            pool,
+            &NewBatch {
+                profile: "generic-csv",
+                profile_sha256: &"a".repeat(64),
+                period_from: day(from),
+                period_to: day(to),
+                site_ids: sites,
+                time_basis: "registered",
+                row_count: 1,
+                sha256: &"b".repeat(64),
+                created_by: None,
+                api_key_id: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn overlap_needs_the_site_and_the_dates_and_skips_superseded(pool: PgPool) {
+        let keys = DataKeys::parse(&generate_key_line(1)).unwrap();
+        let blind = BlindIndexKey::parse(&generate_key_line(1)).unwrap();
+        let admin = person::create_person(&pool, &keys, &blind, "Ada Admin", None)
+            .await
+            .unwrap()
+            .id;
+        let (a, b) = (mk_site(&pool).await, mk_site(&pool).await);
+        let both = mk_batch(&pool, &[a, b], 2, 6).await;
+        let only_b = mk_batch(&pool, &[b], 2, 6).await;
+
+        let hits = overlapping(&pool, a, day(6), day(9)).await.unwrap();
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [both.id]);
+        assert!(
+            overlapping(&pool, a, day(7), day(9))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            overlapping(&pool, a, day(1), day(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            overlapping(&pool, b, day(3), day(3)).await.unwrap().len(),
+            2
+        );
+
+        assert!(
+            supersede(&pool, &keys, both.id, admin, REASON)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let hits = overlapping(&pool, b, day(3), day(3)).await.unwrap();
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [only_b.id]);
+        assert!(
+            overlapping(&pool, a, day(3), day(3))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_supersession_is_encrypted_once_and_append_only(pool: PgPool) {
+        let keys = DataKeys::parse(&generate_key_line(1)).unwrap();
+        let blind = BlindIndexKey::parse(&generate_key_line(1)).unwrap();
+        let admin = person::create_person(&pool, &keys, &blind, "Ada Admin", None)
+            .await
+            .unwrap()
+            .id;
+        let site = mk_site(&pool).await;
+        let batch = mk_batch(&pool, &[site], 2, 6).await;
+
+        let id = supersede(&pool, &keys, batch.id, admin, REASON)
+            .await
+            .unwrap()
+            .unwrap();
+        // The second mark is ignored: the first reason stays.
+        assert!(
+            supersede(&pool, &keys, batch.id, admin, "other")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let found = supersessions(&pool, &keys, &[batch.id]).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].reason, REASON);
+        assert_eq!(found[0].superseded_by, admin);
+
+        let blob: Vec<u8> =
+            sqlx::query_scalar("SELECT reason_enc FROM export_batch_supersession WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!blob.windows(REASON.len()).any(|w| w == REASON.as_bytes()));
+        // Bound to its row: another id cannot open it.
+        assert!(
+            open_str(
+                &keys,
+                SUPERSESSION_TABLE,
+                REASON_COLUMN,
+                Uuid::new_v4(),
+                &blob
+            )
+            .is_err()
+        );
+
+        for sql in [
+            "UPDATE export_batch_supersession SET reason_enc = '\\x00'",
+            "DELETE FROM export_batch_supersession",
+            "TRUNCATE export_batch_supersession",
+        ] {
+            assert!(sqlx::query(sql).execute(&pool).await.is_err(), "{sql}");
+        }
+    }
 }

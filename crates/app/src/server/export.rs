@@ -35,7 +35,7 @@ use super::hours::{HoursError, MAX_PERIOD_DAYS, check_period, day_bounds, hours_
 use super::staff::StaffEnv;
 use crate::api::export::{
     ExportBatchDto, ExportFileDto, ExportPreviewDto, ExportProblemsDto, ExportProfileDto,
-    MissingPayrollDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
+    MissingPayrollDto, SupersededDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
 };
 
 /// Rows of a preview.
@@ -129,9 +129,10 @@ impl From<HoursError> for ExportError {
             HoursError::NotFound => Self::NotFound,
             HoursError::Invalid(what) => Self::Invalid(what),
             HoursError::SameTime => Self::Invalid("time"),
-            HoursError::PeriodValidated | HoursError::Conflict(_) | HoursError::Internal => {
-                Self::Internal
-            }
+            HoursError::PeriodValidated
+            | HoursError::Conflict(_)
+            | HoursError::Exported { .. }
+            | HoursError::Internal => Self::Internal,
         }
     }
 }
@@ -885,13 +886,22 @@ pub async fn produce(
         return Err(ExportError::Invalid("future"));
     }
     let sel = &past.sel;
+    // The site locks of a reopen of a period come first: a reopen that commits before this
+    // export is seen by the render below, one that comes later waits and then sees the batch
+    // (and refuses, or supersedes it). Sorted, so two exports never wait for each other.
+    let mut tx = env.pool.begin().await?;
+    let mut locks = sel.site_ids.to_vec();
+    locks.sort_unstable();
+    locks.dedup();
+    for site_id in locks {
+        validation::lock_site(&mut tx, site_id).await?;
+    }
     let (output, basis) = render_output(env, profile, sel, now).await?;
     let (created_by, api_key_id) = match actor {
         Actor::Person(id) => (Some(id), None),
         Actor::ApiKey(id) => (None, Some(id)),
     };
     let profile_sha256 = export::sha256_hex(profile.toml.as_bytes());
-    let mut tx = env.pool.begin().await?;
     let batch = export_batch::insert(
         &mut *tx,
         &NewBatch {
@@ -1032,21 +1042,28 @@ pub async fn history(
     for stored in export_profile::list(env.pool).await? {
         profile_names.insert(stored.id.to_string(), stored.name);
     }
+    let batch_ids: Vec<Uuid> = batches.iter().map(|b| b.id).collect();
+    // Reasons are decrypted here, for HR and admins only (see `require_org_wide` above).
+    let mut marks: HashMap<Uuid, export_batch::Supersession> =
+        export_batch::supersessions(env.pool, env.keys, &batch_ids)
+            .await?
+            .into_iter()
+            .map(|s| (s.batch_id, s))
+            .collect();
     let mut people: HashMap<Uuid, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(batches.len());
     for b in batches {
         let created_by_name = match b.created_by {
             None => None,
-            Some(id) => match people.get(&id) {
-                Some(name) => name.clone(),
-                None => {
-                    let name = person::get_person(env.pool, env.keys, id)
-                        .await?
-                        .map(|p| p.display_name);
-                    people.insert(id, name.clone());
-                    name
-                }
-            },
+            Some(id) => person_name(env, &mut people, id).await?,
+        };
+        let superseded = match marks.remove(&b.id) {
+            None => None,
+            Some(s) => Some(SupersededDto {
+                at_ms: s.superseded_at.timestamp_millis(),
+                by_name: person_name(env, &mut people, s.superseded_by).await?,
+                reason: s.reason,
+            }),
         };
         out.push(ExportBatchDto {
             id: b.id,
@@ -1061,9 +1078,26 @@ pub async fn history(
             created_by_name,
             via_api: b.api_key_id.is_some(),
             created_at_ms: b.created_at.timestamp_millis(),
+            superseded,
         });
     }
     Ok(out)
+}
+
+/// The display name of a person, looked up once per history listing.
+async fn person_name(
+    env: &StaffEnv<'_>,
+    cache: &mut HashMap<Uuid, Option<String>>,
+    id: Uuid,
+) -> Result<Option<String>> {
+    if let Some(name) = cache.get(&id) {
+        return Ok(name.clone());
+    }
+    let name = person::get_person(env.pool, env.keys, id)
+        .await?
+        .map(|p| p.display_name);
+    cache.insert(id, name.clone());
+    Ok(name)
 }
 
 /// Regenerates a recorded export from its inputs and compares the checksum. False when the

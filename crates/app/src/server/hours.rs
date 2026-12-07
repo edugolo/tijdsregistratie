@@ -21,6 +21,7 @@ use store::repo::clock_note;
 use store::repo::contract::{self, Schedule};
 use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
+use store::repo::export_batch::{self, BatchSummary};
 use store::repo::role::{self, Role, StaffScope};
 use store::repo::site::{self, Site};
 use store::repo::time_event::{self, EventRow};
@@ -32,8 +33,8 @@ use super::signals::{self, rule_site};
 use super::staff::{self, StaffEnv};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
-    DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, HoursDto, PersonHoursDto,
-    RawEventDto, ValidationDto,
+    DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, ExportedBatchDto, HoursDto,
+    PersonHoursDto, RawEventDto, ValidationDto,
 };
 use crate::api::my_hours::{MyDayDto, MyHoursDto, MyWeekDto};
 
@@ -61,6 +62,10 @@ pub enum HoursError {
     SameTime,
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    /// The period was exported for payroll: only an admin reopens it, with a reason
+    /// ([`reopen_exported_period`]). Carries the exports, so the screen can say when.
+    #[error("period exported")]
+    Exported { batches: Vec<ExportedBatchDto> },
     #[error("internal error")]
     Internal,
 }
@@ -102,19 +107,25 @@ impl From<staff::StaffError> for HoursError {
 
 impl From<HoursError> for ServerFnError {
     fn from(e: HoursError) -> Self {
-        let (code, message) = match e {
+        let (code, message) = match &e {
             HoursError::Forbidden => (403, "forbidden"),
             HoursError::NotFound => (404, "not found"),
             HoursError::Invalid(_) => (400, "invalid input"),
             HoursError::PeriodValidated => (409, "period validated"),
             HoursError::SameTime => (400, "same-time"),
             HoursError::Conflict(_) => (409, "conflict"),
+            HoursError::Exported { .. } => (409, "period exported"),
             HoursError::Internal => (500, "internal error"),
+        };
+        // The details of an exported period are `ExportedBatchDto`s: dates and times only.
+        let details = match e {
+            HoursError::Exported { batches } => serde_json::to_value(batches).ok(),
+            _ => None,
         };
         ServerFnError::ServerError {
             message: message.to_string(),
             code,
-            details: None,
+            details,
         }
     }
 }
@@ -1028,7 +1039,46 @@ pub async fn validate_period(
     Ok(())
 }
 
-/// HR and admins only. Returns how many validations were reopened; none is `NotFound`.
+impl From<BatchSummary> for ExportedBatchDto {
+    fn from(b: BatchSummary) -> Self {
+        Self {
+            period_from: b.period_from,
+            period_to: b.period_to,
+            created_at_ms: ms(b.created_at),
+        }
+    }
+}
+
+/// Reopens the active validations that overlap the period, one audit row each. Call
+/// [`period_context`] first in the same transaction. None reopened is `NotFound`.
+async fn reopen_validations(
+    conn: &mut PgConnection,
+    scope: &StaffScope,
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<u32> {
+    let ids = validation::reopen(&mut *conn, site_id, from, to, scope.person_id).await?;
+    if ids.is_empty() {
+        return Err(HoursError::NotFound);
+    }
+    for id in &ids {
+        audit::record(
+            &mut *conn,
+            Some(scope.person_id),
+            "period.reopened",
+            "period_validation",
+            Some(*id),
+            &["reopened_at"],
+        )
+        .await?;
+    }
+    Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+}
+
+/// HR and admins only. Returns how many validations were reopened; none is `NotFound`. A period
+/// that was exported (an export that is not superseded) is refused with `Exported`: only
+/// [`reopen_exported_period`] reopens it.
 pub async fn reopen_period(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -1039,23 +1089,54 @@ pub async fn reopen_period(
     require_org_wide(scope)?;
     let mut tx = env.pool.begin().await?;
     period_context(env, &mut tx, site_id, from, to).await?;
-    let ids = validation::reopen(&mut tx, site_id, from, to, scope.person_id).await?;
-    if ids.is_empty() {
-        return Err(HoursError::NotFound);
+    let exported = export_batch::overlapping(&mut *tx, site_id, from, to).await?;
+    if !exported.is_empty() {
+        return Err(HoursError::Exported {
+            batches: exported.into_iter().map(Into::into).collect(),
+        });
     }
-    for id in &ids {
-        audit::record(
-            &mut *tx,
-            Some(scope.person_id),
-            "period.reopened",
-            "period_validation",
-            Some(*id),
-            &["reopened_at"],
-        )
-        .await?;
+    let n = reopen_validations(&mut tx, scope, site_id, from, to).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
+/// Admins only: reopens a period that was exported, with a reason. In one transaction the
+/// validations are reopened and every overlapping export is marked superseded (the reason is
+/// stored encrypted; audit rows hold ids and field names only). The site lock of
+/// [`period_context`] is the one an export takes before it records its batch, so an export and
+/// this reopen are one after the other: the export is either in the list or sees the reopened
+/// period. Returns how many validations were reopened.
+pub async fn reopen_exported_period(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    reason: &str,
+) -> Result<u32> {
+    require_admin(scope)?;
+    let reason = validate_reason(reason)?;
+    let mut tx = env.pool.begin().await?;
+    period_context(env, &mut tx, site_id, from, to).await?;
+    let exported = export_batch::overlapping(&mut *tx, site_id, from, to).await?;
+    let n = reopen_validations(&mut tx, scope, site_id, from, to).await?;
+    for batch in &exported {
+        let marked =
+            export_batch::supersede(&mut *tx, env.keys, batch.id, scope.person_id, &reason).await?;
+        if marked.is_some() {
+            audit::record(
+                &mut *tx,
+                Some(scope.person_id),
+                "export_batch.superseded",
+                "export_batch",
+                Some(batch.id),
+                &["superseded_at", "reason"],
+            )
+            .await?;
+        }
     }
     tx.commit().await?;
-    Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    Ok(n)
 }
 
 // --- contract data ---
@@ -3787,5 +3868,190 @@ mod tests {
         // A period that starts mid-week only counts the days it holds.
         let part = my_hours(&e, s.emp_a, d(4), d(8), now()).await.unwrap();
         assert_eq!(part.weeks, [week(2, 0, 1140)]);
+    }
+    // --- reopen after export ---
+
+    const EXPORT_REASON: &str = "payroll received a wrong total";
+
+    async fn record_export(pool: &PgPool, sites: &[Uuid], from: u32, to: u32) -> Uuid {
+        export_batch::insert(
+            pool,
+            &export_batch::NewBatch {
+                profile: "generic-csv",
+                profile_sha256: &"a".repeat(64),
+                period_from: d(from),
+                period_to: d(to),
+                site_ids: sites,
+                time_basis: "registered",
+                row_count: 1,
+                sha256: &"b".repeat(64),
+                created_by: None,
+                api_key_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn is_validated(pool: &PgPool, site: Uuid, date: u32) -> bool {
+        validation::is_validated(pool, &[site], d(date))
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_exported_period_is_refused_by_the_plain_reopen(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_a], 2, 6).await;
+        for who in [&s.hr, &s.admin] {
+            let Err(HoursError::Exported { batches }) =
+                reopen_period(&e, who, s.site_a, d(1), d(7)).await
+            else {
+                panic!("expected Exported");
+            };
+            assert_eq!(batches.len(), 1);
+            assert_eq!((batches[0].period_from, batches[0].period_to), (d(2), d(6)));
+        }
+        assert!(is_validated(&pool, s.site_a, 3).await);
+        let err = ServerFnError::from(
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+                .await
+                .unwrap_err(),
+        );
+        assert!(matches!(
+            err,
+            ServerFnError::ServerError { code: 409, ref message, details: Some(_) }
+                if message == "period exported"
+        ));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn exports_of_other_sites_or_dates_do_not_block_a_reopen(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_b], 1, 7).await;
+        record_export(&pool, &[s.site_a], 8, 9).await;
+        assert_eq!(
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn only_an_admin_with_a_reason_reopens_an_exported_period(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_a], 2, 6).await;
+        for who in [&s.hr, &s.mgr_a, &s.mgr_b] {
+            let r = reopen_exported_period(&e, who, s.site_a, d(1), d(7), EXPORT_REASON).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        }
+        for reason in ["", "  ", "ab", "bad\u{7}reason"] {
+            let r = reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), reason).await;
+            assert_eq!(r.unwrap_err(), HoursError::Invalid("reason"), "{reason:?}");
+        }
+        assert!(is_validated(&pool, s.site_a, 3).await);
+        let supersessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM export_batch_supersession")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(supersessions, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_admin_reopen_supersedes_the_export_and_keeps_the_reason_private(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let both = record_export(&pool, &[s.site_a, s.site_b], 2, 6).await;
+        let other_dates = record_export(&pool, &[s.site_a], 8, 9).await;
+        let n = reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), EXPORT_REASON)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(!is_validated(&pool, s.site_a, 3).await);
+
+        let marks = export_batch::supersessions(&pool, &k.0, &[both, other_dates])
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].batch_id, both);
+        assert_eq!(marks[0].reason, EXPORT_REASON);
+        assert_eq!(marks[0].superseded_by, s.admin.person_id);
+
+        // Neither the table nor the audit log holds the reason; the audit log names the fields.
+        let blob: Vec<u8> = sqlx::query_scalar("SELECT reason_enc FROM export_batch_supersession")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !blob
+                .windows(EXPORT_REASON.len())
+                .any(|w| w == EXPORT_REASON.as_bytes())
+        );
+        let audit_rows: String =
+            sqlx::query_scalar("SELECT string_agg(a::text, ' ') FROM audit_log a")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!audit_rows.contains("payroll"), "reason in the audit log");
+        let dump = audit_dump(&pool).await;
+        assert_eq!(dump.matches("export_batch.superseded").count(), 1);
+        assert_eq!(dump.matches("period.reopened").count(), 1);
+
+        // The superseded export no longer blocks: validate again, reopen the plain way.
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_export_after_the_reopen_locks_the_period_again(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_a], 2, 6).await;
+        reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), EXPORT_REASON)
+            .await
+            .unwrap();
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let second = record_export(&pool, &[s.site_a], 2, 6).await;
+        let Err(HoursError::Exported { batches }) =
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7)).await
+        else {
+            panic!("expected Exported");
+        };
+        assert_eq!(batches.len(), 1, "only the new export counts: {second}");
     }
 }

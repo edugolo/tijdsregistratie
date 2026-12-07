@@ -14,6 +14,9 @@ priority. Details of what shipped live in `docs/plan.md`.
   that cannot scan it. Rate limited, stored as an HMAC, audited as link or code.
 - **Clear export feedback.** Downloaden says why it is disabled, refuses zero-row exports and names
   the file and row count on success.
+- **Lock after export.** An exported period cannot be reopened by HR. An admin can, as an exceptional
+  action with a mandatory reason; the audit log records it and the overlapping exports are marked
+  superseded in the export history.
 
 ## Planned
 
@@ -51,10 +54,6 @@ sensible defaults.
   only when installed), otherwise e-mail.
 - **Periodic follow-up.** An overview of too many and too few hours per person, weekly by default;
   frequency configurable per organisation, overridable per site.
-- **Lock after export.** HR and admins can reopen a validated period even after it was exported
-  (`reopen_period` in `crates/app/src/server/hours.rs` does not look at `export_batch`), which can
-  leave payroll and the app disagreeing. Idea: an exported period is locked; unlocking is an
-  exceptional admin action with a mandatory reason, audited, and marks the export as superseded.
 - **Managers and sites.** No separate regional-manager role: a manager can already hold several
   sites, and a site several managers (`role_assignment` per person, role and site). Check the
   People screen and add browser tests for both cases.

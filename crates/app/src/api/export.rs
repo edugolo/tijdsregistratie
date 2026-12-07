@@ -177,6 +177,17 @@ pub struct ExportBatchDto {
     pub created_by_name: Option<String>,
     pub via_api: bool,
     pub created_at_ms: i64,
+    /// Set when an admin reopened the period afterwards: the hours may differ from this export.
+    pub superseded: Option<SupersededDto>,
+}
+
+/// An export that was superseded: an admin reopened its period.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SupersededDto {
+    pub at_ms: i64,
+    pub by_name: Option<String>,
+    /// Free text an admin typed. Show it apart from the text around it.
+    pub reason: String,
 }
 
 /// Shipped profiles and custom ones. HR sees active custom profiles only; admins all.

@@ -924,6 +924,43 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
   await history.getByRole('button', { name: 'Controleren' }).first().click();
   await expect(history.getByText('Klopt').first()).toBeVisible();
 
+  // An exported period is locked: the plain reopen is refused with the date of the export, and
+  // only an admin goes on, with a reason.
+  await page.goto('/beheer/uren');
+  await page.getByRole('button', { name: 'Andere periode', exact: true }).click();
+  const exportedDay = await orgYesterday(page);
+  await page.locator('#hours-from').fill(exportedDay);
+  await page.locator('#hours-to').fill(exportedDay);
+  await page.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true }).click();
+  const bar = page.getByRole('group', { name: /Validatie van/ });
+  await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
+  await bar.getByRole('button', { name: 'Heropenen' }).click();
+  await bar.getByRole('button', { name: 'Ja', exact: true }).click();
+  const warning = bar.getByRole('alert').filter({ hasText: 'Deze periode is al geëxporteerd op' });
+  await expect(warning).toContainText('Heropenen kan alleen een beheerder, met een reden.');
+  await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
+  await shot(page, '34-admin-reopen-exported-warning');
+  await warning.getByRole('button', { name: 'Toch heropenen' }).click();
+  await warning.getByRole('button', { name: 'Heropenen', exact: true }).click();
+  await expect(warning.getByText('Geef een reden van 3 tot 500 tekens.')).toBeVisible();
+  await warning.locator('#reopen-exported-reason').fill('Loonadministratie meldde een fout');
+  await shot(page, '35-admin-reopen-exported-reason');
+  await warning.getByRole('button', { name: 'Heropenen', exact: true }).click();
+  await expect(bar).toContainText('Niet gevalideerd');
+  await expect(warning).toHaveCount(0);
+  // Validate again, so the later scenarios start from the same state.
+  await bar.getByRole('button', { name: 'Periode valideren' }).click();
+  await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
+  await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
+
+  // The history marks the export as replaced, with the time and the reason.
+  await openExportForYesterday(page);
+  const replaced = page.locator('table').last().locator('tbody tr').first();
+  await expect(replaced.getByText('Vervangen', { exact: true })).toBeVisible();
+  await expect(replaced).toContainText('Heropend door Beheerder Test op');
+  await expect(replaced).toContainText('Loonadministratie meldde een fout');
+  await shot(page, '36-admin-export-history-replaced');
+
   // A period that includes today exports the finished days only and says so.
   await page.goto('/beheer/uren');
   await page.getByRole('button', { name: 'Export', exact: true }).click();

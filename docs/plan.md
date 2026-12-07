@@ -275,7 +275,16 @@ Encrypted columns marked 🔒.
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
   API (`GET /people`).
-- Reserved for next steps: `export_batch`.
+- `export_batch_supersession` — id, batch_id (unique, references `export_batch`), superseded_at,
+  superseded_by, reason_enc 🔒 (`Encrypted<String>`, associated data `export_batch_supersession ||
+  reason || id`); **append-only**, no `TRUNCATE`. A period that was exported is locked: HR's reopen
+  answers `409 period exported`; only an admin reopens it (`reopen_exported_period`, mandatory
+  reason 3 to 500 characters), and in the same transaction every overlapping export (same site in
+  `site_ids`, overlapping dates, not yet superseded) gets a row here. Audit: `period.reopened` and
+  `export_batch.superseded` (ids and field names, never the reason). The reason is decrypted only
+  for the export history (HR and admins). Exports and reopens of a site serialise on the site's
+  validation advisory lock. A superseded export no longer blocks a later reopen; a new export of
+  the re-validated period locks it again.
 
 ## 10. Repository layout
 
