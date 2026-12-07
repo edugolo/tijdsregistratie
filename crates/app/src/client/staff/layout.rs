@@ -47,7 +47,7 @@ impl StaffNav {
         match route {
             Route::StaffTodayPage {} => Some(Self::Today),
             Route::StaffPeoplePage { .. } => Some(Self::People),
-            Route::StaffHoursPage {} => Some(Self::Hours),
+            Route::StaffHoursPage { .. } => Some(Self::Hours),
             Route::StaffSettingsPage {} => Some(Self::Settings),
             _ => None,
         }

@@ -30,9 +30,10 @@ pub fn initial_view(
     })
 }
 
-/// The card, or nothing while loading and where notifications cannot be offered.
+/// The card, or nothing while loading and where notifications cannot be offered. `staff` gives
+/// it the text for managers, HR and admins; it is the same subscription for every role.
 #[component]
-pub fn Notifications() -> Element {
+pub fn Notifications(#[props(default)] staff: bool) -> Element {
     let config = use_resource(|| async { push_config().await.ok() });
     let mut view = use_signal(|| None::<NotificationsView>);
 
@@ -79,7 +80,7 @@ pub fn Notifications() -> Element {
 
     match view() {
         Some(view) => rsx! {
-            NotificationsCard { view, on_enable: enable, on_disable: disable }
+            NotificationsCard { view, on_enable: enable, on_disable: disable, staff }
         },
         None => rsx! {},
     }

@@ -28,6 +28,9 @@ pub fn NotificationsCard(
     view: NotificationsView,
     on_enable: EventHandler<()>,
     on_disable: EventHandler<()>,
+    /// The text for staff: what a manager is told about, not the forgotten stop.
+    #[props(default)]
+    staff: bool,
 ) -> Element {
     let offer = matches!(
         view,
@@ -40,7 +43,13 @@ pub fn NotificationsCard(
                 {fl!(LANGUAGE_LOADER, "notifications-title")}
             }
             if offer {
-                p { {fl!(LANGUAGE_LOADER, "notifications-body")} }
+                p {
+                    if staff {
+                        {fl!(LANGUAGE_LOADER, "notifications-body-staff")}
+                    } else {
+                        {fl!(LANGUAGE_LOADER, "notifications-body")}
+                    }
+                }
                 if view == NotificationsView::Failed {
                     p { role: "alert", {fl!(LANGUAGE_LOADER, "notifications-failed")} }
                 }

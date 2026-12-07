@@ -183,6 +183,11 @@ pub struct DayStatus {
     /// The start that is still open when this person should be nudged to stop (see
     /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
     pub forgot_stop: Option<DateTime<Utc>>,
+    /// When the stop that `stop` is about happened; filled in by [`day_statuses`].
+    pub stop_at: Option<DateTime<Utc>>,
+    /// The school that decides the day (where its first event was recorded); filled in by
+    /// [`day_statuses`].
+    pub day_site: Option<Uuid>,
 }
 
 /// Status from the latest effective event of a day (one person). `zones` holds the zone status of
@@ -202,6 +207,8 @@ pub fn day_status(
             flagged: None,
             stop: None,
             forgot_stop: None,
+            stop_at: None,
+            day_site: None,
         };
     };
     let time = signals::clock(latest.event.at, tz);
@@ -219,6 +226,8 @@ pub fn day_status(
         flagged,
         stop: None,
         forgot_stop: None,
+        stop_at: None,
+        day_site: None,
     }
 }
 
@@ -700,11 +709,14 @@ pub(super) async fn day_statuses(
                 FORGOT_STOP_GRACE_MINUTES,
                 now,
             );
+            let stop_at = stop.and(t.effective.last()).map(|last| last.event.at);
             DayStatus {
                 today,
                 flagged,
                 stop,
                 forgot_stop,
+                stop_at,
+                day_site: site,
             }
         })
         .collect())

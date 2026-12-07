@@ -638,7 +638,7 @@ day off simply counts as a positive difference.
 ## Periodic follow-up
 
 An overview for managers, HR and admins of too many and too few hours per person over the last
-closed period: tab "Opvolging" in Uren. In-app only; notifying through Web Push is in the ROADMAP.
+closed period: tab "Opvolging" in Uren. Notifying managers and HR through Web Push is described under "Web Push for managers".
 
 - **Frequency**: `organisation_settings.follow_up_period` (`week` default, `two_weeks`, `month`) and a
   nullable override `site.follow_up_period` (NULL = as the organisation), set in the Signals card and
@@ -714,6 +714,36 @@ the channel: build a `push::Notice`, call `server::push::Sender::send`.
   recording transport, a 410 deleting the subscription), e2e (the card renders, the blocked path,
   and subscribing when the browser allows it; delivery itself is never tested).
 
+## Web Push for managers
+
+Two more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
+to `forgot_stop`; shared loop `push::spawn_scheduler` and delivery `push::Deliveries`). Never in a
+request: clocking does not wait for push.
+
+- **Early or late stop.** For managers with a subscription, the employees of their schools are
+  taken through `staff::day_statuses` (`DayStatus::stop`, `stop_at`, `day_site` are new). A stop
+  at least 10 minutes old goes to the managers of `day_site`, the school that decides the day
+  (first event's school; without one, the person's own schools), never to the employee
+  themselves, never to HR or admins for every stop. Claim per (manager, stop event id, kind
+  `stop-deviation`) in the new table `push_event_notice` (ids and `sent_at` only, no foreign key
+  on `event_id` since a correction can add the stop), released when nothing was delivered, purged
+  after 90 days with `push_notice_sent`. Payload: "Vroeger gestopt" / "Later gestopt", body "{name}
+  stopte {duration} vroeger dan het contract." plus " Er is een reden." when a `clock_note`
+  exists, url `/beheer`. The name is decrypted at send time and only travels in the encrypted
+  payload (RFC 8291); the reason text is never read into the payload. A stop after 23:50 local is
+  not told (today's statuses only).
+- **Follow-up period closed.** On the first day of a new period (`closed_on_eve`), from 07:00
+  organisation time, per recipient: HR members (all active schools) and managers (their schools;
+  somebody both is HR), per period kind among the schools' effective periods (a school's own
+  frequency, else the organisation's). The count is the people outside the margin of
+  `follow_up::follow_up` for those schools, merged by person. Claim in `push_notice_sent` with
+  kind `follow-up-{period}` and day = the period's last day, made before the count and kept when
+  the count is 0 (so it is counted once, not every minute). Payload "Opvolging klaar", "{n} mensen
+  werkten te veel of te weinig in {period}.", url `/beheer/uren?tab=opvolging` (`?tab=` on
+  `/beheer/uren` opens the tab). Missed when the server is down the whole first day.
+- **Switch**: one per person (the existing subscription); the "Meldingen" card is shown to staff in
+  Instellingen, Mijn toestellen, with its own text. No per-kind settings yet.
+
 ## Reason for an early or late stop
 
 A stop that leaves the day outside the margin (above) gets an optional reason from the employee,
@@ -733,7 +763,7 @@ and the manager sees it in the app. No migration: the reason is a `clock_note` o
   with the coordinates. `add_clock_note` accepts a stop in the zone when it was early or late.
 - **Staff** (existing scope rules): `TodayRowDto.stop_deviation` and `DayDetailDto.stop_deviation`;
   Vandaag lists the person under "Aandacht nodig" with the chip and the reason, the Uren day detail
-  shows the chip and the reason. Second channel (Web Push) and exceptions: ROADMAP.
+  shows the chip and the reason. Managers also get a Web Push (see "Web Push for managers"); exceptions: ROADMAP.
 
 ## v0.0.1: signals for missing registrations (lastenboek 6.1)
 

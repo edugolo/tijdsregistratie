@@ -206,4 +206,11 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   The permission prompt only appears after the tap, never on load. The notice itself reads "Nog
   aan het werk?" / "Je bent om 07:42 gestart en nog niet gestopt. Vergeten te stoppen?" and
   opens the app.
+- Staff (manager, HR, admin) get the same card in Instellingen, "Mijn toestellen", under the device
+  list, with the text "Krijg een melding als iemand van je vestiging vroeger of later stopt, en
+  wanneer een opvolgingsperiode afloopt." It is the same subscription whatever the roles, one
+  switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
+  stopte 25 min vroeger dan het contract." (plus "Er is een reden." when there is one) and open
+  Vandaag, and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
+  tot zo 8 mrt." which opens Uren, Opvolging (`/beheer/uren?tab=opvolging`).
 - Opening the installed app goes straight to E4/E5 when the session is valid.

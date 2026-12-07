@@ -8,20 +8,16 @@
 //! A person gets the notice at most once per day: the `push_notice_sent` row is claimed first, so
 //! several app instances never both send it.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use i18n_embed_fl::fl;
-use push::{Notice, Outcome, Transport};
+use push::{Notice, Transport};
 use store::repo::push as repo;
 use store::repo::settings;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 
 use super::hours::local_date;
-use super::push::Sender;
+use super::push::{Deliveries, MAX_PER_RUN, Sender, spawn_scheduler};
 use super::signals;
 use super::staff::{Result, StaffEnv, day_statuses};
 use super::state::AppState;
@@ -32,9 +28,6 @@ use crate::client::i18n::LANGUAGE_LOADER;
 pub const KIND: &str = "forgot-stop";
 const RUN_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_RUN_AFTER: Duration = Duration::from_secs(30);
-/// People handled at the same time, and at most per run (the rest follows five minutes later).
-const CONCURRENT_PEOPLE: usize = 8;
-const MAX_PER_RUN: usize = 200;
 
 /// Starts the background task when Web Push is configured; otherwise logs that it is off. Must be
 /// called inside the tokio runtime.
@@ -45,29 +38,12 @@ pub fn spawn(state: &AppState) {
     };
     tracing::info!("web push enabled");
     let state = state.clone();
-    tokio::spawn(async move {
-        let mut interval =
-            tokio::time::interval_at(tokio::time::Instant::now() + FIRST_RUN_AFTER, RUN_EVERY);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            // Each run in a task of its own: a panic ends that run, not the scheduler.
-            let run = tokio::spawn({
-                let state = state.clone();
-                let sender = service.sender.clone();
-                async move {
-                    let env = StaffEnv::new(&state);
-                    run_once(&env, &sender, Utc::now()).await
-                }
-            });
-            match run.await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(sent)) => tracing::info!(sent, "forgot-stop notices sent"),
-                Ok(Err(e)) => {
-                    tracing::warn!(error = ?e, "forgot-stop run failed; retrying next time")
-                }
-                Err(e) => tracing::error!(panicked = e.is_panic(), "forgot-stop run aborted"),
-            }
+    spawn_scheduler("forgot-stop", FIRST_RUN_AFTER, RUN_EVERY, move || {
+        let state = state.clone();
+        let sender = service.sender.clone();
+        async move {
+            let env = StaffEnv::new(&state);
+            run_once(&env, &sender, Utc::now()).await
         }
     });
 }
@@ -95,10 +71,7 @@ pub async fn run_once<T: Transport + 'static>(
     let statuses = day_statuses(env, &people, now).await?;
     let tz = settings::get_settings(env.pool).await?.timezone;
     let today = local_date(tz, now);
-    // Every task takes a permit before it touches the database or the network, so a run never
-    // holds more than this many connections.
-    let permits = Arc::new(Semaphore::new(CONCURRENT_PEOPLE));
-    let mut tasks: JoinSet<bool> = JoinSet::new();
+    let mut deliveries = Deliveries::default();
     let mut claimed = 0;
     for (person, status) in people.into_iter().zip(statuses) {
         let Some(since) = status.forgot_stop else {
@@ -111,40 +84,24 @@ pub async fn run_once<T: Transport + 'static>(
             continue;
         }
         claimed += 1;
-        let notice = notice(&signals::clock(since, tz));
-        let (sender, permits, pool) = (sender.clone(), permits.clone(), env.pool.clone());
-        tasks.spawn(async move {
-            let _permit = permits.acquire_owned().await.ok();
-            let delivered = match sender.send(person, &notice).await {
-                Ok(outcomes) => outcomes.iter().any(|(_, o)| *o == Outcome::Delivered),
-                Err(e) => {
-                    tracing::warn!(error = ?e, "forgot-stop notice not sent");
-                    false
+        let pool = env.pool.clone();
+        deliveries.add(
+            sender,
+            person,
+            notice(&signals::clock(since, tz)),
+            async move {
+                if let Err(e) = repo::release_notice(&pool, person, KIND, today).await {
+                    tracing::warn!(error = %e, "forgot-stop claim not released");
                 }
-            };
-            if !delivered && let Err(e) = repo::release_notice(&pool, person, KIND, today).await {
-                tracing::warn!(error = %e, "forgot-stop claim not released");
-            }
-            delivered
-        });
+            },
+        );
     }
-    let mut delivered = 0;
-    while let Some(done) = tasks.join_next().await {
-        match done {
-            Ok(true) => delivered += 1,
-            Ok(false) => {}
-            Err(e) => tracing::warn!(panicked = e.is_panic(), "forgot-stop task failed"),
-        }
-    }
-    Ok(delivered)
+    Ok(deliveries.finish().await)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use chrono::{NaiveDate, TimeZone};
-    use crypto::{BlindIndexKey, DataKeys, generate_key_line};
     use push::Outcome;
     use sqlx::PgPool;
     use store::repo::role::{self, Role};
@@ -154,33 +111,7 @@ mod tests {
 
     use super::*;
     use crate::server::push as channel;
-    use crate::server::push::testing::Recording;
-
-    /// The generator point of P-256 and an authentication secret, base64url.
-    const POINT: &str =
-        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
-    const AUTH: &str = "_ordMnz7uTCmrpBTeUV4Bw";
-
-    struct Fixture {
-        keys: Arc<DataKeys>,
-        blind: BlindIndexKey,
-    }
-
-    fn fixture() -> Fixture {
-        Fixture {
-            keys: Arc::new(DataKeys::parse(&generate_key_line(1)).unwrap()),
-            blind: BlindIndexKey::parse(&generate_key_line(1)).unwrap(),
-        }
-    }
-
-    fn env<'a>(pool: &'a PgPool, f: &'a Fixture) -> StaffEnv<'a> {
-        StaffEnv {
-            pool,
-            keys: &f.keys,
-            blind: &f.blind,
-            app_origin: "https://tijd.example.org",
-        }
-    }
+    use crate::server::push::testing::{AUTH, Fixture, POINT, env, fixture, recording_sender};
 
     /// Tuesday 10 March 2026 at `h:m` UTC (Brussels is UTC+1 then).
     fn at(h: u32, m: u32) -> DateTime<Utc> {
@@ -260,18 +191,6 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap()
-    }
-
-    fn recording_sender(
-        pool: &PgPool,
-        f: &Fixture,
-        outcome: Outcome,
-    ) -> (Sender<Recording>, Arc<Recording>) {
-        let transport = Arc::new(Recording::new(outcome));
-        (
-            Sender::new(pool.clone(), f.keys.clone(), transport.clone()),
-            transport,
-        )
     }
 
     #[test]

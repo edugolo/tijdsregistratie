@@ -1,18 +1,22 @@
 //! The Web Push channel: the sender (any notice to any person's subscriptions) and the
 //! subscription logic behind the `api::push` server functions. The channel is generic: a
-//! notification kind builds a [`Notice`] and calls [`Sender::send`]; the first is "forgot to stop"
-//! (`forgot_stop`).
+//! notification kind builds a [`Notice`] and calls [`Sender::send`]: "forgot to stop"
+//! (`forgot_stop`) and the notices to managers (`staff_notices`). The scheduler loop and the
+//! delivery of claimed notices are shared here.
 //!
 //! Subscriptions are personal data (encrypted in the repository); nothing here logs an endpoint or
 //! a key, only subscription ids. Sending never runs in a request: the scheduler does it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crypto::DataKeys;
 use push::{Notice, Outcome, Target, Transport, WebPush, validate_subscription};
 use sqlx::PgPool;
 use store::repo::push as repo;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use super::config::AppConfig;
@@ -21,6 +25,9 @@ use crate::api::push::PushConfigDto;
 
 /// How many deliveries run at the same time.
 const CONCURRENT_DELIVERIES: usize = 8;
+/// People handled at the same time in one run, and at most per run by the schedulers.
+pub const CONCURRENT_PEOPLE: usize = 8;
+pub const MAX_PER_RUN: usize = 200;
 
 /// The configured channel: what the browser needs and the sender. Present in the application
 /// state only when Web Push is configured.
@@ -138,6 +145,107 @@ impl<T: Transport> Sender<T> {
     }
 }
 
+/// Runs `run` first after `first_run_after`, then every `run_every`, for as long as the server
+/// lives. Each run is a task of its own: a panic ends that run, not the scheduler; an error is
+/// logged and retried next time. `run` returns how many notices it delivered.
+pub fn spawn_scheduler<F, Fut>(
+    name: &'static str,
+    first_run_after: Duration,
+    run_every: Duration,
+    run: F,
+) where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<usize>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + first_run_after, run_every);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match tokio::spawn(run()).await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(sent)) => tracing::info!(sent, scheduler = name, "push notices sent"),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = ?e, scheduler = name, "push run failed; retrying next time")
+                }
+                Err(e) => {
+                    tracing::error!(
+                        panicked = e.is_panic(),
+                        scheduler = name,
+                        "push run aborted"
+                    )
+                }
+            }
+        }
+    });
+}
+
+/// Sends a notice that was claimed: true when at least one of the person's browsers got it.
+pub async fn send_claimed<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &Notice) -> bool {
+    match sender.send(person, notice).await {
+        Ok(outcomes) => outcomes.iter().any(|(_, o)| *o == Outcome::Delivered),
+        Err(e) => {
+            tracing::warn!(error = ?e, tag = %notice.tag, "push notice not sent");
+            false
+        }
+    }
+}
+
+/// The claimed notices of one run, delivered with at most [`CONCURRENT_PEOPLE`] people at the same
+/// time: every task takes a permit before it touches the database or the network, so a run never
+/// holds more than that many connections.
+pub struct Deliveries {
+    permits: Arc<Semaphore>,
+    tasks: JoinSet<bool>,
+}
+
+impl Default for Deliveries {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(CONCURRENT_PEOPLE)),
+            tasks: JoinSet::new(),
+        }
+    }
+}
+
+impl Deliveries {
+    /// Sends `notice` to `person` in a task of its own. `release` gives the claim back and only
+    /// runs when nothing could be delivered, so the next run tries again.
+    pub fn add<T: Transport + 'static>(
+        &mut self,
+        sender: &Sender<T>,
+        person: Uuid,
+        notice: Notice,
+        release: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let (sender, permits) = (sender.clone(), self.permits.clone());
+        self.tasks.spawn(async move {
+            // Only closed when the semaphore is dropped, which never happens while sending.
+            let _permit = permits.acquire_owned().await.ok();
+            let delivered = send_claimed(&sender, person, &notice).await;
+            if !delivered {
+                release.await;
+            }
+            delivered
+        });
+    }
+
+    /// Waits for all deliveries; returns how many people had the notice delivered to at least one
+    /// of their browsers.
+    pub async fn finish(mut self) -> usize {
+        let mut delivered = 0;
+        while let Some(done) = self.tasks.join_next().await {
+            match done {
+                Ok(true) => delivered += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(panicked = e.is_panic(), "push delivery task failed"),
+            }
+        }
+        delivered
+    }
+}
+
 /// Stores the current person's subscription as the browser reported it. The endpoint must be an
 /// https URL on a public host (see `push::validate_subscription`); the keys must have the right
 /// size. The same browser again updates its subscription; a person keeps at most
@@ -181,9 +289,52 @@ pub async fn status(env: &StaffEnv<'_>, person_id: Uuid) -> Result<bool> {
 
 #[cfg(test)]
 pub(super) mod testing {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
+    use crypto::{BlindIndexKey, DataKeys, generate_key_line};
     use push::{Outcome, Target, Transport};
+    use sqlx::PgPool;
+
+    use super::Sender;
+    use crate::server::staff::StaffEnv;
+
+    /// The generator point of P-256 and an authentication secret, base64url: a valid subscription.
+    pub const POINT: &str =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+    pub const AUTH: &str = "_ordMnz7uTCmrpBTeUV4Bw";
+
+    pub struct Fixture {
+        pub keys: Arc<DataKeys>,
+        pub blind: BlindIndexKey,
+    }
+
+    pub fn fixture() -> Fixture {
+        Fixture {
+            keys: Arc::new(DataKeys::parse(&generate_key_line(1)).unwrap()),
+            blind: BlindIndexKey::parse(&generate_key_line(1)).unwrap(),
+        }
+    }
+
+    pub fn env<'a>(pool: &'a PgPool, f: &'a Fixture) -> StaffEnv<'a> {
+        StaffEnv {
+            pool,
+            keys: &f.keys,
+            blind: &f.blind,
+            app_origin: "https://tijd.example.org",
+        }
+    }
+
+    pub fn recording_sender(
+        pool: &PgPool,
+        f: &Fixture,
+        outcome: Outcome,
+    ) -> (Sender<Recording>, Arc<Recording>) {
+        let transport = Arc::new(Recording::new(outcome));
+        (
+            Sender::new(pool.clone(), f.keys.clone(), transport.clone()),
+            transport,
+        )
+    }
 
     /// Records what would have been sent and answers with a fixed outcome.
     pub struct Recording {

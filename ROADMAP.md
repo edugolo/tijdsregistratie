@@ -29,16 +29,14 @@ sensible defaults.
   triggers on `time_event`); a correction is a new row with a reason. The Uren day detail only says
   "tijd aangepast naar 08:00": it should say "08:12 aangepast naar 08:00", with the original visible
   next to the effective time and in the correction report. Small; may move into the core work.
-- **Early or late stop: second channel and individual agreements.** The reason, the in-app notice
-  and days off (school holidays, closed days) are shipped (see the changelog). Still to do: tell
-  the manager through a second channel (Web Push for installed PWAs, the channel exists since "Forgot to stop") and
+- **Early or late stop: individual agreements.** The reason, the in-app notice, the manager's Web
+  Push and days off (school holidays, closed days) are shipped (see the changelog). Still to do:
   individual agreements (a person who stops early by arrangement) so they do not count as early or
   late.
 - **Forgot to stop: manager notice.** The employee gets a Web Push "Nog aan het werk?" when the day
   runs past the contract plus margin plus 30 minutes (shipped, see the changelog; iOS 16.4+ only when
-  installed). Still to do: the same for the manager, and e-mail for people without Web Push.
-- **Notify when a follow-up period closes.** The in-app follow-up exists (Uren, Opvolging); send the
-  manager a Web Push when the period of their site closes and people have too many or too few hours.
+  installed). Still to do: the same for the manager, and e-mail for people without Web Push (also
+  for the manager notices of early or late stops and closed follow-up periods).
 - **Campuses.** A campus is a site with its own coordinates and radius, and a person can be linked
   to several sites; the clock check uses all of them. Missing: grouping sites under one unit for
   overviews and cost centres.

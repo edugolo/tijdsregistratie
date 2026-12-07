@@ -1399,6 +1399,23 @@ test('7o. employee switches on notifications: the card is offered and reports wh
   expect(cspViolations(ilse)).toEqual([]);
 });
 
+test('7p. staff see the notifications card in Mijn toestellen with the text for managers', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
+  const intro = page.getByText(
+    'Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt.',
+  );
+  const blocked = page.getByText(/^Je browser blokkeert meldingen\./);
+  // Headless Chromium reports notifications as denied; a browser that can still ask offers the button.
+  await expect(intro.or(blocked)).toBeVisible();
+  await shot(page, '47-admin-notifications');
+  // The link in a follow-up notice opens the tab straight away.
+  await page.goto('/beheer/uren?tab=opvolging');
+  await expect(page.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

@@ -19,6 +19,7 @@ use crate::api::hours::set_site_cost_centre;
 use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_status};
 use crate::api::staff::{list_sites, save_site, set_site_active};
 use crate::client::components::AppearancePicker;
+use crate::client::employee::Notifications;
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::setup::OrgSettingsPage;
 use i18n_embed_fl::fl;
@@ -118,6 +119,7 @@ pub fn StaffSettingsPage() -> Element {
                         },
                         Section::Devices => rsx! {
                             MyDevices { person_id: ctx.person_id, first_name: ctx.first_name.clone() }
+                            Notifications { staff: true }
                         },
                     }
                 }

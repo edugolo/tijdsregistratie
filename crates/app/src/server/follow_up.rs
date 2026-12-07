@@ -28,6 +28,15 @@ fn closed_period(period: FollowUpPeriod, today: NaiveDate, back: u32) -> (NaiveD
     range
 }
 
+/// The period that closed yesterday, when `today` is the first day of a new period.
+pub(super) fn closed_on_eve(
+    period: FollowUpPeriod,
+    today: NaiveDate,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let (from, to) = previous_period(period, today);
+    (to.succ_opt() == Some(today)).then_some((from, to))
+}
+
 /// The people with a contract whose difference is not 0, split in too many and too few hours,
 /// each the largest difference first (then by name).
 fn split(people: Vec<PersonHoursDto>) -> (Vec<FollowUpRowDto>, Vec<FollowUpRowDto>) {
@@ -133,6 +142,21 @@ mod tests {
             closed_period(FollowUpPeriod::Week, d(2026, 3, 9), 0),
             (d(2026, 3, 2), d(2026, 3, 8))
         );
+    }
+
+    #[test]
+    fn a_period_has_closed_on_the_eve_only_on_the_first_day_of_the_next() {
+        // Monday 9 March 2026 starts a week; 1 March starts a month.
+        assert_eq!(
+            closed_on_eve(FollowUpPeriod::Week, d(2026, 3, 9)),
+            Some((d(2026, 3, 2), d(2026, 3, 8)))
+        );
+        assert_eq!(closed_on_eve(FollowUpPeriod::Week, d(2026, 3, 10)), None);
+        assert_eq!(
+            closed_on_eve(FollowUpPeriod::Month, d(2026, 3, 1)),
+            Some((d(2026, 2, 1), d(2026, 2, 28)))
+        );
+        assert_eq!(closed_on_eve(FollowUpPeriod::Month, d(2026, 3, 9)), None);
     }
 
     #[test]
