@@ -7,10 +7,35 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
+### Upgrade notes
+
+Three database migrations (messages, contract types, signal settings) run by themselves at startup;
+no new environment variables. Message texts are kept for 365 days by default
+(`message_retention_days`) and removed by the same daily purge as the coordinates.
+
 ### Added
 
+- Messages from staff to employees: managers write to people or a school of their own, HR and
+  admins to anyone. Employees see unread messages as cards on their day screen and mark them read;
+  the text is encrypted.
+- Contract types per person, configured per organisation under Instellingen, available as the
+  `contract_type` field in export profiles and in `GET /api/v1/people`.
+- "Mijn uren": every signed-in person sees their own hours of this week and the three weeks before.
+- Signals for missing registrations ("Geen start sinds", "Niet gestopt") on Vandaag and in Uren,
+  with a count on the Vandaag tab. Set per organisation, overridable or switched off per school.
+- The correction history shows the original time next to the corrected one.
+- The app install is offered again on the employee's home screen after onboarding.
 - Continuous integration on GitHub Actions (formatting, lints, tests and browser tests on every
   pull request), and container images on `ghcr.io/edugolo/tijdsregistratie` for every release tag.
+
+### Fixed
+
+- HR can change contract minutes and payroll numbers only of people they manage.
+- A correction to the minute the event already has is refused with a clear reason, and corrections
+  made at the same time are ordered reliably.
+- A newly added school can be chosen right away when adding a person.
 
 ## [0.0.1] - 2026-11-25
 
@@ -28,5 +53,6 @@ passkeys, roles, hours, corrections, period validation, payroll export and the A
 - Clearer export feedback: why downloading is disabled, no empty exports, and the file name and
   row count after a download.
 
-[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.0.1...HEAD
+[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/edugolo/tijdsregistratie/releases/tag/v0.0.1
