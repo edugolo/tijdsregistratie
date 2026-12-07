@@ -614,7 +614,6 @@ mod tests {
             .0
             .iter()
             .chain([&include_str!("../api/mod.rs")])
-            .iter()
             .flat_map(|source| source.lines())
             .filter_map(|line| {
                 let rest = line
