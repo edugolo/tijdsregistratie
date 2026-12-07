@@ -68,8 +68,10 @@ pub fn ProfilesSection() -> Element {
                 key: "{current.id:?}-{current.name}",
                 draft: current,
                 on_saved: move |_| {
-                    draft.set(None);
-                    profiles.reload();
+                    spawn(async move {
+                        profiles.refresh(export_profiles()).await;
+                        draft.set(None);
+                    });
                 },
                 on_cancel: move |_| draft.set(None),
             }
