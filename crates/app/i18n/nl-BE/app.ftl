@@ -895,6 +895,13 @@ group-filter-entry = Groep: { $name }
 
 # E-mail: meldingen ook per e-mail
 mail-open-app = Open de app: { $url }
+mail-code-subject = Je bevestigingscode
+mail-code-body =
+    Je code om je e-mailadres te bevestigen is:
+
+    { $code }
+
+    Hij is { $minutes } minuten geldig. Heb je dit niet aangevraagd, dan kan je deze mail negeren.
 mail-test-subject = Testmail
 mail-test-body = Dit is een testmail. Als je dit leest, kan de app meldingen per e-mail versturen.
 settings-email = E-mail
@@ -926,12 +933,26 @@ email-err-password = Geef een wachtwoord van hoogstens 200 tekens op één regel
 email-test = Testmail sturen
 email-test-sent = Testmail verstuurd naar je eigen e-mailadres.
 email-test-not-configured = Vul de server en het afzenderadres in en bewaar eerst.
-email-test-no-address = Zet de e-mailmeldingen aan, bewaar, en voeg dan je eigen e-mailadres toe bij Mijn toestellen.
+email-test-no-address = Zet de e-mailmeldingen aan, bewaar, en voeg dan je eigen e-mailadres toe en bevestig het met de code uit de e-mail.
+email-test-too-soon = Wacht even: je kan hoogstens om de 30 seconden een testmail sturen.
 email-test-failed = De testmail is niet aangekomen. Controleer de server, de poort en de aanmeldgegevens.
 email-address-title = E-mailadres voor meldingen
-email-address-body = Heb je geen meldingen aan in de app, dan krijg je ze per e-mail op dit adres.
+email-address-body = Heb je geen meldingen aan in de app, dan krijg je ze per e-mail op dit adres. We sturen eerst een code om het adres te bevestigen.
 email-address-label = E-mailadres
 email-address-save = Bewaren
 email-address-saved = Bewaard
 email-address-remove = Verwijderen
+email-address-state-none = Niet ingesteld
+email-address-state-pending = Wacht op bevestiging: vul de code in
+email-address-state-verified = Bevestigd
+email-address-code-label = Code uit de e-mail
+email-address-code-confirm = Bevestigen
+email-address-code-resend = Code opnieuw sturen
+email-address-code-sent = We stuurden een code naar dit adres. Hij is 30 minuten geldig.
+email-address-code-not-sent = De code kon niet verstuurd worden. Probeer het later opnieuw.
+email-address-limit = Je vroeg vandaag al drie codes aan. Probeer het morgen opnieuw.
+email-address-code-wrong = Deze code klopt niet.
+email-address-code-expired = De code is verlopen of bestaat niet. Vraag een nieuwe aan.
+email-address-code-locked = Te veel pogingen. Vraag een nieuwe code aan.
+email-address-confirmed = Je e-mailadres is bevestigd.
 email-address-invalid = Dit is geen geldig e-mailadres.

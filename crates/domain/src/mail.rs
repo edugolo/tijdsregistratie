@@ -2,6 +2,7 @@
 //! host name, port and address. The server checks every input with these; the mailer's parser
 //! still has the last word on an address.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,32 @@ impl FromStr for SmtpSecurity {
 /// Whether `host` names this machine, the only server that may be used without encryption.
 pub fn is_local_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1")
+}
+
+/// Whether the mail server must never be this address: this machine, link-local (which includes
+/// the cloud metadata address 169.254.169.254), unspecified, broadcast or multicast. The one
+/// exception, `localhost` or `127.0.0.1` without encryption, is decided by the caller with
+/// [`is_local_host`]. Private ranges (10/8, 192.168/16 ...) stay allowed: an internal relay is
+/// a normal choice.
+pub fn is_blocked_smtp_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_blocked_smtp_ip(IpAddr::V4(v4)))
+        }
+    }
 }
 
 /// A plausible host name or IPv4 address: letters, digits, dots and hyphens, no empty label.
@@ -256,6 +283,9 @@ mod tests {
             }),
             vec![]
         );
+        // This machine only without encryption.
+        assert_eq!(check(|i| i.host = "localhost"), vec![SmtpField::Security]);
+        assert_eq!(check(|i| i.host = "127.0.0.1"), vec![SmtpField::Security]);
         assert_eq!(
             check(|i| i.from_address = "x"),
             vec![SmtpField::FromAddress]
@@ -269,6 +299,29 @@ mod tests {
             }),
             vec![SmtpField::Host, SmtpField::Port]
         );
+    }
+
+    #[test]
+    fn metadata_link_local_and_loopback_addresses_are_blocked() {
+        let blocked = |ip: &str| is_blocked_smtp_ip(ip.parse().unwrap());
+        for ip in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "127.0.0.2",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "224.0.0.1",
+        ] {
+            assert!(blocked(ip), "{ip}");
+        }
+        for ip in ["10.0.0.5", "192.168.1.10", "93.184.216.34", "2001:db8::1"] {
+            assert!(!blocked(ip), "{ip}");
+        }
+        assert_eq!(check(|i| i.host = "169.254.169.254"), vec![SmtpField::Host]);
+        assert_eq!(check(|i| i.host = "127.0.0.2"), vec![SmtpField::Host]);
+        assert!(check(|i| i.host = "10.0.0.5").is_empty());
     }
 
     #[test]

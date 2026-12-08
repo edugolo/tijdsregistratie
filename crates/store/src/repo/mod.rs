@@ -7,6 +7,7 @@ pub mod contract;
 pub mod contract_type;
 pub mod correction;
 pub mod day_off;
+pub mod email_verification;
 pub mod enrollment;
 pub mod export_batch;
 pub mod export_profile;

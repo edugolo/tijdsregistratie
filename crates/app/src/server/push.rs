@@ -19,13 +19,13 @@ use push::{Notice, Outcome, Target, Transport, WebPush, validate_subscription};
 use sqlx::PgPool;
 use store::repo::push::{self as repo, Channels};
 use store::repo::settings;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use super::config::AppConfig;
-use super::mail::{self, MailChannel};
+use super::mail::{self, Delivery, MailBreaker, MailChannel};
 use super::staff::{Result, StaffEnv, StaffError};
 use crate::api::push::PushConfigDto;
 
@@ -175,7 +175,7 @@ impl<T: Transport> Sender<T> {
         let email = match settings::get_smtp(&self.pool, &self.keys).await {
             Ok(smtp) => smtp.is_usable(),
             Err(e) => {
-                tracing::warn!(error = %e, "e-mail settings not read; no e-mail this run");
+                mail::log_unreadable_settings_once(&e);
                 false
             }
         };
@@ -186,21 +186,36 @@ impl<T: Transport> Sender<T> {
     }
 
     /// Delivers `notice` to `person_id` on the channel that fits: Web Push when they have a
-    /// subscription, otherwise (when configured) e-mail. True when it reached the person.
-    pub async fn deliver(&self, person_id: Uuid, notice: &Notice) -> bool {
+    /// subscription (a failed push is [`Delivery::Retry`], never a mail on top), otherwise, when
+    /// configured, e-mail. `people` is the permit that limits the people handled at the same time;
+    /// it is kept while Web Push is sent and given up before a mail is.
+    pub async fn deliver(
+        &self,
+        person_id: Uuid,
+        notice: &Notice,
+        people: Option<OwnedSemaphorePermit>,
+        breaker: &MailBreaker,
+    ) -> Delivery {
         if self.push_on {
             match self.send(person_id, notice).await {
                 Ok(outcomes) if !outcomes.is_empty() => {
-                    return outcomes.iter().any(|(_, o)| *o == Outcome::Delivered);
+                    return if outcomes.iter().any(|(_, o)| *o == Outcome::Delivered) {
+                        Delivery::Delivered
+                    } else {
+                        Delivery::Retry
+                    };
                 }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(error = ?e, tag = %notice.tag, "push notice not sent");
-                    return false;
+                    return Delivery::Retry;
                 }
             }
         }
-        mail::deliver_notice(&self.pool, &self.keys, &self.mail, person_id, notice).await
+        mail::deliver_notice(
+            &self.pool, &self.keys, &self.mail, person_id, notice, people, breaker,
+        )
+        .await
     }
 
     /// Sends `notice` to every subscription of `person_id` and settles each one by what the push
@@ -285,6 +300,8 @@ pub fn spawn_scheduler<F, Fut>(
 #[derive(Default)]
 pub struct Deliveries {
     tasks: JoinSet<bool>,
+    /// Opens at the first mail of this run that could not reach the server.
+    breaker: MailBreaker,
 }
 
 impl Drop for Deliveries {
@@ -295,7 +312,8 @@ impl Drop for Deliveries {
 
 impl Deliveries {
     /// Sends `notice` to `person` in a task of its own. `release` gives the claim back and only
-    /// runs when nothing could be delivered, so the next run tries again.
+    /// runs when nothing could be delivered but trying again may help (not for a mail that the
+    /// server refused for good), so the next run tries again.
     pub fn add<T: Transport + 'static>(
         &mut self,
         sender: &Sender<T>,
@@ -304,14 +322,16 @@ impl Deliveries {
         release: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let sender = sender.clone();
+        let breaker = self.breaker.clone();
         self.tasks.spawn(async move {
             // Only closed when the semaphore is dropped, which never happens while sending.
-            let _permit = sender.people.clone().acquire_owned().await.ok();
-            let delivered = sender.deliver(person, &notice).await;
-            if !delivered {
+            let permit = sender.people.clone().acquire_owned().await.ok();
+            let delivery = sender.deliver(person, &notice, permit, &breaker).await;
+            // A mail the server refused for good keeps its claim: it would only be refused again.
+            if delivery == Delivery::Retry {
                 release.await;
             }
-            delivered
+            delivery == Delivery::Delivered
         });
     }
 

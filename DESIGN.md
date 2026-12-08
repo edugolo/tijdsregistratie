@@ -234,7 +234,10 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   "E-mailadres voor meldingen" (same look; on E4 under "Meldingen", for staff in Instellingen, Mijn
   toestellen; for an admin without notices it is the only card there, because the test mail goes to
   that address): "Heb je geen meldingen aan in de app, dan krijg je ze per e-mail op dit adres.", a
-  field "E-mailadres", "Bewaren" and, once an address is stored, the text button "Verwijderen". An
+  status line ("Niet ingesteld", "Wacht op bevestiging: vul de code in", "Bevestigd"), a field
+  "E-mailadres", "Bewaren" (while waiting: "Code opnieuw sturen"), a field "Code uit de e-mail" with
+  "Bevestigen" while an address waits for its code, and, once an address is stored, the text button
+  "Verwijderen". An
   invalid address says "Dit is geen geldig e-mailadres." under the field. The card is hidden
   while the channel is off and while an admin looks along. There is no per-person switch for the
   channel yet: anybody with an address and without push gets the notices by e-mail.

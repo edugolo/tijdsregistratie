@@ -12,12 +12,13 @@ use store::repo::settings;
 use uuid::Uuid;
 
 /// (table, column, aad column name) of every rotatable encrypted field.
-const FIELDS: [(&str, &str, &str); 5] = [
+const FIELDS: [(&str, &str, &str); 6] = [
     ("person", "display_name_enc", "display_name"),
     ("person", "email_enc", "email"),
     ("site", "address_enc", "address"),
     ("push_subscription", "endpoint_enc", "endpoint"),
     ("push_subscription", "keys_enc", "keys"),
+    ("person", "email_pending_enc", "email_pending"),
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,13 +33,13 @@ pub struct RotateReport {
 }
 
 pub async fn rotate(pool: &PgPool, keys: &DataKeys, batch: i64) -> Result<RotateReport> {
-    let mut counts = [0u64; 5];
+    let mut counts = [0u64; 6];
     for (i, (table, column, aad_column)) in FIELDS.into_iter().enumerate() {
         counts[i] = rotate_field(pool, keys, table, column, aad_column, batch).await?;
     }
     Ok(RotateReport {
         person_display_name: counts[0],
-        person_email: counts[1],
+        person_email: counts[1] + counts[5],
         site_address: counts[2],
         push_subscription: counts[3] + counts[4],
         smtp_secrets: rotate_smtp_secrets(pool, keys).await?,

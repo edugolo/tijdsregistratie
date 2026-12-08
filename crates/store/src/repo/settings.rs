@@ -171,8 +171,8 @@ impl SmtpSettings {
     }
 }
 
-/// What to do with the SMTP password when saving.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What to do with the SMTP password when saving. Debug never shows the password.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PasswordChange {
     /// Leave the stored password as it is.
     Keep,
@@ -180,8 +180,19 @@ pub enum PasswordChange {
     Clear,
 }
 
-/// The SMTP configuration to store. `password` decides what happens to the stored one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for PasswordChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Keep => "PasswordChange::Keep",
+            Self::Set(_) => "PasswordChange::Set(<redacted>)",
+            Self::Clear => "PasswordChange::Clear",
+        })
+    }
+}
+
+/// The SMTP configuration to store. `password` decides what happens to the stored one. Debug
+/// shows neither the user name nor the password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SmtpUpdate {
     pub enabled: bool,
     pub host: String,
@@ -191,6 +202,16 @@ pub struct SmtpUpdate {
     pub password: PasswordChange,
     pub from_address: String,
     pub from_name: String,
+}
+
+impl std::fmt::Debug for SmtpUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpUpdate")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("password", &self.password)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(sqlx::FromRow)]

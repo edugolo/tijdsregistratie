@@ -22,8 +22,8 @@ pub use forgot_stop::{FORGOT_STOP_GRACE_MINUTES, forgot_stop_since};
 pub use geo::{Compass8, GeoPoint, bearing_and_distance, haversine_m, round_distance_m};
 pub use mail::{
     MAX_EMAIL_CHARS, MAX_HOST_CHARS, MAX_SMTP_TEXT_CHARS, SmtpCheck, SmtpField, SmtpSecurity,
-    check_smtp, is_local_host, is_plain_smtp_text, is_valid_email, is_valid_smtp_host,
-    is_valid_smtp_password,
+    check_smtp, is_blocked_smtp_ip, is_local_host, is_plain_smtp_text, is_valid_email,
+    is_valid_smtp_host, is_valid_smtp_password,
 };
 pub use signals::{
     MAX_DIFFERENCE_MARGIN_MINUTES, MissingSignal, SignalOverrides, SignalSettings, missing_signal,

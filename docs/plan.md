@@ -976,6 +976,32 @@ scope: a per-person opt-out or choice of channel**; that comes with the later se
   never an address, text or credential. The stop notice names the employee in the text, as in the
   push payload; unlike the push payload it travels by SMTP, which is not end-to-end encrypted:
   what the operator's mail provider can read is the operator's choice.
+- **Verified addresses** (migration `email_verification`): a self-service address is only used once
+  its owner confirmed it, so nobody can have notices (they name employees) mailed to somebody else.
+  Saving stores the address as `person.email_pending_enc` (encrypted, associated data
+  `person || email_pending || id`; the confirmed one is cleared at once) and mails a 6-digit code.
+  The code is stored only as an HMAC with the blind-index key (`email_verification.code_hmac`, bound
+  to the person), expires after 30 minutes, allows 5 tries (counted before the comparison) and at
+  most 3 codes are issued per person per day (a removed address does not reset it). A right code
+  moves the address to `email_enc` and sets `email_verified_at` (`person.email_verified` audit row).
+  `reachable!`, `person::email_of` and `deliver_notice` use only confirmed addresses; the admin test
+  mail goes to the admin's confirmed address. The card says "Niet ingesteld", "Wacht op bevestiging:
+  vul de code in" or "Bevestigd". `/api/email/me/confirm` is `KNOWN_REFUSED` like the other two.
+  `admin rotate-key` also re-seals `email_pending_enc`.
+- **Sending limits**: a mail the server refuses for good (an SMTP 5xx, a message that cannot be
+  built, a host that resolves to a blocked address) is `MailError::Invalid`: the claim is kept, so it
+  is not tried every run. Only a transient failure releases the claim. The whole send has a 30 s
+  timeout, mail has its own semaphore of 2 (the `people` permit is given up before a mail is sent, so
+  a slow SMTP server never holds up Web Push), and a per-run circuit breaker skips mail for the rest
+  of the run after the first transient failure (those claims are released). An unreadable SMTP
+  configuration is logged once per process. The admin test mail is limited to one per 30 seconds per
+  admin (counted from `settings.email_tested` audit rows). The host may not be loopback, link-local
+  (169.254.0.0/16, the cloud metadata address), unspecified, multicast or broadcast, as a literal or
+  as any address it resolves to; only `localhost` / `127.0.0.1` with security `none` is allowed.
+  Private ranges stay allowed (an internal relay).
+- **The user name is returned to the admin form on purpose** (`EmailSettingsDto.username`): it is
+  not a secret on its own, the admin needs to see what is stored, and only the password never leaves
+  the server. `Debug` of the password and settings types is redacted by hand.
 - **Tests**: unit (domain checks, form validation, the notice as a mail), sqlx (toggle off: no
   mail; a person with Web Push: no mail; without a subscription and with an address: one mail and
   the claim kept; a failing mailer: the claim released and the next run delivers; Web Push off;

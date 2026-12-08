@@ -259,7 +259,7 @@ pub struct Channels {
     pub email: bool,
 }
 
-/// SQL: whether the person `$p` can be reached, with `$1` = push and `$2` = e-mail of [`Channels`].
+/// SQL: whether the person `$p` can be reached (an address counts only once confirmed), with `$1` = push and `$2` = e-mail of [`Channels`].
 /// One definition for every recipient query, so push and e-mail never disagree about who is
 /// reachable.
 macro_rules! reachable {
@@ -269,12 +269,14 @@ macro_rules! reachable {
             $p,
             ".id)) OR ($2 AND ",
             $p,
-            ".email_enc IS NOT NULL))"
+            ".email_enc IS NOT NULL AND ",
+            $p,
+            ".email_verified_at IS NOT NULL))"
         )
     };
 }
 
-/// The active people a notice can reach: they have a subscription, or (e-mail on) an address.
+/// The active people a notice can reach: they have a subscription, or (e-mail on) a confirmed address.
 pub async fn reachable_people<'e>(
     db: impl PgExecutor<'e>,
     channels: Channels,
@@ -679,6 +681,10 @@ mod tests {
             .await
             .unwrap();
         person::set_email(&pool, &f.keys, mailed, Some("els@example.org"))
+            .await
+            .unwrap();
+        // An address that was never confirmed does not count.
+        person::set_pending_email(&pool, &f.keys, nobody, "piet@example.org")
             .await
             .unwrap();
         person::set_email(&pool, &f.keys, pushed, Some("jan@example.org"))

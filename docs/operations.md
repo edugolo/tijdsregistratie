@@ -366,8 +366,12 @@ e-mail address. It works with or without Web Push configured.
    Instellingen, Mijn toestellen, "E-mailadres voor meldingen" (shown once the channel is switched on
    and saved). Save before testing: the test uses the saved settings.
 3. **People** set their own address under "Meldingen" on the start screen (staff: Mijn toestellen).
-   There is no per-person opt-out of the channel yet: anybody with an address and without Web Push
-   gets the notices. Removing the address stops the mails.
+   They get a 6-digit code by mail (valid 30 minutes, 5 tries, at most 3 codes a day) and the
+   address only counts after they typed it ("Bevestigd"). There is no per-person opt-out of the
+   channel yet: anybody with a confirmed address and without Web Push gets the notices. Removing the
+   address stops the mails. The test mail needs your own confirmed address and is limited to one per
+   30 seconds. A server name that points to this machine, a link-local or the cloud metadata address
+   is refused.
 
 Notes for the operator:
 

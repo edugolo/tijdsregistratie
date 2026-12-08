@@ -1621,6 +1621,39 @@ test('7s. admin sets up the e-mail channel: the password is stored encrypted and
   }
 });
 
+test('7t. a new e-mail address is pending until its code is confirmed', async () => {
+  // There is no SMTP server in CI: the channel is switched on in the database, the code mail
+  // cannot be sent ("could not send") and the address must still wait for its code.
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    await db.query('UPDATE organisation_settings SET smtp_enabled = true');
+    const { page } = admin;
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Mijn toestellen' }).click();
+    const card = page.locator('#email-address');
+    await expect(card.locator('#email-address-state')).toHaveText('Niet ingesteld');
+    await card.getByLabel('E-mailadres').fill('admin@example.org');
+    await card.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(card.getByText('De code kon niet verstuurd worden')).toBeVisible();
+    await expect(card.locator('#email-address-state')).toHaveText(
+      'Wacht op bevestiging: vul de code in',
+    );
+    await card.getByLabel('Code uit de e-mail').fill('000000');
+    await card.getByRole('button', { name: 'Bevestigen' }).click();
+    await expect(card.getByText('Deze code klopt niet.')).toBeVisible();
+    const res = await db.query(
+      `SELECT email_enc IS NULL AS no_confirmed, email_pending_enc IS NOT NULL AS pending,
+              email_verified_at IS NULL AS unverified
+       FROM person WHERE email_pending_enc IS NOT NULL`,
+    );
+    expect(res.rows).toEqual([{ no_confirmed: true, pending: true, unverified: true }]);
+  } finally {
+    await db.query('UPDATE organisation_settings SET smtp_enabled = false');
+    await db.end();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

@@ -113,6 +113,7 @@ fn test_message(outcome: MailTestOutcome) -> String {
         MailTestOutcome::NotConfigured => fl!(LANGUAGE_LOADER, "email-test-not-configured"),
         MailTestOutcome::NoAddress => fl!(LANGUAGE_LOADER, "email-test-no-address"),
         MailTestOutcome::Failed => fl!(LANGUAGE_LOADER, "email-test-failed"),
+        MailTestOutcome::TooSoon => fl!(LANGUAGE_LOADER, "email-test-too-soon"),
     }
 }
 

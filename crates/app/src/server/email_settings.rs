@@ -5,6 +5,9 @@
 //! value. The test mail goes to the admin's own address with the saved settings.
 
 use domain::{SmtpCheck, check_smtp, is_valid_email, is_valid_smtp_password};
+use store::repo::email_verification::{
+    self, Address, Check, Start, code_hmac, generate_code, looks_like_code,
+};
 use store::repo::role::StaffScope;
 use store::repo::settings::{self, PasswordChange, SmtpSettings, SmtpUpdate};
 use store::repo::{audit, person};
@@ -13,8 +16,12 @@ use uuid::Uuid;
 use super::mail::MailChannel;
 use super::staff::{Result, StaffEnv, StaffError, begin, commit, require_admin};
 use crate::api::email::{
-    EmailSettingsDto, EmailSettingsInput, MailTestOutcome, MyEmailDto, PasswordInput,
+    EmailConfirm, EmailRequestOutcome, EmailSettingsDto, EmailSettingsInput, EmailState,
+    MailTestOutcome, MyEmailDto, PasswordInput,
 };
+
+/// An admin can send a test mail this often: one per this many seconds.
+const TEST_MAIL_INTERVAL_SECS: i32 = 30;
 
 /// Checks the input the same way the form does ([`check_smtp`]); the first wrong field is
 /// reported. The password is only checked when a new one is set.
@@ -122,29 +129,30 @@ pub async fn save(env: &StaffEnv<'_>, scope: &StaffScope, input: EmailSettingsIn
     commit(tx).await
 }
 
-/// Sends a test mail to the admin's own address with the saved settings (also while the channel
-/// is still off, so it can be checked before it is switched on). Admin only; the audit row only
-/// says that a test was made.
+/// Sends a test mail to the admin's own confirmed address with the saved settings (also while the
+/// channel is still off, so it can be checked before it is switched on). Admin only, one per
+/// [`TEST_MAIL_INTERVAL_SECS`] seconds per admin (counted from the audit rows, so a restart does
+/// not reset it); the audit row only says that a test was made.
 pub async fn send_test(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     channel: &MailChannel,
 ) -> Result<MailTestOutcome> {
     require_admin(scope)?;
-    let smtp = settings::get_smtp(env.pool, env.keys).await?;
-    let outcome = if !smtp.is_configured() {
-        MailTestOutcome::NotConfigured
-    } else if let Some(to) = person::email_of(env.pool, env.keys, scope.person_id).await? {
-        match channel.send(&smtp, &channel.test_mail(to)).await {
-            Ok(()) => MailTestOutcome::Sent,
-            Err(outcome) => {
-                tracing::warn!(?outcome, "test mail not sent");
-                MailTestOutcome::Failed
-            }
-        }
-    } else {
-        MailTestOutcome::NoAddress
-    };
+    let recent: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE actor_id = $1 \
+         AND action = 'settings.email_tested' \
+         AND at > now() - make_interval(secs => $2))",
+    )
+    .bind(scope.person_id)
+    .bind(TEST_MAIL_INTERVAL_SECS)
+    .fetch_one(env.pool)
+    .await
+    .map_err(store::repo::RepoError::from)?;
+    if recent {
+        return Ok(MailTestOutcome::TooSoon);
+    }
+    // Recorded before sending, so two clicks at once cannot both pass.
     audit::record(
         env.pool,
         Some(scope.person_id),
@@ -154,33 +162,86 @@ pub async fn send_test(
         &[],
     )
     .await?;
-    Ok(outcome)
+    let smtp = settings::get_smtp(env.pool, env.keys).await?;
+    if !smtp.is_configured() {
+        return Ok(MailTestOutcome::NotConfigured);
+    }
+    let Some(to) = person::email_of(env.pool, env.keys, scope.person_id).await? else {
+        return Ok(MailTestOutcome::NoAddress);
+    };
+    Ok(match channel.send(&smtp, &channel.test_mail(to)).await {
+        Ok(()) => MailTestOutcome::Sent,
+        Err(outcome) => {
+            tracing::warn!(?outcome, "test mail not sent");
+            MailTestOutcome::Failed
+        }
+    })
 }
 
-/// The person's own address, and whether the e-mail channel is on at all.
+/// The person's own address, whether it is confirmed, and whether the e-mail channel is on at all.
 pub async fn my_email(env: &StaffEnv<'_>, person_id: Uuid) -> Result<MyEmailDto> {
     let available = settings::get_smtp(env.pool, env.keys).await?.enabled;
-    let address = person::email_of(env.pool, env.keys, person_id).await?;
-    Ok(MyEmailDto { available, address })
+    let (state, address) =
+        match email_verification::address_of(env.pool, env.keys, person_id).await? {
+            Address::None => (EmailState::NotSet, None),
+            Address::Pending(a) => (EmailState::Pending, Some(a)),
+            Address::Verified(a) => (EmailState::Verified, Some(a)),
+        };
+    Ok(MyEmailDto {
+        available,
+        state,
+        address,
+    })
 }
 
-/// Saves the person's own address (trimmed; empty or `None` removes it) with an audit row of the
-/// field name only.
-pub async fn save_my_email(
+/// Saves the person's own address (trimmed; empty or `None` removes it) as a **pending** address
+/// and mails a 6-digit code to it. Nothing is mailed to the address before the code is confirmed
+/// ([`confirm_my_email`]). At most three codes a day. Audited with the field name only.
+pub async fn request_my_email(
     env: &StaffEnv<'_>,
     person_id: Uuid,
     address: Option<String>,
-) -> Result<()> {
+    channel: &MailChannel,
+) -> Result<EmailRequestOutcome> {
     let address = address
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty());
-    if address.as_deref().is_some_and(|a| !is_valid_email(a)) {
+    let Some(address) = address else {
+        email_verification::remove(env.pool, person_id).await?;
+        audit::record(
+            env.pool,
+            Some(person_id),
+            "person.email_updated",
+            "person",
+            Some(person_id),
+            &["email"],
+        )
+        .await?;
+        return Ok(EmailRequestOutcome::Removed);
+    };
+    if !is_valid_email(&address) {
         return Err(StaffError::Invalid("email"));
     }
-    let mut tx = begin(env).await?;
-    person::set_email(&mut *tx, env.keys, person_id, address.as_deref()).await?;
+    if matches!(
+        email_verification::address_of(env.pool, env.keys, person_id).await?,
+        Address::Verified(ref current) if current.eq_ignore_ascii_case(&address)
+    ) {
+        return Ok(EmailRequestOutcome::AlreadyVerified);
+    }
+    let code = generate_code()?;
+    let started = email_verification::start(
+        env.pool,
+        env.keys,
+        person_id,
+        &address,
+        &code_hmac(env.blind, person_id, &code),
+    )
+    .await?;
+    if started == Start::LimitReached {
+        return Ok(EmailRequestOutcome::LimitReached);
+    }
     audit::record(
-        &mut *tx,
+        env.pool,
         Some(person_id),
         "person.email_updated",
         "person",
@@ -188,7 +249,54 @@ pub async fn save_my_email(
         &["email"],
     )
     .await?;
-    commit(tx).await
+    let smtp = settings::get_smtp(env.pool, env.keys).await?;
+    if !smtp.is_usable() {
+        return Ok(EmailRequestOutcome::CodeNotSent);
+    }
+    Ok(
+        match channel
+            .send(&smtp, &channel.code_mail(address, &code))
+            .await
+        {
+            Ok(()) => EmailRequestOutcome::CodeSent,
+            Err(outcome) => {
+                tracing::warn!(person_id = %person_id, ?outcome, "confirmation code not sent");
+                EmailRequestOutcome::CodeNotSent
+            }
+        },
+    )
+}
+
+/// Checks the code the person typed (spaces around it are ignored). A right code makes the
+/// waiting address the confirmed one, audited as `person.email_verified`.
+pub async fn confirm_my_email(
+    env: &StaffEnv<'_>,
+    person_id: Uuid,
+    code: &str,
+) -> Result<EmailConfirm> {
+    let code = code.trim();
+    if !looks_like_code(code) {
+        return Err(StaffError::Invalid("code"));
+    }
+    let checked =
+        email_verification::confirm(env.pool, env.keys, env.blind, person_id, code).await?;
+    Ok(match checked {
+        Check::Confirmed => {
+            audit::record(
+                env.pool,
+                Some(person_id),
+                "person.email_verified",
+                "person",
+                Some(person_id),
+                &["email"],
+            )
+            .await?;
+            EmailConfirm::Confirmed
+        }
+        Check::Wrong => EmailConfirm::Wrong,
+        Check::Expired => EmailConfirm::Expired,
+        Check::Locked => EmailConfirm::Locked,
+    })
 }
 
 #[cfg(test)]
@@ -402,8 +510,19 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    /// Pretends the last test mails were sent a minute ago.
+    async fn age_test_mails(pool: &PgPool) {
+        sqlx::query(
+            "UPDATE audit_log SET at = at - interval '1 minute' \
+             WHERE action = 'settings.email_tested'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
-    async fn the_test_mail_goes_to_the_callers_own_address(pool: PgPool) {
+    async fn the_test_mail_goes_to_the_callers_own_confirmed_address(pool: PgPool) {
         let f = fixture();
         let e = env(&pool, &f);
         let a = admin(&pool, &f).await;
@@ -419,12 +538,23 @@ mod tests {
             send_test(&e, &a, &ch).await.unwrap(),
             MailTestOutcome::NotConfigured
         );
+        age_test_mails(&pool).await;
         save(&e, &a, input()).await.unwrap();
         // No address of their own yet.
         assert_eq!(
             send_test(&e, &a, &ch).await.unwrap(),
             MailTestOutcome::NoAddress
         );
+        age_test_mails(&pool).await;
+        // An address that waits for its code does not count either.
+        person::set_pending_email(&pool, &f.keys, a.person_id, "jan@example.org")
+            .await
+            .unwrap();
+        assert_eq!(
+            send_test(&e, &a, &ch).await.unwrap(),
+            MailTestOutcome::NoAddress
+        );
+        age_test_mails(&pool).await;
         assert!(mailer.recipients().is_empty());
 
         person::set_email(&pool, &f.keys, a.person_id, Some("jan@example.org"))
@@ -432,6 +562,7 @@ mod tests {
             .unwrap();
         assert_eq!(send_test(&e, &a, &ch).await.unwrap(), MailTestOutcome::Sent);
         assert_eq!(mailer.recipients(), vec!["jan@example.org".to_string()]);
+        age_test_mails(&pool).await;
 
         let failing = RecordingMailer::new(Err(MailError::Failed));
         assert_eq!(
@@ -441,45 +572,191 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_person_keeps_their_own_address(pool: PgPool) {
+    async fn an_admin_gets_one_test_mail_per_thirty_seconds(pool: PgPool) {
+        let f = fixture();
+        let e = env(&pool, &f);
+        let a = admin(&pool, &f).await;
+        let b = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Admin).await;
+        save(&e, &a, input()).await.unwrap();
+        for who in [&a, &b] {
+            person::set_email(&pool, &f.keys, who.person_id, Some("x@example.org"))
+                .await
+                .unwrap();
+        }
+        let mailer = RecordingMailer::new(Ok(()));
+        let ch = channel(&mailer);
+        assert_eq!(send_test(&e, &a, &ch).await.unwrap(), MailTestOutcome::Sent);
+        assert_eq!(
+            send_test(&e, &a, &ch).await.unwrap(),
+            MailTestOutcome::TooSoon
+        );
+        assert_eq!(mailer.recipients().len(), 1);
+        // The limit is per admin.
+        assert_eq!(send_test(&e, &b, &ch).await.unwrap(), MailTestOutcome::Sent);
+        age_test_mails(&pool).await;
+        assert_eq!(send_test(&e, &a, &ch).await.unwrap(), MailTestOutcome::Sent);
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_password_or_the_user_name() {
+        let shown = format!("{:?}", input());
+        assert!(
+            !shown.contains(PASSWORD) && !shown.contains("smtp-gebruiker"),
+            "{shown}"
+        );
+        let update = format!("{:?}", validate(&input()).unwrap());
+        assert!(
+            !update.contains(PASSWORD) && !update.contains("smtp-gebruiker"),
+            "{update}"
+        );
+        assert!(!format!("{:?}", PasswordInput::Set(PASSWORD.into())).contains(PASSWORD));
+        assert!(!format!("{:?}", PasswordChange::Set(PASSWORD.into())).contains(PASSWORD));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_address_is_pending_until_the_mailed_code_is_confirmed(pool: PgPool) {
         let f = fixture();
         let e = env(&pool, &f);
         let who = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Manager).await;
         let id = who.person_id;
+        save(&e, &admin(&pool, &f).await, input()).await.unwrap();
+        let mailer = RecordingMailer::new(Ok(()));
+        let ch = channel(&mailer);
+        let state = |dto: MyEmailDto| (dto.state, dto.address);
+
         assert_eq!(
-            my_email(&e, id).await.unwrap(),
-            MyEmailDto {
-                available: false,
-                address: None
-            }
+            state(my_email(&e, id).await.unwrap()),
+            (EmailState::NotSet, None)
         );
         assert_eq!(
-            save_my_email(&e, id, Some("geen adres".into())).await,
+            request_my_email(&e, id, Some("geen adres".into()), &ch).await,
             Err(StaffError::Invalid("email"))
         );
-        save_my_email(&e, id, Some(" els@example.org ".into()))
-            .await
-            .unwrap();
         assert_eq!(
-            my_email(&e, id).await.unwrap().address.as_deref(),
-            Some("els@example.org")
+            request_my_email(&e, id, Some(" els@example.org ".into()), &ch)
+                .await
+                .unwrap(),
+            EmailRequestOutcome::CodeSent
         );
-        // The address is not in the database in plaintext.
-        let blob: Vec<u8> = sqlx::query_scalar("SELECT email_enc FROM person WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pool)
+        assert_eq!(
+            state(my_email(&e, id).await.unwrap()),
+            (EmailState::Pending, Some("els@example.org".into()))
+        );
+        // The code went to the new address only, and only it is in the mail.
+        assert_eq!(mailer.recipients(), vec!["els@example.org".to_string()]);
+        let body = mailer.sent.lock().unwrap()[0].body.clone();
+        let code: String = body
+            .split_whitespace()
+            .find(|w| looks_like_code(w))
+            .expect("the mail has the code")
+            .into();
+
+        assert_eq!(
+            confirm_my_email(&e, id, "abc").await,
+            Err(StaffError::Invalid("code"))
+        );
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        assert_eq!(
+            confirm_my_email(&e, id, wrong).await.unwrap(),
+            EmailConfirm::Wrong
+        );
+        assert_eq!(
+            state(my_email(&e, id).await.unwrap()).0,
+            EmailState::Pending
+        );
+        assert_eq!(
+            confirm_my_email(&e, id, &format!(" {code} "))
+                .await
+                .unwrap(),
+            EmailConfirm::Confirmed
+        );
+        assert_eq!(
+            state(my_email(&e, id).await.unwrap()),
+            (EmailState::Verified, Some("els@example.org".into()))
+        );
+        // Saving the confirmed address again changes nothing and sends nothing.
+        assert_eq!(
+            request_my_email(&e, id, Some("ELS@example.org".into()), &ch)
+                .await
+                .unwrap(),
+            EmailRequestOutcome::AlreadyVerified
+        );
+        assert_eq!(mailer.recipients().len(), 1);
+
+        // A new address clears the confirmed one at once.
+        request_my_email(&e, id, Some("nieuw@example.org".into()), &ch)
             .await
             .unwrap();
-        assert!(!String::from_utf8_lossy(&blob).contains("els@example.org"));
-        save_my_email(&e, id, None).await.unwrap();
-        assert_eq!(my_email(&e, id).await.unwrap().address, None);
-        let audited: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM audit_log WHERE action = 'person.email_updated' AND actor_id = $1",
+        assert_eq!(person::email_of(&pool, &f.keys, id).await.unwrap(), None);
+        assert_eq!(
+            request_my_email(&e, id, None, &ch).await.unwrap(),
+            EmailRequestOutcome::Removed
+        );
+        assert_eq!(
+            state(my_email(&e, id).await.unwrap()),
+            (EmailState::NotSet, None)
+        );
+        let audited: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_log WHERE actor_id = $1 AND action LIKE 'person.email_%' \
+             ORDER BY at, action",
         )
         .bind(id)
-        .fetch_one(&pool)
+        .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(audited, 2);
+        assert_eq!(audited.len(), 4, "{audited:?}");
+        assert!(audited.contains(&"person.email_verified".to_string()));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_code_that_cannot_be_mailed_leaves_the_address_pending(pool: PgPool) {
+        let f = fixture();
+        let e = env(&pool, &f);
+        let who = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Manager).await;
+        let id = who.person_id;
+        // The channel is off: nothing is sent, the address still waits.
+        let mailer = RecordingMailer::new(Ok(()));
+        assert_eq!(
+            request_my_email(&e, id, Some("els@example.org".into()), &channel(&mailer))
+                .await
+                .unwrap(),
+            EmailRequestOutcome::CodeNotSent
+        );
+        assert!(mailer.recipients().is_empty());
+        save(&e, &admin(&pool, &f).await, input()).await.unwrap();
+        let failing = RecordingMailer::new(Err(MailError::Failed));
+        assert_eq!(
+            request_my_email(&e, id, Some("els@example.org".into()), &channel(&failing))
+                .await
+                .unwrap(),
+            EmailRequestOutcome::CodeNotSent
+        );
+        assert_eq!(my_email(&e, id).await.unwrap().state, EmailState::Pending);
+        assert_eq!(person::email_of(&pool, &f.keys, id).await.unwrap(), None);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn at_most_three_codes_a_day_are_mailed(pool: PgPool) {
+        let f = fixture();
+        let e = env(&pool, &f);
+        let who = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Manager).await;
+        save(&e, &admin(&pool, &f).await, input()).await.unwrap();
+        let mailer = RecordingMailer::new(Ok(()));
+        let ch = channel(&mailer);
+        for _ in 0..3 {
+            assert_eq!(
+                request_my_email(&e, who.person_id, Some("els@example.org".into()), &ch)
+                    .await
+                    .unwrap(),
+                EmailRequestOutcome::CodeSent
+            );
+        }
+        assert_eq!(
+            request_my_email(&e, who.person_id, Some("els@example.org".into()), &ch)
+                .await
+                .unwrap(),
+            EmailRequestOutcome::LimitReached
+        );
+        assert_eq!(mailer.recipients().len(), 3);
     }
 }

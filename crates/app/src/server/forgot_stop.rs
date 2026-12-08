@@ -436,6 +436,83 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_mail_the_server_refuses_for_good_keeps_the_claim(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        switch_on(&pool, &f.keys).await;
+        let e = env(&pool, &f);
+        let refusing = RecordingMailer::new(Err(MailError::Invalid));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&refusing));
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 0);
+        // Tried once; the claim stays, so the next run does not try again.
+        assert_eq!(sent_rows(&pool).await, vec![p]);
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 0);
+        assert_eq!(refusing.recipients().len(), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_unconfirmed_address_gets_no_mail(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        store::repo::person::set_pending_email(&pool, &f.keys, p, "jan@example.org")
+            .await
+            .unwrap();
+        switch_on(&pool, &f.keys).await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            0
+        );
+        assert!(mailer.recipients().is_empty());
+        assert!(sent_rows(&pool).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn after_the_first_failed_mail_the_run_skips_mail_and_gives_the_claims_back(
+        pool: PgPool,
+    ) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        for name in [
+            "Jan Peeters",
+            "Els Janssens",
+            "Piet Maes",
+            "Sofie Claes",
+            "Tom Wouters",
+        ] {
+            let p = started(&pool, &f, site_id, name, 480, at(7, 0)).await;
+            drop_subscription(&pool, p).await;
+            give_address(&pool, &f.keys, p, &format!("{}@example.org", name.len())).await;
+        }
+        switch_on(&pool, &f.keys).await;
+        let failing = RecordingMailer::new(Err(MailError::Failed));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&failing));
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            0
+        );
+        // At most the two mails that were in flight together reached the server.
+        assert!(
+            failing.recipients().len() <= 2,
+            "{}",
+            failing.recipients().len()
+        );
+        assert!(
+            sent_rows(&pool).await.is_empty(),
+            "every claim is given back"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn without_web_push_a_subscription_is_ignored_and_the_address_is_used(pool: PgPool) {
         let f = fixture();
         let site_id = mk_site(&pool, &f).await;

@@ -89,6 +89,7 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/days-off/add",
     "/api/days-off/delete",
     "/api/email/me",
+    "/api/email/me/confirm",
     "/api/export/file",
     "/api/export/history",
     "/api/export/preview",

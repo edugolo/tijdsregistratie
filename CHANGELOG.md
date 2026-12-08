@@ -19,6 +19,11 @@ All notable changes to this project are documented in this file. The format is b
   Web Push subscription and an e-mail address, which everybody sets themselves under "Meldingen"
   (start screen, or Instellingen > Mijn toestellen). Each notice is still claimed first, so it goes
   at most once, by one channel. Without Web Push configured the e-mail channel works on its own.
+  An address is only used once its owner confirmed it with a 6-digit code mailed to it (30
+  minutes, 5 tries, 3 codes a day); the card shows "Niet ingesteld", "Wacht op bevestiging" or
+  "Bevestigd". A mail the server refuses for good is not retried every run, a slow or dead mail
+  server cannot hold up push notices, the test mail is limited to one per 30 seconds, and server
+  names that lead to this machine or the metadata address are refused.
   No choice per person yet (comes with the settings cascade). New migration `email_channel`;
   sending uses `lettre` over rustls.
 - Where a flagged registration happened: in the Uren day panel, a start or stop outside the zone or

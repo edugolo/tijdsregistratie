@@ -1,12 +1,15 @@
 //! The person's own e-mail address for notices, under "Meldingen": shown only while the admin
 //! has switched the e-mail channel on. Without a notification in the app, notices go to this
-//! address.
+//! address, but only once it is confirmed with the code that is mailed to it.
 
 use dioxus::prelude::*;
 use domain::is_valid_email;
 use i18n_embed_fl::fl;
 
-use crate::api::email::{MyEmailDto, my_email, save_my_email};
+use crate::api::email::{
+    EmailConfirm, EmailRequestOutcome, EmailState, MyEmailDto, confirm_my_email, my_email,
+    save_my_email,
+};
 use crate::client::components::NotificationsAudience;
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::impersonation::use_view_only;
@@ -32,13 +35,26 @@ pub fn EmailAddress(#[props(default)] audience: NotificationsAudience) -> Elemen
     rsx! { EmailAddressForm { dto, audience } }
 }
 
+/// The message key for what saving an address came to.
+fn request_message(outcome: EmailRequestOutcome) -> String {
+    match outcome {
+        EmailRequestOutcome::Removed | EmailRequestOutcome::AlreadyVerified => {
+            fl!(LANGUAGE_LOADER, "email-address-saved")
+        }
+        EmailRequestOutcome::CodeSent => fl!(LANGUAGE_LOADER, "email-address-code-sent"),
+        EmailRequestOutcome::CodeNotSent => fl!(LANGUAGE_LOADER, "email-address-code-not-sent"),
+        EmailRequestOutcome::LimitReached => fl!(LANGUAGE_LOADER, "email-address-limit"),
+    }
+}
+
 #[component]
 fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element {
     let mut text = use_signal(|| dto.address.clone().unwrap_or_default());
-    let mut stored = use_signal(|| dto.address.clone().unwrap_or_default());
+    let mut state = use_signal(|| dto.state);
+    let mut code = use_signal(String::new);
     let mut invalid = use_signal(|| false);
     let mut failed = use_signal(|| false);
-    let mut saved = use_signal(|| false);
+    let mut message = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
 
     let mut save = move |address: String| {
@@ -49,15 +65,44 @@ fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element
         }
         invalid.set(false);
         failed.set(false);
-        saved.set(false);
+        message.set(None);
         busy.set(true);
         spawn(async move {
             let wanted = (!address.is_empty()).then(|| address.clone());
             match save_my_email(wanted).await {
-                Ok(()) => {
-                    text.set(address.clone());
-                    stored.set(address);
-                    saved.set(true);
+                Ok(outcome) => {
+                    message.set(Some(request_message(outcome)));
+                    if let Ok(now) = my_email().await {
+                        state.set(now.state);
+                        text.set(now.address.unwrap_or_default());
+                    }
+                    code.set(String::new());
+                }
+                Err(_) => failed.set(true),
+            }
+            busy.set(false);
+        });
+    };
+
+    let confirm = move |_| {
+        failed.set(false);
+        message.set(None);
+        busy.set(true);
+        spawn(async move {
+            match confirm_my_email(code()).await {
+                Ok(EmailConfirm::Confirmed) => {
+                    state.set(EmailState::Verified);
+                    code.set(String::new());
+                    message.set(Some(fl!(LANGUAGE_LOADER, "email-address-confirmed")));
+                }
+                Ok(EmailConfirm::Wrong) => {
+                    message.set(Some(fl!(LANGUAGE_LOADER, "email-address-code-wrong")));
+                }
+                Ok(EmailConfirm::Expired) => {
+                    message.set(Some(fl!(LANGUAGE_LOADER, "email-address-code-expired")));
+                }
+                Ok(EmailConfirm::Locked) => {
+                    message.set(Some(fl!(LANGUAGE_LOADER, "email-address-code-locked")));
                 }
                 Err(_) => failed.set(true),
             }
@@ -71,6 +116,13 @@ fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element
             id: "email-address",
             h2 { class: "install-hint-title", {fl!(LANGUAGE_LOADER, "email-address-title")} }
             p { {fl!(LANGUAGE_LOADER, "email-address-body")} }
+            p { id: "email-address-state", role: "status",
+                match state() {
+                    EmailState::NotSet => fl!(LANGUAGE_LOADER, "email-address-state-none"),
+                    EmailState::Pending => fl!(LANGUAGE_LOADER, "email-address-state-pending"),
+                    EmailState::Verified => fl!(LANGUAGE_LOADER, "email-address-state-verified"),
+                }
+            }
             form {
                 class: "email-address-form",
                 novalidate: true,
@@ -89,7 +141,7 @@ fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element
                     aria_invalid: invalid(),
                     aria_describedby: invalid().then_some("email-address-error"),
                     oninput: move |e| {
-                        saved.set(false);
+                        message.set(None);
                         text.set(e.value());
                     },
                 }
@@ -98,16 +150,17 @@ fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element
                         {fl!(LANGUAGE_LOADER, "email-address-invalid")}
                     }
                 }
-                if failed() {
-                    p { class: "message-error", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} }
-                }
                 button {
                     class: "btn btn-secondary",
                     r#type: "submit",
                     disabled: busy(),
-                    {fl!(LANGUAGE_LOADER, "email-address-save")}
+                    if state() == EmailState::Pending {
+                        {fl!(LANGUAGE_LOADER, "email-address-code-resend")}
+                    } else {
+                        {fl!(LANGUAGE_LOADER, "email-address-save")}
+                    }
                 }
-                if !stored().is_empty() {
+                if state() != EmailState::NotSet {
                     button {
                         class: "btn-text",
                         r#type: "button",
@@ -116,9 +169,38 @@ fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element
                         {fl!(LANGUAGE_LOADER, "email-address-remove")}
                     }
                 }
-                if saved() {
-                    p { role: "status", {fl!(LANGUAGE_LOADER, "email-address-saved")} }
+            }
+            if state() == EmailState::Pending {
+                form {
+                    class: "email-address-form",
+                    onsubmit: move |e| {
+                        e.prevent_default();
+                        confirm(());
+                    },
+                    label { r#for: "email-address-code", {fl!(LANGUAGE_LOADER, "email-address-code-label")} }
+                    input {
+                        id: "email-address-code",
+                        class: "email-address-input",
+                        r#type: "text",
+                        inputmode: "numeric",
+                        autocomplete: "one-time-code",
+                        maxlength: "6",
+                        value: code(),
+                        oninput: move |e| code.set(e.value()),
+                    }
+                    button {
+                        class: "btn btn-secondary",
+                        r#type: "submit",
+                        disabled: busy(),
+                        {fl!(LANGUAGE_LOADER, "email-address-code-confirm")}
+                    }
                 }
+            }
+            if failed() {
+                p { class: "message-error", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} }
+            }
+            if let Some(text) = message() {
+                p { role: "status", {text} }
             }
         }
     }
