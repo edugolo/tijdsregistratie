@@ -1,9 +1,11 @@
-# Gates for every pull request and every push to main: formatting, lints, unit and database tests,
-# and the browser tests. The release workflow calls this one before it builds an image.
+# A draft pull request gets the quick check only: formatting, lints for the server and the browser
+# build, and the tests that need no database. A pull request that is ready for review, every push to
+# main and the release workflow get the full gates: database tests and the browser tests.
 name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_call:
@@ -25,8 +27,37 @@ env:
   DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
 jobs:
+  quick:
+    name: quick check
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: quick
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (server)
+        run: cargo clippy -p app --all-targets --features server -- -D warnings
+      - name: clippy (browser build)
+        run: cargo clippy -p app --target wasm32-unknown-unknown -- -D warnings
+      - name: tests without database
+        run: cargo test -p domain -p crypto -p export
+
   gates:
     name: fmt, clippy, tests
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -63,6 +94,7 @@ jobs:
 
   e2e:
     name: browser tests
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     services:
