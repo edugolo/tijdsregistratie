@@ -1769,13 +1769,13 @@ test('7v. unsaved input asks before it is lost: nav tab, other person, then the 
   await keep.click();
   await expect(week).toHaveValue('1:23');
 
-  // The browser asks before the page is reloaded.
+  // The browser asks before the page goes away; staying keeps the input. (Playwright's
+  // documented way: close with runBeforeUnload, then dismiss the prompt.)
   const native = page.waitForEvent('dialog');
-  const reload = page.reload().catch(() => undefined);
+  await page.close({ runBeforeUnload: true });
   const prompt = await native;
   expect(prompt.type()).toBe('beforeunload');
   await prompt.dismiss();
-  await reload;
   await expect(week).toHaveValue('1:23');
 
   // "Wijzigingen weggooien" goes on to where the person wanted to go.
