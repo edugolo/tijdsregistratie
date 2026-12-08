@@ -40,6 +40,7 @@ anyhow = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
 qrcode = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+lettre = { workspace = true, optional = true }
 utoipa = { workspace = true, optional = true }
 utoipa-axum = { workspace = true, optional = true }
 
@@ -79,6 +80,7 @@ server = [
     "dep:chrono-tz",
     "dep:qrcode",
     "dep:reqwest",
+    "dep:lettre",
     "dep:utoipa",
     "dep:utoipa-axum",
 ]

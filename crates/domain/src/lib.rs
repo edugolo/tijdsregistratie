@@ -7,6 +7,7 @@ pub mod day;
 pub mod follow_up;
 pub mod forgot_stop;
 pub mod geo;
+pub mod mail;
 pub mod signals;
 pub mod text;
 pub mod zone;
@@ -19,6 +20,11 @@ pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, sum
 pub use follow_up::{FollowUpPeriod, period_containing, previous_period};
 pub use forgot_stop::{FORGOT_STOP_GRACE_MINUTES, forgot_stop_since};
 pub use geo::{Compass8, GeoPoint, bearing_and_distance, haversine_m, round_distance_m};
+pub use mail::{
+    MAX_EMAIL_CHARS, MAX_HOST_CHARS, MAX_SMTP_TEXT_CHARS, SmtpCheck, SmtpField, SmtpSecurity,
+    check_smtp, is_blocked_smtp_ip, is_local_host, is_plain_smtp_text, is_valid_email,
+    is_valid_smtp_host, is_valid_smtp_password,
+};
 pub use signals::{
     MAX_DIFFERENCE_MARGIN_MINUTES, MissingSignal, SignalOverrides, SignalSettings, missing_signal,
     most_lenient, parse_hhmm, settings_at,

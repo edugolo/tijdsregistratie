@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::contract_types::ContractTypesSection;
 use super::days_off::DaysOffSection;
 use super::devices::MyDevices;
+use super::email::EmailSettingsCard;
 use super::flow::{ErrorNotice, report_error};
 use super::groups::GroupsSection;
 use super::integrations::IntegrationsSection;
@@ -23,7 +24,7 @@ use crate::api::staff::{
     NoticeAudience, list_site_groups, list_sites, save_site, set_site_active, set_site_group,
 };
 use crate::client::components::{AppearancePicker, NotificationsAudience};
-use crate::client::employee::Notifications;
+use crate::client::employee::{EmailAddress, Notifications};
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::setup::OrgSettingsPage;
 use i18n_embed_fl::fl;
@@ -36,18 +37,20 @@ enum Section {
     ContractTypes,
     Export,
     Integrations,
+    Email,
     Appearance,
     Devices,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Organisation,
         Self::Sites,
         Self::DaysOff,
         Self::ContractTypes,
         Self::Export,
         Self::Integrations,
+        Self::Email,
         Self::Appearance,
         Self::Devices,
     ];
@@ -71,6 +74,7 @@ impl Section {
             Self::ContractTypes => fl!(LANGUAGE_LOADER, "contract-type-title"),
             Self::Export => fl!(LANGUAGE_LOADER, "settings-export"),
             Self::Integrations => fl!(LANGUAGE_LOADER, "settings-integrations"),
+            Self::Email => fl!(LANGUAGE_LOADER, "settings-email"),
             Self::Appearance => fl!(LANGUAGE_LOADER, "settings-appearance"),
             Self::Devices => fl!(LANGUAGE_LOADER, "settings-devices"),
         }
@@ -117,6 +121,7 @@ pub fn StaffSettingsPage() -> Element {
                         Section::ContractTypes => rsx! { ContractTypesSection {} },
                         Section::Export => rsx! { ProfilesSection {} },
                         Section::Integrations => rsx! { IntegrationsSection {} },
+                        Section::Email => rsx! { EmailSettingsCard {} },
                         Section::Appearance => rsx! {
                             h2 { {fl!(LANGUAGE_LOADER, "settings-appearance")} }
                             div { class: "st-card", AppearancePicker {} }
@@ -127,7 +132,8 @@ pub fn StaffSettingsPage() -> Element {
                                 NoticeAudience::Manager => rsx! { Notifications { audience: NotificationsAudience::Manager } },
                                 NoticeAudience::ManagerAndHr => rsx! { Notifications { audience: NotificationsAudience::ManagerAndHr } },
                                 NoticeAudience::Hr => rsx! { Notifications { audience: NotificationsAudience::Hr } },
-                                NoticeAudience::None => rsx! {},
+                                // Admins get no notices, but their address is where a test mail goes.
+                                NoticeAudience::None => rsx! { EmailAddress { audience: NotificationsAudience::Manager } },
                             }
                         },
                     }

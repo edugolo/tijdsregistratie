@@ -96,8 +96,8 @@ changes while another instance holds the lock.
    ```
 
 3. Restart the app so it encrypts new data with the new key.
-4. Run `admin rotate-key`. It re-encrypts `person.display_name`, `person.email` and `site.address`
-   that are not on the newest key version, in batches inside transactions, and prints the counts.
+4. Run `admin rotate-key`. It re-encrypts `person.display_name`, `person.email`, `site.address`, the push
+   subscriptions and the SMTP user name and password of the e-mail settings that are not on the newest key version, in batches inside transactions, and prints the counts.
    It can be repeated safely.
 
 **`time_event.location_enc`, `clock_note.note_enc`, `message.body_enc`, `correction.reason_enc` and
@@ -297,8 +297,10 @@ Push is off until both variables below are given.
 
    Both or neither: one without the other stops the server at startup, naming the variable.
 
-3. **Without them Web Push is disabled**: the server logs `web push disabled` once at startup, the
-   app shows no "Meldingen" card and no scheduler runs. To disable it again, remove the variables.
+3. **Without them Web Push is disabled**: the server logs `notice schedulers started` with
+   `web_push=false` once at startup and the app shows no push opt-in. The schedulers then only do
+   something when the [e-mail channel](#e-mail-notifications) is on. To disable Web Push again,
+   remove the variables.
 
 What is stored and sent:
 
@@ -341,6 +343,51 @@ What is stored and sent:
   contract of that day plus the margin plus 30 minutes, or when "Niet gestopt na" is reached
   (the moment "Niet gestopt" shows on Vandaag), whichever comes first. On a day off, or without
   contract time, only the second applies.
+
+## E-mail notifications
+
+Optional and off by default. The notices that go by Web Push (forgot to stop, early or late stop,
+closed follow-up period) can also go by e-mail to people who have no Web Push subscription and an
+e-mail address. It works with or without Web Push configured.
+
+1. **Set it up** as an admin under Instellingen, E-mail: switch on "Meldingen ook per e-mail
+   versturen" and fill in the SMTP server, port, security, user name and password, sender address
+   and sender name.
+
+   | Security | Usual port | Use |
+   | --- | --- | --- |
+   | STARTTLS | 587 | the default, most providers |
+   | TLS | 465 | TLS from the first byte |
+   | Geen | 25 | only for a server on the same machine (`localhost`, `127.0.0.1`); refused otherwise |
+
+   Certificates are checked against the public web roots, so the server needs a certificate from a
+   public authority.
+2. **Check it** with "Testmail sturen": the mail goes to your own address, which you set under
+   Instellingen, Mijn toestellen, "E-mailadres voor meldingen" (shown once the channel is switched on
+   and saved). Save before testing: the test uses the saved settings.
+3. **People** set their own address under "Meldingen" on the start screen (staff: Mijn toestellen).
+   They get a 6-digit code by mail (valid 30 minutes, 5 tries, at most 3 codes a day) and the
+   address only counts after they typed it ("Bevestigd"). There is no per-person opt-out of the
+   channel yet: anybody with a confirmed address and without Web Push gets the notices. Removing the
+   address stops the mails. The test mail needs your own confirmed address and is limited to one per
+   30 seconds. Addresses that were stored before the confirmation existed are not confirmed: those
+   people must enter their address again and confirm it (until then they get no mail). A server name that points to this machine, a link-local or the cloud metadata address
+   is refused.
+
+Notes for the operator:
+
+- The settings are in the database, not in environment variables. The user name and the password are
+  stored encrypted with the data key (like other personal data) and never returned to the browser;
+  the password is shown as "Wachtwoord ingesteld". `admin rotate-key` re-encrypts them with the other personal fields (it reports "e-mail server
+  credentials"). Addresses of
+  people are encrypted in `person.email_enc`.
+- **Deliverability is yours**: set up SPF, DKIM and DMARC for the sender's domain at your mail
+  provider, or the mails land in spam. The app sends short plain-text mails (a subject, two or three
+  lines and a link to the app, built from `APP_ORIGIN`) without images, HTML or tracking.
+- Each notice is claimed before it is sent and goes at most once, by one channel; when the mail
+  cannot be sent the claim is given back and the next run tries again. The SMTP server gets 10
+  seconds per command. The log says only person ids and "invalid" or "failed", never an address.
+- The server connects to the host that an admin fills in; only admins can change it.
 
 ## Key file permissions and blob format
 

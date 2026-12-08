@@ -63,6 +63,8 @@ pub const VIEW_ONLY_ALLOWED: &[&str] = &[
 /// Every other server function: refused while looking along. Only so that the audit row names
 /// a known function; a test keeps this list and [`VIEW_ONLY_ALLOWED`] equal to the declared routes.
 pub const KNOWN_REFUSED: &[&str] = &[
+    "/api/admin/email",
+    "/api/admin/email/test",
     "/api/admin/location-purge",
     "/api/admin/organisation",
     "/api/admin/signals",
@@ -86,6 +88,8 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/clock/note",
     "/api/days-off/add",
     "/api/days-off/delete",
+    "/api/email/me",
+    "/api/email/me/confirm",
     "/api/export/file",
     "/api/export/history",
     "/api/export/preview",
@@ -601,6 +605,7 @@ mod tests {
         "auth",
         "clock",
         "days_off",
+        "email",
         "export",
         "follow_up",
         "geocode",

@@ -1567,6 +1567,93 @@ test('7r. admin groups two schools: the group lists them, cannot be deleted whil
   }
 });
 
+test('7s. admin sets up the e-mail channel: the password is stored encrypted and never shown again', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+  const card = page.locator('section.st-email');
+  await expect(card.getByRole('heading', { name: 'Meldingen per e-mail' })).toBeVisible();
+  await expect(card.getByLabel('Meldingen ook per e-mail versturen')).not.toBeChecked();
+
+  // A wrong server name is reported next to the field, nothing is saved.
+  await card.getByLabel('SMTP-server').fill('niet geldig');
+  await card.getByRole('button', { name: 'Bewaren' }).click();
+  await expect(card.getByText('Geef een geldige servernaam')).toBeVisible();
+
+  // Filled in but left off: nothing is sent and no test mail is made here (there is no SMTP in CI).
+  await card.getByLabel('SMTP-server').fill('smtp.example.org');
+  await card.getByLabel('Gebruikersnaam (optioneel)').fill('smtp-gebruiker');
+  await card.getByLabel('Wachtwoord', { exact: true }).fill('geheim-wachtwoord-123');
+  await card.getByLabel('Afzenderadres').fill('tijd@example.org');
+  await card.getByRole('button', { name: 'Bewaren' }).click();
+  await expect(card.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  await expect(card.getByText('Wachtwoord ingesteld')).toBeVisible();
+  await expect(card.getByLabel('Wachtwoord', { exact: true })).toHaveCount(0);
+  await shot(page, '51-email-settings');
+
+  // After a reload the password is not in the page either, only the fact that one is set.
+  await page.reload();
+  await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+  await expect(page.locator('section.st-email').getByText('Wachtwoord ingesteld')).toBeVisible();
+  expect(await page.content()).not.toContain('geheim-wachtwoord-123');
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT smtp_enabled, smtp_host,
+              smtp_password_enc IS NOT NULL AS has_password,
+              encode(smtp_password_enc, 'escape') NOT LIKE '%geheim%' AS encrypted,
+              encode(smtp_username_enc, 'escape') NOT LIKE '%smtp-gebruiker%' AS user_encrypted
+       FROM organisation_settings`,
+    );
+    expect(res.rows).toEqual([
+      {
+        smtp_enabled: false,
+        smtp_host: 'smtp.example.org',
+        has_password: true,
+        encrypted: true,
+        user_encrypted: true,
+      },
+    ]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('7t. a new e-mail address is pending until its code is confirmed', async () => {
+  // There is no SMTP server in CI: the channel is switched on in the database, the code mail
+  // cannot be sent ("could not send") and the address must still wait for its code.
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    await db.query('UPDATE organisation_settings SET smtp_enabled = true');
+    const { page } = admin;
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Mijn toestellen' }).click();
+    const card = page.locator('#email-address');
+    await expect(card.locator('#email-address-state')).toHaveText('Niet ingesteld');
+    await card.getByLabel('E-mailadres').fill('admin@example.org');
+    await card.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(card.getByText('De code kon niet verstuurd worden')).toBeVisible();
+    await expect(card.locator('#email-address-state')).toHaveText(
+      'Wacht op bevestiging: vul de code in',
+    );
+    await card.getByLabel('Code uit de e-mail').fill('000000');
+    await card.getByRole('button', { name: 'Bevestigen' }).click();
+    await expect(card.getByText('Deze code klopt niet.')).toBeVisible();
+    const res = await db.query(
+      `SELECT email_enc IS NULL AS no_confirmed, email_pending_enc IS NOT NULL AS pending,
+              email_verified_at IS NULL AS unverified
+       FROM person WHERE email_pending_enc IS NOT NULL`,
+    );
+    expect(res.rows).toEqual([{ no_confirmed: true, pending: true, unverified: true }]);
+  } finally {
+    await db.query('UPDATE organisation_settings SET smtp_enabled = false');
+    await db.end();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

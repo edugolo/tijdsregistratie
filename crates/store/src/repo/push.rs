@@ -249,38 +249,78 @@ pub async fn record_failure(pool: &PgPool, id: Uuid) -> Result<bool> {
     Ok(false)
 }
 
-/// The active people who have a subscription: the only ones a notice can reach.
-pub async fn subscribed_people<'e>(db: impl PgExecutor<'e>) -> Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT s.person_id FROM push_subscription s \
-         JOIN person p ON p.id = s.person_id WHERE p.active",
-    )
+/// Which channels a run can use, see [`reachable_people`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Channels {
+    /// Web Push is configured: a person with a subscription can be reached.
+    pub push: bool,
+    /// The e-mail channel is on: a person with an e-mail address can be reached when Web Push
+    /// does not reach them (no subscription, or push off).
+    pub email: bool,
+}
+
+/// SQL: whether the person `$p` can be reached (an address counts only once confirmed), with `$1` = push and `$2` = e-mail of [`Channels`].
+/// One definition for every recipient query, so push and e-mail never disagree about who is
+/// reachable.
+macro_rules! reachable {
+    ($p:literal) => {
+        concat!(
+            "(($1 AND EXISTS (SELECT 1 FROM push_subscription s WHERE s.person_id = ",
+            $p,
+            ".id)) OR ($2 AND ",
+            $p,
+            ".email_enc IS NOT NULL AND ",
+            $p,
+            ".email_verified_at IS NOT NULL))"
+        )
+    };
+}
+
+/// The active people a notice can reach: they have a subscription, or (e-mail on) a confirmed address.
+pub async fn reachable_people<'e>(
+    db: impl PgExecutor<'e>,
+    channels: Channels,
+) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT p.id FROM person p WHERE p.active AND ",
+        reachable!("p")
+    ))
+    .bind(channels.push)
+    .bind(channels.email)
     .fetch_all(db)
     .await?)
 }
 
-/// The active people who manage a site and have a subscription, as `(person, site)` pairs (one per
+/// The active people who manage a site and can be reached, as `(person, site)` pairs (one per
 /// managed site).
-pub async fn subscribed_managers<'e>(db: impl PgExecutor<'e>) -> Result<Vec<(Uuid, Uuid)>> {
-    Ok(sqlx::query_as(
+pub async fn reachable_managers<'e>(
+    db: impl PgExecutor<'e>,
+    channels: Channels,
+) -> Result<Vec<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(concat!(
         "SELECT ra.person_id, ra.site_id FROM role_assignment ra \
          JOIN person p ON p.id = ra.person_id \
-         WHERE ra.role = 'manager' AND ra.site_id IS NOT NULL AND p.active \
-         AND EXISTS (SELECT 1 FROM push_subscription s WHERE s.person_id = ra.person_id) \
-         ORDER BY ra.person_id, ra.site_id",
-    )
+         WHERE ra.role = 'manager' AND ra.site_id IS NOT NULL AND p.active AND ",
+        reachable!("p"),
+        " ORDER BY ra.person_id, ra.site_id"
+    ))
+    .bind(channels.push)
+    .bind(channels.email)
     .fetch_all(db)
     .await?)
 }
 
-/// The active HR members who have a subscription.
-pub async fn subscribed_hr<'e>(db: impl PgExecutor<'e>) -> Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
+/// The active HR members who can be reached.
+pub async fn reachable_hr<'e>(db: impl PgExecutor<'e>, channels: Channels) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(concat!(
         "SELECT p.id FROM person p WHERE p.active \
          AND EXISTS (SELECT 1 FROM role_assignment ra WHERE ra.person_id = p.id AND ra.role = 'hr') \
-         AND EXISTS (SELECT 1 FROM push_subscription s WHERE s.person_id = p.id) \
-         ORDER BY p.id",
-    )
+         AND ",
+        reachable!("p"),
+        " ORDER BY p.id"
+    ))
+    .bind(channels.push)
+    .bind(channels.email)
     .fetch_all(db)
     .await?)
 }
@@ -621,10 +661,70 @@ mod tests {
         subscribe(&pool, &f.keys, &f.blind, p, ENDPOINT, &sub_keys("a"))
             .await
             .unwrap();
-        assert_eq!(subscribed_people(&pool).await.unwrap(), vec![p]);
+        let push_only = Channels {
+            push: true,
+            email: false,
+        };
+        assert_eq!(reachable_people(&pool, push_only).await.unwrap(), vec![p]);
         person::set_active(&pool, p, false).await.unwrap();
         assert!(!has_any(&pool, p).await.unwrap());
-        assert!(subscribed_people(&pool).await.unwrap().is_empty());
+        assert!(reachable_people(&pool, push_only).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_address_makes_somebody_reachable_only_with_the_email_channel_on(pool: PgPool) {
+        let f = fixture();
+        let pushed = person_id(&pool, &f, "Jan").await;
+        let mailed = person_id(&pool, &f, "Els").await;
+        let nobody = person_id(&pool, &f, "Piet").await;
+        subscribe(&pool, &f.keys, &f.blind, pushed, ENDPOINT, &sub_keys("a"))
+            .await
+            .unwrap();
+        person::set_email(&pool, &f.keys, mailed, Some("els@example.org"))
+            .await
+            .unwrap();
+        // An address that was never confirmed does not count.
+        person::set_pending_email(&pool, &f.keys, nobody, "piet@example.org")
+            .await
+            .unwrap();
+        person::set_email(&pool, &f.keys, pushed, Some("jan@example.org"))
+            .await
+            .unwrap();
+        let sorted = |mut v: Vec<Uuid>| {
+            v.sort();
+            v
+        };
+        let mut both = vec![pushed, mailed];
+        both.sort();
+        let channels = |push, email| Channels { push, email };
+        assert_eq!(
+            reachable_people(&pool, channels(true, false))
+                .await
+                .unwrap(),
+            vec![pushed]
+        );
+        assert_eq!(
+            sorted(reachable_people(&pool, channels(true, true)).await.unwrap()),
+            both
+        );
+        // Web Push off: the address is all there is.
+        let mut by_address = vec![pushed, mailed];
+        by_address.sort();
+        assert_eq!(
+            sorted(
+                reachable_people(&pool, channels(false, true))
+                    .await
+                    .unwrap()
+            ),
+            by_address
+        );
+        assert!(
+            reachable_people(&pool, channels(false, false))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!both.contains(&nobody));
     }
 
     #[sqlx::test(migrations = "../../migrations")]

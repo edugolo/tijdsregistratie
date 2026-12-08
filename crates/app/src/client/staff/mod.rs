@@ -6,6 +6,7 @@ mod contract_types;
 mod days_off;
 mod devices;
 mod download;
+mod email;
 pub mod enroll;
 mod export;
 mod export_fmt;

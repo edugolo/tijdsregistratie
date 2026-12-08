@@ -1,5 +1,6 @@
-//! The first Web Push notice: "forgot to stop". Every few minutes, when Web Push is configured,
-//! it looks at the people who have a subscription and nudges the ones whose day is still open past
+//! The first notice: "forgot to stop". Every few minutes, when Web Push is configured or the
+//! e-mail channel is on, it looks at the people a notice can reach (a subscription, or an e-mail
+//! address when there is no Web Push for them) and nudges the ones whose day is still open past
 //! the moment `domain::forgot_stop_since` decides (the contract plus margin plus a grace, or the
 //! organisation's "Niet gestopt na" moment, whichever comes first). The decision reuses the
 //! day computation behind "Vandaag" (`staff::day_statuses`), so days off, the margin of the school
@@ -29,18 +30,14 @@ pub const KIND: &str = "forgot-stop";
 const RUN_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_RUN_AFTER: Duration = Duration::from_secs(30);
 
-/// Starts the background task when Web Push is configured; otherwise logs that it is off. Must be
-/// called inside the tokio runtime.
+/// Starts the background task. A run does nothing while neither Web Push is configured nor the
+/// e-mail channel switched on. Must be called inside the tokio runtime.
 pub fn spawn(state: &AppState) {
-    let Some(service) = state.push.clone() else {
-        tracing::info!("web push disabled");
-        return;
-    };
-    tracing::info!("web push enabled");
+    tracing::info!(web_push = state.push.is_some(), "notice schedulers started");
     let state = state.clone();
     spawn_scheduler("forgot-stop", FIRST_RUN_AFTER, RUN_EVERY, move || {
         let state = state.clone();
-        let sender = service.sender.clone();
+        let sender = state.sender.clone();
         async move {
             let env = StaffEnv::new(&state);
             run_once(&env, &sender, Utc::now()).await
@@ -60,14 +57,18 @@ pub fn notice(start: &str) -> Notice {
 
 /// One run at `now`: sends the notice to everybody who should get it and has not got it today, at
 /// most [`MAX_PER_RUN`] people (the rest follow in the next run). A claim is given back when
-/// nothing could be delivered, so the next run tries again. Returns how many people had it
-/// delivered to at least one of their browsers.
+/// nothing could be delivered, so the next run tries again. Returns how many people it reached
+/// (a browser or an e-mail address).
 pub async fn run_once<T: Transport + 'static>(
     env: &StaffEnv<'_>,
     sender: &Sender<T>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let people = repo::subscribed_people(env.pool).await?;
+    let channels = sender.channels().await;
+    if !channels.push && !channels.email {
+        return Ok(0);
+    }
+    let people = repo::reachable_people(env.pool, channels).await?;
     let statuses = day_statuses(env, &people, now).await?;
     let tz = settings::get_settings(env.pool).await?.timezone;
     let today = local_date(tz, now);
@@ -116,6 +117,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::server::mail::MailError;
+    use crate::server::mail::testing::{
+        RecordingMailer, channel as mail_channel, give_address, switch_on,
+    };
     use crate::server::push as channel;
     use crate::server::push::testing::{AUTH, Fixture, POINT, env, fixture, recording_sender};
 
@@ -334,5 +339,232 @@ mod tests {
         assert_eq!(run_once(&e, &working, at(16, 5)).await.unwrap(), 1);
         assert_eq!(sent_rows(&pool).await, vec![p]);
         assert_eq!(transport.endpoints().len(), 1);
+    }
+
+    /// Takes the person's subscription away, so only an e-mail address can reach them.
+    async fn drop_subscription(pool: &PgPool, id: Uuid) {
+        sqlx::query("DELETE FROM push_subscription WHERE person_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn with_the_email_channel_off_nobody_is_mailed(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            0
+        );
+        assert!(mailer.recipients().is_empty() && transport.endpoints().is_empty());
+        assert!(sent_rows(&pool).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn somebody_with_a_subscription_gets_push_and_no_mail(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        switch_on(&pool, &f.keys).await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints().len(), 1);
+        assert!(mailer.recipients().is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn somebody_without_a_subscription_gets_one_mail_and_keeps_the_claim(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        // Over the threshold but without an address: nothing to send to.
+        let quiet = started(&pool, &f, site_id, "Els Janssens", 480, at(7, 0)).await;
+        drop_subscription(&pool, quiet).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        switch_on(&pool, &f.keys).await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        let e = env(&pool, &f);
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 1);
+        assert_eq!(mailer.recipients(), vec!["jan@example.org".to_string()]);
+        let mail = mailer.sent.lock().unwrap()[0].clone();
+        assert_eq!(mail.subject, "Nog aan het werk?");
+        assert!(mail.body.contains("08:00"));
+        assert!(mail.body.contains("https://tijd.example.org/"));
+        assert_eq!(sent_rows(&pool).await, vec![p]);
+        assert!(transport.endpoints().is_empty());
+        // Once per day, also by mail.
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 0);
+        assert_eq!(mailer.recipients().len(), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_mail_gives_the_claim_back_so_the_next_run_retries(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        switch_on(&pool, &f.keys).await;
+        let e = env(&pool, &f);
+        let failing = RecordingMailer::new(Err(MailError::Failed));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&failing));
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 0);
+        assert!(sent_rows(&pool).await.is_empty());
+        let working = RecordingMailer::new(Ok(()));
+        let sender = sender.with_mail(mail_channel(&working));
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 1);
+        assert_eq!(sent_rows(&pool).await, vec![p]);
+        assert_eq!(working.recipients().len(), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_mail_the_server_refuses_for_good_keeps_the_claim(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        switch_on(&pool, &f.keys).await;
+        let e = env(&pool, &f);
+        let refusing = RecordingMailer::new(Err(MailError::Invalid));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&refusing));
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 0);
+        // Tried once; the claim stays, so the next run does not try again.
+        assert_eq!(sent_rows(&pool).await, vec![p]);
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 0);
+        assert_eq!(refusing.recipients().len(), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_unconfirmed_address_gets_no_mail(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        drop_subscription(&pool, p).await;
+        store::repo::person::set_pending_email(&pool, &f.keys, p, "jan@example.org")
+            .await
+            .unwrap();
+        switch_on(&pool, &f.keys).await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            0
+        );
+        assert!(mailer.recipients().is_empty());
+        assert!(sent_rows(&pool).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn after_the_first_failed_mail_the_run_skips_mail_and_gives_the_claims_back(
+        pool: PgPool,
+    ) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        for name in [
+            "Jan Peeters",
+            "Els Janssens",
+            "Piet Maes",
+            "Sofie Claes",
+            "Tom Wouters",
+        ] {
+            let p = started(&pool, &f, site_id, name, 480, at(7, 0)).await;
+            drop_subscription(&pool, p).await;
+            give_address(&pool, &f.keys, p, &format!("{}@example.org", name.len())).await;
+        }
+        switch_on(&pool, &f.keys).await;
+        let failing = RecordingMailer::new(Err(MailError::Failed));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&failing));
+        assert_eq!(
+            run_once(&env(&pool, &f), &sender, at(16, 0)).await.unwrap(),
+            0
+        );
+        // At most the two mails that were in flight together reached the server.
+        assert!(
+            failing.recipients().len() <= 2,
+            "{}",
+            failing.recipients().len()
+        );
+        assert!(
+            sent_rows(&pool).await.is_empty(),
+            "every claim is given back"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_server_wide_refusal_drops_nobody_and_stops_the_run(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        for name in [
+            "Jan Peeters",
+            "Els Janssens",
+            "Piet Maes",
+            "Sofie Claes",
+            "Tom Wouters",
+        ] {
+            let p = started(&pool, &f, site_id, name, 480, at(7, 0)).await;
+            drop_subscription(&pool, p).await;
+            give_address(&pool, &f.keys, p, &format!("{}@example.org", name.len())).await;
+        }
+        switch_on(&pool, &f.keys).await;
+        // A refused login or sender says nothing about the recipients: nobody is dropped.
+        let refusing = RecordingMailer::new(Err(MailError::Config));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&refusing));
+        let e = env(&pool, &f);
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 0);
+        assert!(
+            refusing.recipients().len() <= 2,
+            "{}",
+            refusing.recipients().len()
+        );
+        assert!(
+            sent_rows(&pool).await.is_empty(),
+            "every claim is given back"
+        );
+        // Once the settings are right, everybody gets their mail.
+        let working = RecordingMailer::new(Ok(()));
+        let sender = sender.with_mail(mail_channel(&working));
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 5);
+        assert_eq!(sent_rows(&pool).await.len(), 5);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn without_web_push_a_subscription_is_ignored_and_the_address_is_used(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        let p = started(&pool, &f, site_id, "Jan Peeters", 480, at(7, 0)).await;
+        give_address(&pool, &f.keys, p, "jan@example.org").await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.without_push().with_mail(mail_channel(&mailer));
+        let e = env(&pool, &f);
+        // Channel off and no Web Push: nothing at all.
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 0);
+        switch_on(&pool, &f.keys).await;
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 1);
+        assert_eq!(mailer.recipients().len(), 1);
+        assert!(transport.endpoints().is_empty());
     }
 }

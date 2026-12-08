@@ -9,6 +9,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Optional e-mail channel for notifications: an admin switches it on in Instellingen > E-mail
+  ("Meldingen ook per e-mail versturen", default off) and gives the SMTP server (host, port,
+  STARTTLS, TLS or, for a server on the same machine only, none), user name, password, sender
+  address and sender name. The password is stored encrypted and never shown again ("Wachtwoord
+  ingesteld", with "Wachtwoord vervangen"); "Testmail sturen" sends to the admin's own address.
+  The notices that already go by Web Push (forgot to stop, early or late stop, closed follow-up
+  period) then also go, as a short plain-text mail with a link to the app, to people who have no
+  Web Push subscription and an e-mail address, which everybody sets themselves under "Meldingen"
+  (start screen, or Instellingen > Mijn toestellen). Each notice is still claimed first, so it goes
+  at most once, by one channel. Without Web Push configured the e-mail channel works on its own.
+  An address is only used once its owner confirmed it with a 6-digit code mailed to it (30
+  minutes, 5 tries, 3 codes a day); the card shows "Niet ingesteld", "Wacht op bevestiging" or
+  "Bevestigd". A mail the server refuses for good is not retried every run, a slow or dead mail
+  server cannot hold up push notices, the test mail is limited to one per 30 seconds, and server
+  names that lead to this machine or the metadata address are refused.
+  Addresses stored before this are not confirmed: those people enter their address again.
+  Only a rejection of the recipient (550, 551, 553) drops a notice; a refused login or sender, a
+  TLS error or a wrong server name releases it for the next run and stops mail for that run. The
+  connection goes to the address that was checked (no DNS rebinding), with the certificate checked
+  against the server name.
+  No choice per person yet (comes with the settings cascade). New migration `email_channel`;
+  sending uses `lettre` over rustls.
 - Where a flagged registration happened: in the Uren day panel, a start or stop outside the zone or
   with poor accuracy shows distance and direction from its site ("340 m ten noorden van ... (straal
   150 m, nauwkeurigheid 25 m)") with a small inline drawing. The server works it out from the

@@ -1,8 +1,12 @@
-//! The Web Push channel: the sender (any notice to any person's subscriptions) and the
-//! subscription logic behind the `api::push` server functions. The channel is generic: a
-//! notification kind builds a [`Notice`] and calls [`Sender::send`]: "forgot to stop"
-//! (`forgot_stop`) and the notices to managers (`staff_notices`). The scheduler loop and the
-//! delivery of claimed notices are shared here.
+//! The notification channels: the sender (any notice to a person) and the subscription logic
+//! behind the `api::push` server functions. A notification kind builds a [`Notice`] and hands it
+//! to [`Deliveries::add`]: "forgot to stop" (`forgot_stop`) and the notices to managers
+//! (`staff_notices`). The scheduler loop and the delivery of claimed notices are shared here.
+//!
+//! A notice goes by Web Push to a person with a subscription; when the admin switched the e-mail
+//! channel on (`mail`), a person without a subscription gets it by e-mail instead, if they have an
+//! address. Which of the two is decided at delivery by [`Sender::deliver`], who can be reached at
+//! all by `store::repo::push::reachable_*` with the [`Channels`] of [`Sender::channels`].
 //!
 //! Subscriptions are personal data (encrypted in the repository); nothing here logs an endpoint or
 //! a key, only subscription ids. Sending never runs in a request: the scheduler does it.
@@ -13,13 +17,15 @@ use std::time::Duration;
 use crypto::DataKeys;
 use push::{Notice, Outcome, Target, Transport, WebPush, validate_subscription};
 use sqlx::PgPool;
-use store::repo::push as repo;
-use tokio::sync::Semaphore;
+use store::repo::push::{self as repo, Channels};
+use store::repo::settings;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use super::config::AppConfig;
+use super::mail::{self, Delivery, MailBreaker, MailChannel};
 use super::staff::{Result, StaffEnv, StaffError};
 use crate::api::push::PushConfigDto;
 
@@ -30,22 +36,42 @@ const CONCURRENT_PEOPLE: usize = 4;
 /// Notices claimed at most per run by a scheduler.
 pub const MAX_PER_RUN: usize = 200;
 
-/// The configured channel: what the browser needs and the sender. Present in the application
-/// state only when Web Push is configured.
+/// What the browser needs to subscribe. Present in the application state only when Web Push is
+/// configured.
 pub struct PushService {
     pub public_key: String,
-    pub sender: Sender<WebPush>,
+}
+
+/// The transport of the application: Web Push when it is configured, otherwise nothing (the
+/// notices then only go by e-mail, see [`Sender::channels`]).
+pub enum AppTransport {
+    WebPush(Box<WebPush>),
+    Off,
+}
+
+impl Transport for AppTransport {
+    async fn deliver(&self, target: &Target, payload: &[u8]) -> Outcome {
+        match self {
+            Self::WebPush(transport) => transport.deliver(target, payload).await,
+            Self::Off => Outcome::Failed,
+        }
+    }
 }
 
 impl PushService {
-    /// `None` when `VAPID_KEY_FILE` and `VAPID_SUBJECT` are not set.
+    /// The browser's side of Web Push (`None` when `VAPID_KEY_FILE` and `VAPID_SUBJECT` are not
+    /// set) and the sender of all notices, with or without Web Push.
     pub fn from_config(
         config: &AppConfig,
         pool: &PgPool,
         keys: &Arc<DataKeys>,
-    ) -> anyhow::Result<Option<Self>> {
+    ) -> anyhow::Result<(Option<Self>, Sender<AppTransport>)> {
+        let mail = MailChannel::smtp(&config.app_origin);
         let Some(vapid) = &config.vapid else {
-            return Ok(None);
+            let sender = Sender::new(pool.clone(), keys.clone(), Arc::new(AppTransport::Off))
+                .without_push()
+                .with_mail(mail);
+            return Ok((None, sender));
         };
         let key = push::VapidKey::from_file(&vapid.key_file).map_err(|e| {
             anyhow::anyhow!(
@@ -55,10 +81,13 @@ impl PushService {
         })?;
         let public_key = key.public_key();
         let transport = WebPush::new(key, vapid.subject.clone())?;
-        Ok(Some(Self {
-            public_key,
-            sender: Sender::new(pool.clone(), keys.clone(), Arc::new(transport)),
-        }))
+        let sender = Sender::new(
+            pool.clone(),
+            keys.clone(),
+            Arc::new(AppTransport::WebPush(Box::new(transport))),
+        )
+        .with_mail(mail);
+        Ok((Some(Self { public_key }), sender))
     }
 
     pub fn config(&self) -> PushConfigDto {
@@ -80,11 +109,15 @@ pub fn config_of(service: Option<&PushService>) -> PushConfigDto {
     )
 }
 
-/// Sends notices over a [`Transport`]. Cheap to clone: tasks get their own copy.
+/// Sends notices over a [`Transport`] and, for people it does not reach, by e-mail. Cheap to
+/// clone: tasks get their own copy.
 pub struct Sender<T> {
     pool: PgPool,
     keys: Arc<DataKeys>,
     transport: Arc<T>,
+    mail: MailChannel,
+    /// Web Push is configured: subscriptions are used.
+    push_on: bool,
     permits: Arc<Semaphore>,
     /// Shared by every clone, so every scheduler together handles at most [`CONCURRENT_PEOPLE`]
     /// people at a time (and so holds that many database connections for it).
@@ -97,6 +130,8 @@ impl<T> Clone for Sender<T> {
             pool: self.pool.clone(),
             keys: self.keys.clone(),
             transport: self.transport.clone(),
+            mail: self.mail.clone(),
+            push_on: self.push_on,
             permits: self.permits.clone(),
             people: self.people.clone(),
         }
@@ -109,9 +144,78 @@ impl<T: Transport> Sender<T> {
             pool,
             keys,
             transport,
+            mail: MailChannel::smtp(""),
+            push_on: true,
             permits: Arc::new(Semaphore::new(CONCURRENT_DELIVERIES)),
             people: Arc::new(Semaphore::new(CONCURRENT_PEOPLE)),
         }
+    }
+
+    /// Uses `mail` for the e-mail channel (the default is real SMTP without a link to the app).
+    pub fn with_mail(mut self, mail: MailChannel) -> Self {
+        self.mail = mail;
+        self
+    }
+
+    /// Web Push is not configured: subscriptions are ignored, only e-mail can reach people.
+    pub fn without_push(mut self) -> Self {
+        self.push_on = false;
+        self
+    }
+
+    /// The mailer with the address of the app, also used for the test mail.
+    pub fn mail(&self) -> &MailChannel {
+        &self.mail
+    }
+
+    /// The channels a run can use now: Web Push when configured, e-mail when the admin switched it
+    /// on and filled in a server and a sender. Settings that cannot be read (a key version that is
+    /// gone) switch e-mail off for this run, so Web Push is never held up by them.
+    pub async fn channels(&self) -> Channels {
+        let email = match settings::get_smtp(&self.pool, &self.keys).await {
+            Ok(smtp) => smtp.is_usable(),
+            Err(e) => {
+                mail::log_unreadable_settings_once(&e);
+                false
+            }
+        };
+        Channels {
+            push: self.push_on,
+            email,
+        }
+    }
+
+    /// Delivers `notice` to `person_id` on the channel that fits: Web Push when they have a
+    /// subscription (a failed push is [`Delivery::Retry`], never a mail on top), otherwise, when
+    /// configured, e-mail. `people` is the permit that limits the people handled at the same time;
+    /// it is kept while Web Push is sent and given up before a mail is.
+    pub async fn deliver(
+        &self,
+        person_id: Uuid,
+        notice: &Notice,
+        people: Option<OwnedSemaphorePermit>,
+        breaker: &MailBreaker,
+    ) -> Delivery {
+        if self.push_on {
+            match self.send(person_id, notice).await {
+                Ok(outcomes) if !outcomes.is_empty() => {
+                    return if outcomes.iter().any(|(_, o)| *o == Outcome::Delivered) {
+                        Delivery::Delivered
+                    } else {
+                        Delivery::Retry
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = ?e, tag = %notice.tag, "push notice not sent");
+                    return Delivery::Retry;
+                }
+            }
+        }
+        mail::deliver_notice(
+            &self.pool, &self.keys, &self.mail, person_id, notice, people, breaker,
+        )
+        .await
     }
 
     /// Sends `notice` to every subscription of `person_id` and settles each one by what the push
@@ -171,7 +275,7 @@ pub fn spawn_scheduler<F, Fut>(
             interval.tick().await;
             match tokio::spawn(run()).await {
                 Ok(Ok(0)) => {}
-                Ok(Ok(sent)) => tracing::info!(sent, scheduler = name, "push notices sent"),
+                Ok(Ok(sent)) => tracing::info!(sent, scheduler = name, "notices sent"),
                 Ok(Err(e)) => {
                     tracing::warn!(error = ?e, scheduler = name, "push run failed; retrying next time")
                 }
@@ -187,17 +291,6 @@ pub fn spawn_scheduler<F, Fut>(
     });
 }
 
-/// Sends a notice that was claimed: true when at least one of the person's browsers got it.
-async fn send_claimed<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &Notice) -> bool {
-    match sender.send(person, notice).await {
-        Ok(outcomes) => outcomes.iter().any(|(_, o)| *o == Outcome::Delivered),
-        Err(e) => {
-            tracing::warn!(error = ?e, tag = %notice.tag, "push notice not sent");
-            false
-        }
-    }
-}
-
 /// The claimed notices of one run, delivered with the sender's shared limit on people at the same
 /// time: every task takes a permit before it touches the database or the network.
 ///
@@ -207,6 +300,8 @@ async fn send_claimed<T: Transport>(sender: &Sender<T>, person: Uuid, notice: &N
 #[derive(Default)]
 pub struct Deliveries {
     tasks: JoinSet<bool>,
+    /// Opens at the first mail of this run that could not reach the server.
+    breaker: MailBreaker,
 }
 
 impl Drop for Deliveries {
@@ -217,7 +312,8 @@ impl Drop for Deliveries {
 
 impl Deliveries {
     /// Sends `notice` to `person` in a task of its own. `release` gives the claim back and only
-    /// runs when nothing could be delivered, so the next run tries again.
+    /// runs when nothing could be delivered but trying again may help (not for a mail that the
+    /// server refused for good), so the next run tries again.
     pub fn add<T: Transport + 'static>(
         &mut self,
         sender: &Sender<T>,
@@ -226,19 +322,21 @@ impl Deliveries {
         release: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let sender = sender.clone();
+        let breaker = self.breaker.clone();
         self.tasks.spawn(async move {
             // Only closed when the semaphore is dropped, which never happens while sending.
-            let _permit = sender.people.clone().acquire_owned().await.ok();
-            let delivered = send_claimed(&sender, person, &notice).await;
-            if !delivered {
+            let permit = sender.people.clone().acquire_owned().await.ok();
+            let delivery = sender.deliver(person, &notice, permit, &breaker).await;
+            // A mail the server refused for good keeps its claim: it would only be refused again.
+            if delivery == Delivery::Retry {
                 release.await;
             }
-            delivered
+            delivery == Delivery::Delivered
         });
     }
 
-    /// Waits for all deliveries; returns how many people had the notice delivered to at least one
-    /// of their browsers.
+    /// Waits for all deliveries; returns how many people the notice reached (a browser or an
+    /// e-mail address).
     pub async fn finish(mut self) -> usize {
         let mut delivered = 0;
         while let Some(done) = self.tasks.join_next().await {

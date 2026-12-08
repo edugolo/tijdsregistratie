@@ -892,3 +892,68 @@ sites-form-group = Groep
 sites-form-no-group = Geen groep
 group-filter-label = Groepen
 group-filter-entry = Groep: { $name }
+
+# E-mail: meldingen ook per e-mail
+mail-open-app = Open de app: { $url }
+mail-code-subject = Je bevestigingscode
+mail-code-body =
+    Je code om je e-mailadres te bevestigen is:
+
+    { $code }
+
+    Hij is { $minutes } minuten geldig. Heb je dit niet aangevraagd, dan kan je deze mail negeren.
+mail-test-subject = Testmail
+mail-test-body = Dit is een testmail. Als je dit leest, kan de app meldingen per e-mail versturen.
+settings-email = E-mail
+email-title = Meldingen per e-mail
+email-intro = Stuur meldingen ook per e-mail naar mensen die ze niet als melding in de app krijgen en een e-mailadres hebben. De mails zijn kort en bevatten alleen tekst en een link naar de app.
+email-enabled = Meldingen ook per e-mail versturen
+email-host = SMTP-server
+email-port = Poort
+email-security = Beveiliging
+email-security-starttls = STARTTLS (poort 587)
+email-security-tls = TLS (poort 465)
+email-security-none = Geen (alleen voor een server op dit toestel)
+email-username = Gebruikersnaam (optioneel)
+email-password = Wachtwoord
+email-password-set = Wachtwoord ingesteld
+email-password-replace = Wachtwoord vervangen
+email-password-remove = Wachtwoord verwijderen
+email-password-new = Nieuw wachtwoord
+email-from-address = Afzenderadres
+email-from-name = Naam van de afzender (optioneel)
+email-hint-deliverability = Zorg dat de beheerder van je maildomein SPF en DKIM instelt, anders belanden de mails vaak in de spam.
+email-err-host = Geef een geldige servernaam, bijvoorbeeld smtp.example.org.
+email-err-port = Geef een poort van 1 tot 65535.
+email-err-security = Geen beveiliging is alleen toegelaten voor localhost.
+email-err-from-address = Geef een geldig afzenderadres.
+email-err-from-name = Gebruik hoogstens 200 tekens op één regel.
+email-err-username = Gebruik hoogstens 200 tekens op één regel.
+email-err-password = Geef een wachtwoord van hoogstens 200 tekens op één regel.
+email-test = Testmail sturen
+email-test-sent = Testmail verstuurd naar je eigen e-mailadres.
+email-test-not-configured = Vul de server en het afzenderadres in en bewaar eerst.
+email-test-no-address = Zet de e-mailmeldingen aan, bewaar, en voeg dan je eigen e-mailadres toe en bevestig het met de code uit de e-mail.
+email-test-too-soon = Wacht even: je kan hoogstens om de 30 seconden een testmail sturen.
+email-test-failed = De testmail is niet aangekomen. Controleer de server, de poort en de aanmeldgegevens.
+email-address-title = E-mailadres voor meldingen
+email-address-body = Heb je geen meldingen aan in de app, dan krijg je ze per e-mail op dit adres. We sturen eerst een code om het adres te bevestigen.
+email-address-label = E-mailadres
+email-address-save = Bewaren
+email-address-saved = Bewaard
+email-address-remove = Verwijderen
+email-address-state-none = Niet ingesteld
+email-address-state-pending = Wacht op bevestiging: vul de code in
+email-address-state-verified = Bevestigd
+email-address-code-label = Code uit de e-mail
+email-address-code-confirm = Bevestigen
+email-address-code-resend = Code opnieuw sturen
+email-address-code-sent = We stuurden een code naar dit adres. Hij is 30 minuten geldig.
+email-address-code-not-sent = De code kon niet verstuurd worden. Probeer het later opnieuw.
+email-address-limit = Je vroeg vandaag al drie codes aan. Probeer het morgen opnieuw.
+email-address-channel-off = Meldingen per e-mail staan nog niet aan.
+email-address-code-wrong = Deze code klopt niet.
+email-address-code-expired = De code is verlopen of bestaat niet. Vraag een nieuwe aan.
+email-address-code-locked = Te veel pogingen. Vraag een nieuwe code aan.
+email-address-confirmed = Je e-mailadres is bevestigd.
+email-address-invalid = Dit is geen geldig e-mailadres.

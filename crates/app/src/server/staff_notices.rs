@@ -1,4 +1,4 @@
-//! Web Push notices for managers and HR, on the channel of `push`. Two kinds, found by a run
+//! Notices for managers and HR (Web Push, or e-mail for those without a subscription), see `push`. Two kinds, found by a run
 //! every minute (never in a request: clocking does not wait for push):
 //!
 //! - **An early or late stop** goes to the managers of the school that decides the day (the school
@@ -16,7 +16,8 @@
 //! Both are claimed before they are sent (`push_event_notice` per stop, `push_notice_sent` per
 //! period), so several app instances never both send one; a claim is given back when nothing could
 //! be delivered. One switch per person decides: a person with a subscription gets everything that
-//! concerns them, whatever their roles.
+//! concerns them, whatever their roles. A manager or HR member without a subscription gets the same
+//! notices by e-mail when the admin switched that channel on and they have an address.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -26,7 +27,7 @@ use domain::{FollowUpPeriod, StopDeviation};
 use i18n_embed_fl::fl;
 use push::{Notice, Transport};
 use sqlx::PgPool;
-use store::repo::push as repo;
+use store::repo::push::{self as repo, Channels};
 use store::repo::role::{ScopeKind, StaffScope};
 use store::repo::{clock_note, person, settings, site, time_event};
 use uuid::Uuid;
@@ -56,16 +57,13 @@ const PERIODS: [FollowUpPeriod; 3] = [
     FollowUpPeriod::Month,
 ];
 
-/// Starts the background task when Web Push is configured (`forgot_stop::spawn` logs when not).
-/// Must be called inside the tokio runtime.
+/// Starts the background task (`forgot_stop::spawn` logs the channels). Must be called inside the
+/// tokio runtime.
 pub fn spawn(state: &AppState) {
-    let Some(service) = state.push.clone() else {
-        return;
-    };
     let state = state.clone();
     spawn_scheduler("staff-notices", FIRST_RUN_AFTER, RUN_EVERY, move || {
         let state = state.clone();
-        let sender = service.sender.clone();
+        let sender = state.sender.clone();
         async move {
             let ctx = StaffEnv::new(&state);
             run(&ctx, &sender, Utc::now()).await
@@ -183,8 +181,9 @@ async fn run_stop_notices<T: Transport + 'static>(
     sender: &Sender<T>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
+    let channels = sender.channels().await;
     // Sorted by person, so the schools of one manager follow each other.
-    let managed = repo::subscribed_managers(ctx.pool).await?;
+    let managed = repo::reachable_managers(ctx.pool, channels).await?;
     if managed.is_empty() {
         return Ok(0);
     }
@@ -321,10 +320,11 @@ fn follow_up_notice(count: u32, period: FollowUpPeriod, from: NaiveDate, to: Nai
     }
 }
 
-/// Who gets the follow-up notices: every subscribed HR member (all schools) and manager (the
-/// schools they manage). Somebody who is both is HR; an admin only gets them as a manager.
-async fn follow_up_recipients(ctx: &StaffEnv<'_>) -> Result<Vec<StaffScope>> {
-    let hr = repo::subscribed_hr(ctx.pool).await?;
+/// Who gets the follow-up notices: every HR member (all schools) and manager (the schools they
+/// manage) that `channels` can reach. Somebody who is both is HR; an admin only gets them as a
+/// manager.
+async fn follow_up_recipients(ctx: &StaffEnv<'_>, channels: Channels) -> Result<Vec<StaffScope>> {
+    let hr = repo::reachable_hr(ctx.pool, channels).await?;
     let mut scopes: Vec<StaffScope> = hr
         .iter()
         .map(|&person_id| StaffScope {
@@ -334,7 +334,7 @@ async fn follow_up_recipients(ctx: &StaffEnv<'_>) -> Result<Vec<StaffScope>> {
         })
         .collect();
     // Sorted by person, so the schools of one manager follow each other.
-    for (person_id, site_id) in repo::subscribed_managers(ctx.pool).await? {
+    for (person_id, site_id) in repo::reachable_managers(ctx.pool, channels).await? {
         if hr.contains(&person_id) {
             continue;
         }
@@ -415,7 +415,7 @@ async fn run_follow_up_notices<T: Transport + 'static>(
     if closed.is_empty() {
         return Ok(0);
     }
-    let recipients = follow_up_recipients(ctx).await?;
+    let recipients = follow_up_recipients(ctx, sender.channels().await).await?;
 
     let mut cache: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
     let mut deliveries = Deliveries::default();
@@ -477,6 +477,9 @@ mod tests {
     use store::repo::{contract, person};
 
     use super::*;
+    use crate::server::mail::testing::{
+        RecordingMailer, channel as mail_channel, give_address, switch_on,
+    };
     use crate::server::push as channel;
     use crate::server::push::testing::{
         AUTH, Fixture, POINT, Recording, env, fixture, recording_sender,
@@ -859,5 +862,48 @@ mod tests {
             n.body,
             "Jan Peeters stopte 1 u 05 later dan het contract. Er is een reden."
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_without_a_subscription_is_told_by_mail_when_the_channel_is_on(pool: PgPool) {
+        let f = fixture();
+        set_margin(&pool, 15).await;
+        let a = mk_site(&pool, &f, "School A").await;
+        let pushed = staff(&pool, &f, "Tom Claes", Role::Manager, Some(a)).await;
+        let mailed = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        sqlx::query("DELETE FROM push_subscription WHERE person_id = $1")
+            .bind(mailed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        give_address(&pool, &f.keys, mailed, "sofie@example.org").await;
+        give_address(&pool, &f.keys, pushed, "tom@example.org").await;
+        let jan = employee(&pool, &f, a, "Jan Peeters").await;
+        stop_today(&pool, jan, a, 25).await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        let e = env(&pool, &f);
+
+        // Channel off: only the manager with a subscription is told.
+        assert_eq!(run_stop_notices(&e, &sender, at(15, 30)).await.unwrap(), 1);
+        assert!(mailer.recipients().is_empty());
+        assert_eq!(transport.endpoints(), vec![endpoint_of(pushed)]);
+        assert_eq!(event_claims(&pool, mailed).await, 0);
+
+        // Channel on: the other one gets a mail (and the first is not told again, nor mailed).
+        switch_on(&pool, &f.keys).await;
+        assert_eq!(run_stop_notices(&e, &sender, at(15, 31)).await.unwrap(), 1);
+        assert_eq!(mailer.recipients(), vec!["sofie@example.org".to_string()]);
+        let mail = mailer.sent.lock().unwrap()[0].clone();
+        assert_eq!(mail.subject, "Vroeger gestopt");
+        assert!(
+            mail.body
+                .contains("Jan Peeters stopte 25 min vroeger dan het contract.")
+        );
+        assert!(mail.body.contains("https://tijd.example.org/beheer"));
+        assert_eq!(event_claims(&pool, mailed).await, 1);
+        assert_eq!(transport.endpoints().len(), 1);
+        assert_eq!(run_stop_notices(&e, &sender, at(15, 32)).await.unwrap(), 0);
     }
 }
