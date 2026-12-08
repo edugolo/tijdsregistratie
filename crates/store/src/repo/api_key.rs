@@ -27,14 +27,16 @@ pub enum ApiScope {
     PeopleWrite,
     HoursRead,
     ExportRead,
+    ExportProfilesWrite,
 }
 
 impl ApiScope {
-    pub const ALL: [ApiScope; 4] = [
+    pub const ALL: [ApiScope; 5] = [
         ApiScope::PeopleRead,
         ApiScope::PeopleWrite,
         ApiScope::HoursRead,
         ApiScope::ExportRead,
+        ApiScope::ExportProfilesWrite,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -43,6 +45,7 @@ impl ApiScope {
             ApiScope::PeopleWrite => "people:write",
             ApiScope::HoursRead => "hours:read",
             ApiScope::ExportRead => "export:read",
+            ApiScope::ExportProfilesWrite => "export-profiles:write",
         }
     }
 }

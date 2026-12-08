@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
-use domain::{EventKind, ZoneStatus};
+use domain::{EventKind, StopDeviation, ZoneStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,7 +22,9 @@ pub struct FixDto {
 /// and `at` its time (now if there is none), so the client can show the current state, and
 /// `code` names why (a stable code such as `clock-blocked`; the client translates it).
 /// `event_id` is the id of the recorded event, so the employee can add a note to it; `None` when
-/// nothing was stored.
+/// nothing was stored. `stop_deviation` is set on an accepted stop that leaves the day outside the
+/// margin around the contract (early or late, in minutes): the employee may then say why with
+/// [`add_clock_note`], like on a stop outside the zone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClockResult {
     pub kind: EventKind,
@@ -32,6 +34,7 @@ pub struct ClockResult {
     pub accepted: bool,
     pub event_id: Option<Uuid>,
     pub code: Option<String>,
+    pub stop_deviation: Option<StopDeviation>,
 }
 
 /// The own working day so far.
@@ -92,7 +95,7 @@ pub async fn my_today() -> Result<TodayDto> {
 }
 
 /// Adds the signed-in person's optional note to their own start or stop of today that was not in
-/// the zone. One note per event, 3 to 500 characters; it never changes the registration.
+/// the zone, or a stop that was early or late. One note per event, 3 to 500 characters; it never changes the registration.
 #[post("/api/clock/note")]
 pub async fn add_clock_note(event_id: Uuid, text: String) -> Result<()> {
     use crate::server::{app_state, auth::current_user, clock as logic};

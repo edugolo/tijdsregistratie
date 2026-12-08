@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use domain::{
-    EffectiveEvent, SignalOverrides, SignalSettings, most_lenient, parse_hhmm, settings_at,
+    BreakRule, EffectiveEvent, Event, MAX_DIFFERENCE_MARGIN_MINUTES, SignalOverrides,
+    SignalSettings, StopDeviation, most_lenient, parse_hhmm, settings_at, stop_deviation,
 };
 use store::repo::audit;
 use store::repo::role::StaffScope;
@@ -15,11 +16,13 @@ use store::repo::site::Site;
 use store::repo::time_event::EventRow;
 use uuid::Uuid;
 
+use super::days_off::DaysOff;
 use super::staff::{Result, StaffEnv, StaffError, begin, commit, require_admin};
 use crate::api::setup::SignalSettingsInput;
 use crate::api::staff::SiteFormDto;
 
-/// Checks the input the same way the form does: `HH:MM` or `None`, 1 to 1440 minutes.
+/// Checks the input the same way the form does: `HH:MM` or `None`, 1 to 1440 minutes, a difference
+/// margin of 0 to 60 minutes.
 pub fn validate(input: &SignalSettingsInput) -> Result<SignalSettings> {
     let missing_start_after = input
         .missing_start_after
@@ -29,9 +32,13 @@ pub fn validate(input: &SignalSettingsInput) -> Result<SignalSettings> {
     if !(1..=1440).contains(&input.missing_stop_after_minutes) {
         return Err(StaffError::Invalid("missing_stop_after_minutes"));
     }
+    if input.difference_margin_minutes > MAX_DIFFERENCE_MARGIN_MINUTES {
+        return Err(StaffError::Invalid("difference_margin_minutes"));
+    }
     Ok(SignalSettings {
         missing_start_after,
         missing_stop_after_minutes: input.missing_stop_after_minutes,
+        difference_margin_minutes: input.difference_margin_minutes,
     })
 }
 
@@ -50,24 +57,34 @@ pub fn validate_school(form: &SiteFormDto) -> Result<SignalOverrides> {
     if missing_stop_after_minutes.is_some_and(|m| !(1..=1440).contains(&m)) {
         return Err(StaffError::Invalid("missing_stop_after_minutes"));
     }
+    if form
+        .difference_margin_minutes
+        .is_some_and(|m| m > MAX_DIFFERENCE_MARGIN_MINUTES)
+    {
+        return Err(StaffError::Invalid("difference_margin_minutes"));
+    }
     Ok(SignalOverrides {
         missing_start_off: form.missing_start_off,
         missing_start_after,
         missing_stop_after_minutes,
+        difference_margin_minutes: form.difference_margin_minutes,
     })
 }
 
 /// The signal settings, admin only.
 pub async fn settings(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<SignalSettingsInput> {
     require_admin(scope)?;
-    let s = settings::get_settings(env.pool).await?.signals;
+    let current = settings::get_settings(env.pool).await?;
+    let s = current.signals;
     Ok(SignalSettingsInput {
         missing_start_after: s.missing_start_after.map(|t| t.format("%H:%M").to_string()),
         missing_stop_after_minutes: s.missing_stop_after_minutes,
+        difference_margin_minutes: s.difference_margin_minutes,
+        follow_up_period: current.follow_up_period,
     })
 }
 
-/// Saves the signal settings and audits which of the two changed (names only, no values) in one
+/// Saves the signal settings and audits which of the fields changed (names only, no values) in one
 /// transaction. An unchanged save writes nothing and no audit row. Admin only.
 pub async fn save(
     env: &StaffEnv<'_>,
@@ -76,7 +93,8 @@ pub async fn save(
 ) -> Result<()> {
     require_admin(scope)?;
     let wanted = validate(&input)?;
-    let old = settings::get_settings(env.pool).await?.signals;
+    let current = settings::get_settings(env.pool).await?;
+    let old = current.signals;
     let mut changed = Vec::new();
     if old.missing_start_after != wanted.missing_start_after {
         changed.push("missing_start_after");
@@ -84,11 +102,18 @@ pub async fn save(
     if old.missing_stop_after_minutes != wanted.missing_stop_after_minutes {
         changed.push("missing_stop_after_minutes");
     }
+    if old.difference_margin_minutes != wanted.difference_margin_minutes {
+        changed.push("difference_margin_minutes");
+    }
+    if current.follow_up_period != input.follow_up_period {
+        changed.push("follow_up_period");
+    }
     if changed.is_empty() {
         return Ok(());
     }
     let mut tx = begin(env).await?;
     settings::update_signals(&mut *tx, &wanted).await?;
+    settings::update_follow_up_period(&mut *tx, input.follow_up_period).await?;
     audit::record(
         &mut *tx,
         Some(scope.person_id),
@@ -101,6 +126,14 @@ pub async fn save(
     commit(tx).await
 }
 
+/// The school that decides a person's day: where the day's first effective event was recorded.
+/// The one answer behind the signal settings, the margin and the days off of that day.
+pub(super) fn day_site(raw: &[EventRow], effective: &[EffectiveEvent]) -> Option<Uuid> {
+    effective
+        .iter()
+        .find_map(|e| raw.iter().find(|r| r.id == e.key)?.site_id)
+}
+
 /// The settings that apply to a person's day: those of the school where the day's first recorded
 /// effective event happened; without such an event, the most lenient over the person's own employee
 /// schools; without schools, the organisation's.
@@ -111,10 +144,7 @@ pub(super) fn settings_for(
     overrides: &HashMap<Uuid, SignalOverrides>,
     organisation: &SignalSettings,
 ) -> SignalSettings {
-    let school = effective
-        .iter()
-        .find_map(|e| raw.iter().find(|r| r.id == e.key)?.site_id);
-    match school {
+    match day_site(raw, effective) {
         Some(id) => settings_at(overrides.get(&id).copied(), organisation),
         None => most_lenient(
             &person_sites
@@ -126,19 +156,79 @@ pub(super) fn settings_for(
     }
 }
 
-/// The school whose break rule applies: the school of the day's first recorded event, otherwise the
-/// person's first employee school.
-pub(super) fn rule_site<'a>(
-    events: &[EventRow],
-    person_sites: &[Uuid],
-    sites: &'a HashMap<Uuid, Site>,
-) -> Option<&'a Site> {
+/// The id of the school whose break rule applies: the school of the day's first recorded event,
+/// otherwise the person's first employee school.
+fn rule_site_id(events: &[EventRow], person_sites: &[Uuid]) -> Option<Uuid> {
     events
         .iter()
         .min_by_key(|e| e.server_ts)
         .and_then(|e| e.site_id)
         .or_else(|| person_sites.first().copied())
-        .and_then(|id| sites.get(&id))
+}
+
+/// The school whose break rule applies, see [`rule_site_id`].
+pub(super) fn rule_site<'a>(
+    events: &[EventRow],
+    person_sites: &[Uuid],
+    sites: &'a HashMap<Uuid, Site>,
+) -> Option<&'a Site> {
+    rule_site_id(events, person_sites).and_then(|id| sites.get(&id))
+}
+
+/// The break rule that applies to a person's day: that of the school of the day's first recorded
+/// event (else the person's first employee school), none without a rule.
+pub(super) fn break_rule_of(
+    raw: &[EventRow],
+    person_sites: &[Uuid],
+    rules: &HashMap<Uuid, BreakRule>,
+) -> BreakRule {
+    rule_site_id(raw, person_sites)
+        .and_then(|id| rules.get(&id).copied())
+        .unwrap_or(BreakRule {
+            minutes: 0,
+            applies_after_minutes: 0,
+        })
+}
+
+/// What the early or late stop of a person's day needs besides the day itself: the break rule and
+/// the signal overrides of every school and the organisation's signal settings.
+pub(super) struct StopContext<'a> {
+    pub rules: &'a HashMap<Uuid, BreakRule>,
+    pub overrides: &'a HashMap<Uuid, SignalOverrides>,
+    pub organisation: &'a SignalSettings,
+    pub days_off: &'a DaysOff,
+}
+
+/// The early or late stop of a day, decided on the recorded events `raw` and the effective events
+/// as they are (the last of them a stop): the one decision behind the stop screen of the employee
+/// and the chips of the staff pages. The break rule and the margin are those of the school that
+/// applies to the day, as in the hours overview. `scheduled_minutes` is what the contract says for
+/// `date`; on a day off it counts as 0, so nothing is early or late.
+pub(super) fn stop_deviation_of(
+    raw: &[EventRow],
+    effective: &[EffectiveEvent],
+    person_sites: &[Uuid],
+    context: &StopContext<'_>,
+    date: NaiveDate,
+    scheduled_minutes: u32,
+) -> Option<StopDeviation> {
+    let contract_minutes = context.days_off.contract_minutes(
+        scheduled_minutes,
+        date,
+        day_site(raw, effective),
+        person_sites,
+    );
+    let margin = settings_for(
+        raw,
+        effective,
+        person_sites,
+        context.overrides,
+        context.organisation,
+    )
+    .difference_margin_minutes;
+    let rule = break_rule_of(raw, person_sites, context.rules);
+    let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
+    stop_deviation(&plain, &rule, contract_minutes, margin)
 }
 
 /// `HH:MM` in `tz` (the label of a start that is still open today).
@@ -153,7 +243,7 @@ mod tests {
     use sqlx::PgPool;
     use store::repo::role::{self, Role};
 
-    use domain::Event;
+    use domain::{Event, FollowUpPeriod};
 
     use super::*;
 
@@ -179,6 +269,15 @@ mod tests {
         SignalSettingsInput {
             missing_start_after: start.map(str::to_string),
             missing_stop_after_minutes: minutes,
+            difference_margin_minutes: 0,
+            follow_up_period: FollowUpPeriod::Week,
+        }
+    }
+
+    fn with_margin(margin: u32) -> SignalSettingsInput {
+        SignalSettingsInput {
+            difference_margin_minutes: margin,
+            ..input(None, 720)
         }
     }
 
@@ -189,6 +288,7 @@ mod tests {
             SignalSettings {
                 missing_start_after: NaiveTime::from_hms_opt(9, 30, 0),
                 missing_stop_after_minutes: 600,
+                difference_margin_minutes: 0,
             }
         );
         assert_eq!(validate(&input(None, 1)).unwrap().missing_start_after, None);
@@ -254,6 +354,7 @@ mod tests {
             SignalSettings {
                 missing_start_after: NaiveTime::from_hms_opt(9, 15, 0),
                 missing_stop_after_minutes: 600,
+                difference_margin_minutes: 0,
             }
         );
         let rows: Vec<(String, Vec<String>)> =
@@ -297,6 +398,36 @@ mod tests {
             save(&e, &admin, input(None, 0)).await.unwrap_err(),
             StaffError::Invalid("missing_stop_after_minutes")
         );
+        // The follow-up frequency saves with the signal settings and is audited by name.
+        assert_eq!(
+            settings(&e, &admin).await.unwrap().follow_up_period,
+            FollowUpPeriod::Week
+        );
+        let monthly = SignalSettingsInput {
+            follow_up_period: FollowUpPeriod::Month,
+            ..input(Some("09:15"), 480)
+        };
+        save(&e, &admin, monthly.clone()).await.unwrap();
+        assert_eq!(settings(&e, &admin).await.unwrap(), monthly);
+        assert_eq!(
+            settings::get_settings(&pool)
+                .await
+                .unwrap()
+                .follow_up_period,
+            FollowUpPeriod::Month
+        );
+        let fields: Vec<String> = sqlx::query_scalar(
+            "SELECT changed_fields FROM audit_log WHERE actor_id = $1 ORDER BY at DESC LIMIT 1",
+        )
+        .bind(admin_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fields, ["follow_up_period"]);
+        // Saving the same value again writes no audit row.
+        let before = audit_count(&pool, admin_id).await;
+        save(&e, &admin, monthly).await.unwrap();
+        assert_eq!(audit_count(&pool, admin_id).await, before);
     }
 
     async fn audit_count(pool: &PgPool, actor: Uuid) -> i64 {
@@ -320,7 +451,40 @@ mod tests {
             missing_start_after: start.map(str::to_string),
             missing_start_off: off,
             missing_stop_after_minutes: stop,
+            difference_margin_minutes: None,
+            follow_up_period: None,
         }
+    }
+
+    #[test]
+    fn the_difference_margin_is_zero_to_sixty_minutes() {
+        for ok in [0, 5, 60] {
+            assert_eq!(
+                validate(&with_margin(ok))
+                    .unwrap()
+                    .difference_margin_minutes,
+                ok
+            );
+        }
+        assert_eq!(
+            validate(&with_margin(61)).unwrap_err(),
+            StaffError::Invalid("difference_margin_minutes")
+        );
+        let mut form = site_form(None, false, None);
+        assert_eq!(
+            validate_school(&form).unwrap().difference_margin_minutes,
+            None
+        );
+        form.difference_margin_minutes = Some(0);
+        assert_eq!(
+            validate_school(&form).unwrap().difference_margin_minutes,
+            Some(0)
+        );
+        form.difference_margin_minutes = Some(61);
+        assert_eq!(
+            validate_school(&form).unwrap_err(),
+            StaffError::Invalid("difference_margin_minutes")
+        );
     }
 
     #[test]
@@ -335,6 +499,7 @@ mod tests {
                 missing_start_off: false,
                 missing_start_after: NaiveTime::from_hms_opt(8, 45, 0),
                 missing_stop_after_minutes: Some(600),
+                difference_margin_minutes: None,
             }
         );
         let off = validate_school(&site_form(None, true, None)).unwrap();

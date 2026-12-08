@@ -10,4 +10,5 @@
 
 pub mod geolocation;
 pub mod platform;
+pub mod push;
 pub mod webauthn;

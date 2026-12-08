@@ -2,7 +2,7 @@
 //! zone. Insert-only except for the retention purge ([`purge_notes`]); the note is encrypted and
 //! only decrypted by [`notes_for_events`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use crypto::DataKeys;
@@ -38,6 +38,23 @@ pub async fn add<'e>(
     .await?
     .rows_affected();
     Ok(inserted == 1)
+}
+
+/// The events among `event_ids` that have a note (not purged), without decrypting any.
+pub async fn events_with_note<'e>(
+    executor: impl PgExecutor<'e>,
+    event_ids: &[Uuid],
+) -> Result<HashSet<Uuid>> {
+    if event_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT event_id FROM clock_note WHERE event_id = ANY($1) AND note_enc IS NOT NULL",
+    )
+    .bind(event_ids)
+    .fetch_all(executor)
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 /// The decrypted notes of the given events, by event id. Never log the result. A purged note

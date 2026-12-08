@@ -133,8 +133,9 @@ pub async fn finish_reauth(credential: PublicKeyCredential) -> Result<(), Server
 
 #[post("/api/auth/logout")]
 pub async fn logout() -> Result<()> {
+    let state = crate::server::app_state().await?;
     let session = crate::server::session().await?;
-    crate::server::passkey::logout(&session)
+    crate::server::passkey::logout(&state, &session)
         .await
         .map_err(|e| ServerFnError::from(e).into())
 }

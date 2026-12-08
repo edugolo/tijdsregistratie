@@ -172,6 +172,23 @@ pub async fn last_events_before<'e>(
     .collect()
 }
 
+/// The people among `person_ids` with a recorded stop at or after `since`.
+pub async fn people_with_stop_since<'e>(
+    executor: impl PgExecutor<'e>,
+    person_ids: &[Uuid],
+    since: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT person_id FROM time_event \
+         WHERE kind = 'stop' AND person_id = ANY($1) AND server_ts >= $2 \
+         ORDER BY person_id",
+    )
+    .bind(person_ids)
+    .bind(since)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// The decrypted location of an event, `None` if there is none or it has been purged.
 pub async fn event_location(pool: &PgPool, keys: &DataKeys, id: Uuid) -> Result<Option<Fix>> {
     let blob: Option<Option<Vec<u8>>> =

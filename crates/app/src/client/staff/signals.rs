@@ -3,6 +3,7 @@
 //! off, under Instellingen › Scholen ("Zoals de organisatie" by default).
 
 use dioxus::prelude::*;
+use domain::{FollowUpPeriod, MAX_DIFFERENCE_MARGIN_MINUTES};
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
@@ -27,6 +28,8 @@ pub enum SignalField {
     StartTime,
     /// The stop time is not between 1 minute and 24 hours.
     StopAfter,
+    /// The margin on the difference is not a whole number of minutes from 0 to 60.
+    Margin,
 }
 
 impl SignalField {
@@ -34,6 +37,7 @@ impl SignalField {
         match self {
             Self::StartTime => fl!(LANGUAGE_LOADER, "signal-err-start-time"),
             Self::StopAfter => fl!(LANGUAGE_LOADER, "signal-err-stop-after"),
+            Self::Margin => fl!(LANGUAGE_LOADER, "signal-err-margin"),
         }
     }
 }
@@ -46,6 +50,7 @@ pub struct SignalsForm {
     pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    pub difference_margin_minutes: Option<u32>,
 }
 
 /// The organisation's signal values: the stop time is always set, a `None` start time switches
@@ -54,6 +59,15 @@ pub struct SignalsForm {
 pub struct OrgSignalValues {
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: u32,
+    pub difference_margin_minutes: u32,
+}
+
+/// A whole number of minutes from 0 to the largest margin.
+pub fn parse_margin(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|m| *m <= MAX_DIFFERENCE_MARGIN_MINUTES)
 }
 
 /// `12:00`-style text that is 1 minute to 24 hours, as minutes.
@@ -72,6 +86,7 @@ pub struct OrgSignals {
     pub start_off: bool,
     pub start_time: String,
     pub stop_after: String,
+    pub margin: String,
 }
 
 impl OrgSignals {
@@ -83,6 +98,7 @@ impl OrgSignals {
                 .clone()
                 .unwrap_or_else(|| "10:00".to_string()),
             stop_after: format_hhmm(initial.missing_stop_after_minutes),
+            margin: initial.difference_margin_minutes.to_string(),
         }
     }
 }
@@ -105,29 +121,43 @@ pub fn validate_org(raw: &OrgSignals) -> Result<OrgSignalValues, Vec<SignalField
         wrong.push(SignalField::StopAfter);
         None
     });
-    match (wrong.is_empty(), missing_stop_after_minutes) {
-        (true, Some(missing_stop_after_minutes)) => Ok(OrgSignalValues {
-            missing_start_after,
-            missing_stop_after_minutes,
-        }),
+    let difference_margin_minutes = parse_margin(&raw.margin).or_else(|| {
+        wrong.push(SignalField::Margin);
+        None
+    });
+    match (
+        wrong.is_empty(),
+        missing_stop_after_minutes,
+        difference_margin_minutes,
+    ) {
+        (true, Some(missing_stop_after_minutes), Some(difference_margin_minutes)) => {
+            Ok(OrgSignalValues {
+                missing_start_after,
+                missing_stop_after_minutes,
+                difference_margin_minutes,
+            })
+        }
         _ => Err(wrong),
     }
 }
 
 /// A school's fields as typed: the start signal "as the organisation" ([`INHERIT`]), its own
-/// value ([`OWN`]) or off ([`OFF`]); the stop signal "as the organisation" or its own value.
+/// value ([`OWN`]) or off ([`OFF`]); the stop signal and the margin on the difference "as the
+/// organisation" or their own value.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SchoolSignals {
     pub start: String,
     pub start_time: String,
     pub stop: String,
     pub stop_after: String,
+    pub margin: String,
+    pub margin_minutes: String,
 }
 
 impl Default for SchoolSignals {
-    /// Both signals as the organisation.
+    /// Everything as the organisation.
     fn default() -> Self {
-        Self::of(false, None, None)
+        Self::of(false, None, None, None)
     }
 }
 
@@ -137,6 +167,7 @@ impl SchoolSignals {
         missing_start_off: bool,
         missing_start_after: Option<&str>,
         missing_stop_after_minutes: Option<u32>,
+        difference_margin_minutes: Option<u32>,
     ) -> Self {
         let start = if missing_start_off {
             OFF
@@ -155,12 +186,19 @@ impl SchoolSignals {
             }
             .to_string(),
             stop_after: missing_stop_after_minutes.map_or_else(|| "12:00".to_string(), format_hhmm),
+            margin: if difference_margin_minutes.is_some() {
+                OWN
+            } else {
+                INHERIT
+            }
+            .to_string(),
+            margin_minutes: difference_margin_minutes.unwrap_or(0).to_string(),
         }
     }
 
-    /// Whether at least one signal follows the organisation.
+    /// Whether at least one value follows the organisation.
     pub fn follows_partly(&self) -> bool {
-        self.start == INHERIT || self.stop == INHERIT
+        self.start == INHERIT || self.stop == INHERIT || self.margin == INHERIT
     }
 }
 
@@ -189,11 +227,19 @@ pub fn validate_school(raw: &SchoolSignals) -> Result<SignalsForm, Vec<SignalFie
         }),
         _ => None,
     };
+    let difference_margin_minutes = match raw.margin.as_str() {
+        OWN => parse_margin(&raw.margin_minutes).or_else(|| {
+            wrong.push(SignalField::Margin);
+            None
+        }),
+        _ => None,
+    };
     match wrong.is_empty() {
         true => Ok(SignalsForm {
             missing_start_off,
             missing_start_after,
             missing_stop_after_minutes,
+            difference_margin_minutes,
         }),
         false => Err(wrong),
     }
@@ -259,6 +305,80 @@ pub fn StopAfterInput(
     }
 }
 
+/// The margin on the daily difference, in whole minutes.
+#[component]
+pub fn MarginInput(
+    id: &'static str,
+    value: String,
+    #[props(default)] invalid: bool,
+    #[props(default)] aria_label: Option<String>,
+    on_input: EventHandler<String>,
+) -> Element {
+    rsx! {
+        input {
+            id,
+            class: "st-input",
+            r#type: "text",
+            inputmode: "numeric",
+            autocomplete: "off",
+            value,
+            aria_label: aria_label.map(|l| l.to_string()),
+            aria_invalid: invalid,
+            aria_describedby: invalid.then(|| error_id(id)),
+            oninput: move |e| on_input.call(e.value()),
+        }
+    }
+}
+
+/// The translated name of a follow-up frequency.
+pub fn follow_up_label(period: FollowUpPeriod) -> String {
+    match period {
+        FollowUpPeriod::Week => fl!(LANGUAGE_LOADER, "follow-up-week"),
+        FollowUpPeriod::TwoWeeks => fl!(LANGUAGE_LOADER, "follow-up-two-weeks"),
+        FollowUpPeriod::Month => fl!(LANGUAGE_LOADER, "follow-up-month"),
+    }
+}
+
+/// The follow-up frequency of a select value; [`INHERIT`] and anything unknown is `None`.
+pub fn parse_follow_up(value: &str) -> Option<FollowUpPeriod> {
+    value.parse().ok()
+}
+
+/// The select of the follow-up frequency. With `inherit` a first option "as the organisation"
+/// stands for `None`.
+#[component]
+pub fn FollowUpSelect(
+    id: &'static str,
+    value: Option<FollowUpPeriod>,
+    #[props(default)] inherit: bool,
+    on_change: EventHandler<Option<FollowUpPeriod>>,
+) -> Element {
+    rsx! {
+        select {
+            id,
+            class: "st-input",
+            onchange: move |e| on_change.call(parse_follow_up(&e.value())),
+            // `selected` per option, like the other selects: a `value` on the select is applied
+            // before its options exist and is lost.
+            if inherit {
+                option {
+                    value: INHERIT,
+                    selected: value.is_none(),
+                    {fl!(LANGUAGE_LOADER, "signal-inherit")}
+                }
+            }
+            for period in FollowUpPeriod::ALL {
+                option {
+                    key: "{period:?}",
+                    value: period.as_str(),
+                    selected: value == Some(period),
+                    {follow_up_label(period)}
+                }
+            }
+        }
+    }
+}
+
 /// "Signalen" of the organisation (A0): a card with its own save button.
 #[component]
 pub fn SignalsCard() -> Element {
@@ -275,6 +395,7 @@ pub fn SignalsCard() -> Element {
 #[component]
 fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
     let mut raw = use_signal(|| OrgSignals::of(&initial));
+    let mut follow_up = use_signal(|| initial.follow_up_period);
     let mut errors = use_signal(Vec::new);
     let mut busy = use_signal(|| false);
     let mut saved = use_signal(|| false);
@@ -299,6 +420,8 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                                 match save_signal_settings(SignalSettingsInput {
                                     missing_start_after: values.missing_start_after,
                                     missing_stop_after_minutes: values.missing_stop_after_minutes,
+                                    difference_margin_minutes: values.difference_margin_minutes,
+                                    follow_up_period: follow_up(),
                                 })
                                 .await
                                 {
@@ -359,6 +482,34 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                         }
                         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-missing-stop-hint")} }
                     }
+                    Field {
+                        control_id: "signal-margin",
+                        label: fl!(LANGUAGE_LOADER, "signal-margin"),
+                        error: has(SignalField::Margin).then(|| SignalField::Margin.error()),
+                        MarginInput {
+                            id: "signal-margin",
+                            value: raw.read().margin.clone(),
+                            invalid: has(SignalField::Margin),
+                            on_input: move |text: String| {
+                                saved.set(false);
+                                raw.write().margin = text;
+                            },
+                        }
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-margin-hint")} }
+                    }
+                    Field {
+                        control_id: "signal-follow-up",
+                        label: fl!(LANGUAGE_LOADER, "follow-up-setting"),
+                        FollowUpSelect {
+                            id: "signal-follow-up",
+                            value: Some(follow_up()),
+                            on_change: move |period: Option<FollowUpPeriod>| {
+                                saved.set(false);
+                                follow_up.set(period.unwrap_or_default());
+                            },
+                        }
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "follow-up-setting-hint")} }
+                    }
                 }
                 div { class: "st-inline",
                     button {
@@ -412,7 +563,51 @@ mod tests {
             start_off,
             start_time: start_time.to_string(),
             stop_after: stop_after.to_string(),
+            margin: "0".to_string(),
         }
+    }
+
+    #[test]
+    fn the_margin_is_whole_minutes_from_zero_to_sixty() {
+        assert_eq!(parse_margin("0"), Some(0));
+        assert_eq!(parse_margin(" 5 "), Some(5));
+        assert_eq!(parse_margin("60"), Some(60));
+        for bad in ["61", "-1", "", "5.5", "abc"] {
+            assert_eq!(parse_margin(bad), None, "{bad}");
+        }
+        let with = |margin: &str| OrgSignals {
+            margin: margin.to_string(),
+            ..org(false, "10:00", "12:00")
+        };
+        assert_eq!(
+            validate_org(&with("5")).map(|v| v.difference_margin_minutes),
+            Ok(5)
+        );
+        assert_eq!(validate_org(&with("61")), Err(vec![SignalField::Margin]));
+        let school = SchoolSignals {
+            margin: OWN.to_string(),
+            margin_minutes: "7".into(),
+            ..SchoolSignals::default()
+        };
+        assert_eq!(
+            validate_school(&school).map(|s| s.difference_margin_minutes),
+            Ok(Some(7))
+        );
+        let school = SchoolSignals {
+            margin_minutes: "61".into(),
+            ..school
+        };
+        assert_eq!(validate_school(&school), Err(vec![SignalField::Margin]));
+        let inherit = SchoolSignals {
+            margin: INHERIT.to_string(),
+            ..school
+        };
+        assert_eq!(validate_school(&inherit), Ok(SignalsForm::default()));
+        let raw = SchoolSignals::of(false, None, None, Some(0));
+        assert_eq!(
+            (raw.margin.as_str(), raw.margin_minutes.as_str()),
+            (OWN, "0")
+        );
     }
 
     #[test]
@@ -422,6 +617,7 @@ mod tests {
             Ok(OrgSignalValues {
                 missing_start_after: Some("09:30".into()),
                 missing_stop_after_minutes: 600,
+                difference_margin_minutes: 0,
             })
         );
         assert_eq!(
@@ -429,6 +625,7 @@ mod tests {
             Ok(OrgSignalValues {
                 missing_start_after: None,
                 missing_stop_after_minutes: 60,
+                difference_margin_minutes: 0,
             }),
             "off ignores the time"
         );
@@ -453,6 +650,8 @@ mod tests {
             start_time: "08:45".into(),
             stop: OWN.to_string(),
             stop_after: "11:30".into(),
+            margin: INHERIT.to_string(),
+            margin_minutes: "0".into(),
         };
         assert_eq!(
             validate_school(&own),
@@ -460,6 +659,7 @@ mod tests {
                 missing_start_off: false,
                 missing_start_after: Some("08:45".into()),
                 missing_stop_after_minutes: Some(690),
+                difference_margin_minutes: None,
             })
         );
         let own = SchoolSignals {
@@ -473,6 +673,7 @@ mod tests {
                 missing_start_off: false,
                 missing_start_after: Some("08:45".into()),
                 missing_stop_after_minutes: None,
+                difference_margin_minutes: None,
             }),
             "an inherited value is not checked"
         );
@@ -504,6 +705,7 @@ mod tests {
             start: OFF.to_string(),
             stop: OWN.to_string(),
             stop_after: "10:00".into(),
+            margin: OWN.to_string(),
             ..off
         };
         assert!(!both.follows_partly(), "nothing follows the organisation");
@@ -512,27 +714,27 @@ mod tests {
 
     #[test]
     fn stored_overrides_come_back_as_the_school_fields() {
-        let raw = SchoolSignals::of(false, None, None);
+        let raw = SchoolSignals::of(false, None, None, None);
         assert_eq!(raw, SchoolSignals::default());
         assert_eq!(
             (raw.start_time.as_str(), raw.stop_after.as_str()),
             ("10:00", "12:00")
         );
-        let raw = SchoolSignals::of(false, Some("09:15"), Some(600));
+        let raw = SchoolSignals::of(false, Some("09:15"), Some(600), None);
         assert_eq!((raw.start.as_str(), raw.stop.as_str()), (OWN, OWN));
         assert_eq!(
             (raw.start_time.as_str(), raw.stop_after.as_str()),
             ("09:15", "10:00")
         );
-        let raw = SchoolSignals::of(false, None, Some(30));
+        let raw = SchoolSignals::of(false, None, Some(30), None);
         assert_eq!((raw.start.as_str(), raw.stop.as_str()), (INHERIT, OWN));
-        let raw = SchoolSignals::of(true, None, None);
+        let raw = SchoolSignals::of(true, None, None, None);
         assert_eq!(raw.start.as_str(), OFF);
         assert!(
             raw.follows_partly(),
             "the stop still follows the organisation"
         );
-        assert!(!SchoolSignals::of(true, None, Some(30)).follows_partly());
+        assert!(!SchoolSignals::of(true, None, Some(30), Some(5)).follows_partly());
     }
 
     #[test]
@@ -540,12 +742,31 @@ mod tests {
         let on = SignalSettingsInput {
             missing_start_after: Some("09:15".into()),
             missing_stop_after_minutes: 600,
+            difference_margin_minutes: 0,
+            follow_up_period: FollowUpPeriod::Week,
         };
         assert_eq!(OrgSignals::of(&on), org(false, "09:15", "10:00"));
         let off = SignalSettingsInput {
             missing_start_after: None,
             missing_stop_after_minutes: 720,
+            difference_margin_minutes: 5,
+            follow_up_period: FollowUpPeriod::Month,
         };
-        assert_eq!(OrgSignals::of(&off), org(true, "10:00", "12:00"));
+        assert_eq!(
+            OrgSignals {
+                margin: "0".into(),
+                ..OrgSignals::of(&off)
+            },
+            org(true, "10:00", "12:00")
+        );
+        assert_eq!(OrgSignals::of(&off).margin, "5");
+    }
+
+    #[test]
+    fn a_follow_up_select_value_is_a_period_or_the_organisation() {
+        assert_eq!(parse_follow_up("two_weeks"), Some(FollowUpPeriod::TwoWeeks));
+        assert_eq!(parse_follow_up("month"), Some(FollowUpPeriod::Month));
+        assert_eq!(parse_follow_up(INHERIT), None);
+        assert_eq!(parse_follow_up(""), None);
     }
 }

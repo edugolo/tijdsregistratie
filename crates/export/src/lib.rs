@@ -14,7 +14,7 @@ pub use error::ExportError;
 pub use model::{ExportKind, ExportPeriod, ExportRow, SourceMode};
 pub use profile::{
     CodeMap, Column, ColumnFormat, DurationFormat, Encoding, Field, Format, Granularity,
-    LineEnding, Profile, Quote, Rounding, SUPPORTED_PROFILE_VERSION, TimeBasis,
+    LineEnding, Profile, ProfileProblem, Quote, Rounding, SUPPORTED_PROFILE_VERSION, TimeBasis,
 };
 
 /// Profiles shipped in `config/export-profiles/`, as `(id, toml)`.

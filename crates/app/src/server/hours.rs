@@ -12,15 +12,16 @@ use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
-    SignalOverrides, SignalSettings, ZoneStatus, apply_corrections, contract_minutes_on,
-    correction_history, deviation_minutes, free_text, missing_signal, single_line_allowed,
-    summarize_day,
+    SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
+    bearing_and_distance, contract_minutes_on, correction_history, free_text, margined_deviation,
+    missing_signal, single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
 use store::repo::contract::{self, Schedule};
 use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
+use store::repo::export_batch::{self, BatchSummary};
 use store::repo::role::{self, Role, StaffScope};
 use store::repo::site::{self, Site};
 use store::repo::time_event::{self, EventRow};
@@ -28,12 +29,13 @@ use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
 
 use super::clock::today_bounds;
-use super::signals::{self, rule_site};
+use super::days_off::DaysOff;
+use super::signals::{self, StopContext, rule_site, stop_deviation_of};
 use super::staff::{self, StaffEnv};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, CorrectionChangeDto, CorrectionDto, CorrectionKindDto,
-    DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, HoursDto, PersonHoursDto,
-    RawEventDto, ValidationDto,
+    DayDetailDto, DayFlagsDto, DayHoursDto, EffectiveEventDto, ExportedBatchDto, HoursDto,
+    LocationHintDto, PersonHoursDto, RawEventDto, ValidationDto,
 };
 use crate::api::my_hours::{MyDayDto, MyHoursDto, MyWeekDto};
 
@@ -61,6 +63,10 @@ pub enum HoursError {
     SameTime,
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    /// The period was exported for payroll: only an admin reopens it, with a reason
+    /// ([`reopen_exported_period`]). Carries the exports, so the screen can say when.
+    #[error("period exported")]
+    Exported { batches: Vec<ExportedBatchDto> },
     #[error("internal error")]
     Internal,
 }
@@ -102,19 +108,25 @@ impl From<staff::StaffError> for HoursError {
 
 impl From<HoursError> for ServerFnError {
     fn from(e: HoursError) -> Self {
-        let (code, message) = match e {
+        let (code, message) = match &e {
             HoursError::Forbidden => (403, "forbidden"),
             HoursError::NotFound => (404, "not found"),
             HoursError::Invalid(_) => (400, "invalid input"),
             HoursError::PeriodValidated => (409, "period validated"),
             HoursError::SameTime => (400, "same-time"),
             HoursError::Conflict(_) => (409, "conflict"),
+            HoursError::Exported { .. } => (409, "period exported"),
             HoursError::Internal => (500, "internal error"),
+        };
+        // The details of an exported period are `ExportedBatchDto`s: dates and times only.
+        let details = match e {
+            HoursError::Exported { batches } => serde_json::to_value(batches).ok(),
+            _ => None,
         };
         ServerFnError::ServerError {
             message: message.to_string(),
             code,
-            details: None,
+            details,
         }
     }
 }
@@ -135,7 +147,7 @@ pub fn day_bounds(tz: Tz, date: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Ut
     Ok(today_bounds(tz, local_noon(tz, date)?))
 }
 
-fn local_date(tz: Tz, t: DateTime<Utc>) -> NaiveDate {
+pub(super) fn local_date(tz: Tz, t: DateTime<Utc>) -> NaiveDate {
     t.with_timezone(&tz).date_naive()
 }
 
@@ -159,7 +171,7 @@ fn require_admin(scope: &StaffScope) -> Result<()> {
         .ok_or(HoursError::Forbidden)
 }
 
-fn check_site(scope: &StaffScope, site_id: Uuid) -> Result<()> {
+pub(super) fn check_site(scope: &StaffScope, site_id: Uuid) -> Result<()> {
     (scope.can_view_all_sites() || scope.site_ids.contains(&site_id))
         .then_some(())
         .ok_or(HoursError::Forbidden)
@@ -276,10 +288,7 @@ fn break_rule(site: Option<&Site>) -> BreakRule {
             minutes: 0,
             applies_after_minutes: 0,
         },
-        |s| BreakRule {
-            minutes: u32::try_from(s.break_minutes).unwrap_or(0),
-            applies_after_minutes: u32::try_from(s.break_after_minutes).unwrap_or(0),
-        },
+        Site::break_rule,
     )
 }
 
@@ -338,6 +347,19 @@ struct Computed {
     /// A start or stop that still stands was recorded strictly outside the zone; the flags above
     /// also count an uncertain location as out of zone, for the staff overview.
     outside: bool,
+    /// Worked minus contract minutes, within the margin of the school that applies (see
+    /// [`margined_deviation`]); the worked minutes in `summary` stay exact.
+    deviation_minutes: i32,
+    /// The contract minutes of the day: 0 on a day off.
+    contract_minutes: u32,
+    /// The label of the day off this day is for the person, if any.
+    day_off: Option<String>,
+}
+
+/// The sum of day differences, saturating at the `i32` range.
+fn total_deviation(days: impl Iterator<Item = i32>) -> i32 {
+    let sum: i64 = days.map(i64::from).sum();
+    i32::try_from(sum).unwrap_or(if sum < 0 { i32::MIN } else { i32::MAX })
 }
 
 pub(super) fn raw_pairs(events: &[EventRow]) -> Vec<(Uuid, Event)> {
@@ -365,7 +387,9 @@ struct SignalDay<'a> {
     organisation: &'a SignalSettings,
     /// Local date the person was created; no start signal before it.
     enrolled_on: Option<NaiveDate>,
+    /// What the contract says for this weekday; a day off turns it into 0 (see [`DaysOff`]).
     contract_minutes: u32,
+    days_off: &'a DaysOff,
     local_time: chrono::NaiveTime,
 }
 
@@ -390,11 +414,27 @@ fn compute_day(
         signal.overrides,
         signal.organisation,
     );
+    let site = signals::day_site(events, &effective);
+    let day_off = signal
+        .days_off
+        .covering(signal.date, site, signal.person_sites)
+        .map(|d| d.label.clone());
+    let contract_minutes = signal.days_off.contract_minutes(
+        signal.contract_minutes,
+        signal.date,
+        site,
+        signal.person_sites,
+    );
+    let deviation_minutes = margined_deviation(
+        summary.net_minutes,
+        contract_minutes,
+        settings.difference_margin_minutes,
+    );
     // Nobody can have a missing registration from before they existed as a person.
     let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
     let signal = missing_signal(
         &plain,
-        if existed { signal.contract_minutes } else { 0 },
+        if existed { contract_minutes } else { 0 },
         now,
         signal.local_time,
         &settings,
@@ -430,6 +470,9 @@ fn compute_day(
         summary,
         flags,
         outside,
+        deviation_minutes,
+        contract_minutes,
+        day_off,
     }
 }
 
@@ -539,6 +582,23 @@ pub async fn hours(
     hours_of(env, tz, people, from, to, now).await
 }
 
+/// [`hours`] for the sites of a group, limited to the caller's scope: the same people as picking
+/// each of those sites in turn.
+pub async fn hours_group(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    from: NaiveDate,
+    to: NaiveDate,
+    group_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<HoursDto> {
+    check_period(from, to, MAX_RANGE_DAYS)?;
+    let sites = super::site_groups::sites_in_scope(env, scope, group_id).await?;
+    let tz = settings::get_settings(env.pool).await?.timezone;
+    let people = person::list_people_for_sites(env.pool, env.keys, &sites).await?;
+    hours_of(env, tz, people, from, to, now).await
+}
+
 /// The overview of `people` (already scope-checked by the caller) over `[from, to]`.
 pub(super) async fn hours_of(
     env: &StaffEnv<'_>,
@@ -555,7 +615,12 @@ pub(super) async fn hours_of(
 struct DayFacts {
     date: NaiveDate,
     summary: DaySummary,
+    /// 0 on a day off.
     contract_minutes: u32,
+    /// The label of the day off, when the day is one for this person.
+    day_off: Option<String>,
+    /// Difference with the contract within the margin; see [`Computed::deviation_minutes`].
+    deviation_minutes: i32,
     /// The flags of the staff overview: an uncertain location also counts as out of zone, and
     /// `validated` is filled in.
     flags: DayFlagsDto,
@@ -572,7 +637,8 @@ impl From<DayFacts> for DayHoursDto {
             break_minutes: day.summary.break_minutes,
             worked_minutes: day.summary.net_minutes,
             contract_minutes: day.contract_minutes,
-            deviation_minutes: deviation_minutes(day.summary.net_minutes, day.contract_minutes),
+            day_off: day.day_off,
+            deviation_minutes: day.deviation_minutes,
             flags: day.flags,
         }
     }
@@ -615,6 +681,7 @@ async fn day_facts(
     let created = person::created_at(env.pool, ids).await?;
     let person_sites = employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let days_off = DaysOff::load(env.pool, from, to).await?;
     let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
     let corrections = correction::between(env.pool, ids, from_utc, to_utc).await?;
     let all_site_ids: Vec<Uuid> = events
@@ -645,7 +712,7 @@ async fn day_facts(
         let mut days = Vec::new();
         let mut date = from;
         while date <= to {
-            let contract_minutes = schedule.map_or(0, |s| contract_minutes_on(&s, date));
+            let scheduled = schedule.map_or(0, |s| contract_minutes_on(&s, date));
             let bucket = buckets.remove(&(*id, date)).map(|b| match restrict {
                 Some(allowed) => restrict_bucket(b, allowed, only_allowed),
                 None => b,
@@ -653,7 +720,10 @@ async fn day_facts(
             let listed = bucket
                 .as_ref()
                 .is_some_and(|b| !b.events.is_empty() || !b.corrections.is_empty());
-            let contract_day = contract_minutes > 0 && date <= today && only_allowed;
+            // Without a recorded event no school decides the day: see `DaysOff::covering`.
+            let contract_day = days_off.contract_minutes(scheduled, date, None, &own_sites) > 0
+                && date <= today
+                && only_allowed;
             if listed || contract_day {
                 let bucket = bucket.unwrap_or_default();
                 let rule = break_rule(rule_site(&bucket.events, &own_sites, &sites));
@@ -668,7 +738,8 @@ async fn day_facts(
                         overrides: &overrides,
                         organisation: &org_signals,
                         enrolled_on: created.get(id).map(|t| t.with_timezone(&tz).date_naive()),
-                        contract_minutes,
+                        contract_minutes: scheduled,
+                        days_off: &days_off,
                         local_time,
                     },
                     now,
@@ -681,7 +752,9 @@ async fn day_facts(
                 days.push(DayFacts {
                     date,
                     summary: computed.summary,
-                    contract_minutes,
+                    contract_minutes: computed.contract_minutes,
+                    day_off: computed.day_off,
+                    deviation_minutes: computed.deviation_minutes,
                     flags,
                     outside: computed.outside,
                 });
@@ -726,6 +799,7 @@ pub(super) async fn hours_of_sites(
                 has_contract, days, ..
             } = facts;
             let days: Vec<DayHoursDto> = days.into_iter().map(DayHoursDto::from).collect();
+            let deviation = total_deviation(days.iter().map(|d| d.deviation_minutes));
             let worked: u32 = days.iter().map(|d| d.worked_minutes).sum();
             let contracted: u32 = days.iter().map(|d| d.contract_minutes).sum();
             PersonHoursDto {
@@ -735,7 +809,7 @@ pub(super) async fn hours_of_sites(
                 days,
                 worked_minutes: worked,
                 contract_minutes: contracted,
-                deviation_minutes: deviation_minutes(worked, contracted),
+                deviation_minutes: deviation,
             }
         })
         .collect();
@@ -770,6 +844,87 @@ async fn load_day(
         effective,
         history,
     })
+}
+
+/// The early or late stop that ends the day of `data`, decided like the one on the employee's stop
+/// screen and the "Vandaag" page.
+async fn day_stop_deviation(
+    env: &StaffEnv<'_>,
+    person_id: Uuid,
+    person_sites: &[Uuid],
+    date: NaiveDate,
+    data: &DayData,
+) -> Result<Option<StopDeviation>> {
+    let rules = site::break_rules(env.pool).await?;
+    let overrides = site::signal_overrides(env.pool).await?;
+    let organisation = settings::get_settings(env.pool).await?.signals;
+    let scheduled = contract::schedules(env.pool, &[person_id])
+        .await?
+        .get(&person_id)
+        .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    let days_off = DaysOff::load(env.pool, date, date).await?;
+    Ok(stop_deviation_of(
+        &data.raw,
+        &data.effective,
+        person_sites,
+        &StopContext {
+            rules: &rules,
+            overrides: &overrides,
+            organisation: &organisation,
+            days_off: &days_off,
+        },
+        date,
+        scheduled,
+    ))
+}
+
+/// Where a flagged registration happened, seen from its site: the site recorded at clock time, or
+/// else the nearest linked site. Coordinates are decrypted here and never leave the server; the
+/// result is `(hint, purged)`. Not flagged, or without a usable site: `(None, false)`.
+async fn location_hint(
+    env: &StaffEnv<'_>,
+    event: &EventRow,
+    linked_sites: &[Site],
+) -> Result<(Option<LocationHintDto>, bool)> {
+    if !matches!(
+        event.zone_status,
+        ZoneStatus::OutOfZone | ZoneStatus::Uncertain
+    ) {
+        return Ok((None, false));
+    }
+    let Some(fix) = time_event::event_location(env.pool, env.keys, event.id).await? else {
+        return Ok((None, true));
+    };
+    let recorded = event
+        .site_id
+        .and_then(|id| linked_sites.iter().find(|s| s.id == id));
+    let nearest = || {
+        linked_sites
+            .iter()
+            .filter_map(|s| Some((s, site::to_zone(s)?)))
+            .min_by(|a, b| {
+                domain::haversine_m(fix.point, a.1.center)
+                    .total_cmp(&domain::haversine_m(fix.point, b.1.center))
+            })
+            .map(|(s, _)| s)
+    };
+    let Some(site) = recorded.or_else(nearest) else {
+        return Ok((None, false));
+    };
+    let Some(zone) = site::to_zone(site) else {
+        return Ok((None, false));
+    };
+    let (metres, direction) = bearing_and_distance(zone.center, fix.point);
+    Ok((
+        Some(LocationHintDto {
+            site_name: site.name.clone(),
+            metres,
+            direction,
+            accuracy_m: fix.accuracy_m.max(0.0).round() as u32,
+            radius_m: site.radius_m.max(0.0).round() as u32,
+        }),
+        false,
+    ))
 }
 
 async fn detail(
@@ -817,24 +972,39 @@ async fn detail(
     }
     let event_ids: Vec<Uuid> = data.raw.iter().map(|e| e.id).collect();
     let mut notes = clock_note::notes_for_events(&mut *conn, env.keys, &event_ids).await?;
+    let stop_deviation = day_stop_deviation(env, person_id, sites, date, &data).await?;
+    let mut linked_sites = Vec::new();
+    for id in sites {
+        linked_sites.extend(site::get_site(&mut *conn, env.keys, *id).await?);
+    }
+    let mut events = Vec::with_capacity(data.raw.len());
+    for e in &data.raw {
+        let (location, location_purged) = location_hint(env, e, &linked_sites).await?;
+        events.push(RawEventDto {
+            id: e.id,
+            kind: e.kind,
+            at: ms(e.server_ts),
+            site_id: e.site_id,
+            zone_status: e.zone_status,
+            note: notes.remove(&e.id),
+            location,
+            location_purged,
+        });
+    }
+    let location_retention_days = settings::get_settings(env.pool)
+        .await?
+        .retention_days
+        .try_into()
+        .unwrap_or_default();
     Ok(DayDetailDto {
+        location_retention_days,
+        stop_deviation,
         person_id,
         name,
         date,
         validated: validation::is_validated(&mut *conn, &relevant_sites(&data.raw, sites), date)
             .await?,
-        events: data
-            .raw
-            .iter()
-            .map(|e| RawEventDto {
-                id: e.id,
-                kind: e.kind,
-                at: ms(e.server_ts),
-                site_id: e.site_id,
-                zone_status: e.zone_status,
-                note: notes.remove(&e.id),
-            })
-            .collect(),
+        events,
         corrections,
         effective: data
             .effective
@@ -1028,7 +1198,73 @@ pub async fn validate_period(
     Ok(())
 }
 
-/// HR and admins only. Returns how many validations were reopened; none is `NotFound`.
+impl From<BatchSummary> for ExportedBatchDto {
+    fn from(b: BatchSummary) -> Self {
+        Self {
+            period_from: b.period_from,
+            period_to: b.period_to,
+            created_at_ms: ms(b.created_at),
+        }
+    }
+}
+
+/// Reopens the active validations that overlap the period, one audit row each. Call
+/// [`period_context`] first in the same transaction. None reopened is `NotFound`.
+async fn reopen_validations(
+    conn: &mut PgConnection,
+    scope: &StaffScope,
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<u32> {
+    let ids = validation::reopen(&mut *conn, site_id, from, to, scope.person_id).await?;
+    if ids.is_empty() {
+        return Err(HoursError::NotFound);
+    }
+    for id in &ids {
+        audit::record(
+            &mut *conn,
+            Some(scope.person_id),
+            "period.reopened",
+            "period_validation",
+            Some(*id),
+            &["reopened_at"],
+        )
+        .await?;
+    }
+    Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+}
+
+/// The exports that rely on the validations a reopen of `[from, to]` reopens. A validation is
+/// reopened as a whole, so each one is checked over its own span, not over the range that was
+/// asked for. Oldest first. Call [`period_context`] first in the same transaction.
+async fn exports_of_reopened(
+    conn: &mut PgConnection,
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<BatchSummary>> {
+    let validations = validation::active_between(&mut *conn, &[site_id], from, to).await?;
+    if validations.is_empty() {
+        return Err(HoursError::NotFound);
+    }
+    let mut found: Vec<BatchSummary> = Vec::new();
+    for v in validations {
+        for batch in
+            export_batch::overlapping(&mut *conn, site_id, v.period_start, v.period_end).await?
+        {
+            if !found.iter().any(|f| f.id == batch.id) {
+                found.push(batch);
+            }
+        }
+    }
+    found.sort_by_key(|b| (b.created_at, b.id));
+    Ok(found)
+}
+
+/// HR and admins only. Returns how many validations were reopened; none is `NotFound`. A period
+/// that was exported (an export that is not superseded) is refused with `Exported`: only
+/// [`reopen_exported_period`] reopens it.
 pub async fn reopen_period(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -1039,23 +1275,60 @@ pub async fn reopen_period(
     require_org_wide(scope)?;
     let mut tx = env.pool.begin().await?;
     period_context(env, &mut tx, site_id, from, to).await?;
-    let ids = validation::reopen(&mut tx, site_id, from, to, scope.person_id).await?;
-    if ids.is_empty() {
-        return Err(HoursError::NotFound);
+    let exported = exports_of_reopened(&mut tx, site_id, from, to).await?;
+    if !exported.is_empty() {
+        return Err(HoursError::Exported {
+            batches: exported.into_iter().map(Into::into).collect(),
+        });
     }
-    for id in &ids {
-        audit::record(
-            &mut *tx,
-            Some(scope.person_id),
-            "period.reopened",
-            "period_validation",
-            Some(*id),
-            &["reopened_at"],
-        )
-        .await?;
+    let n = reopen_validations(&mut tx, scope, site_id, from, to).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
+/// Admins only: reopens a period that was exported, with a reason. In one transaction the
+/// validations are reopened and every export that relied on them is marked superseded (the reason is
+/// stored encrypted; audit rows hold ids and field names only). The site lock of
+/// [`period_context`] is the one an export takes before it records its batch, so an export and
+/// this reopen are one after the other: the export is either in the list or sees the reopened
+/// period. Returns how many validations were reopened; `Conflict` when no export is affected
+/// (use [`reopen_period`]).
+pub async fn reopen_exported_period(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    reason: &str,
+) -> Result<u32> {
+    require_admin(scope)?;
+    let reason = validate_reason(reason)?;
+    let mut tx = env.pool.begin().await?;
+    period_context(env, &mut tx, site_id, from, to).await?;
+    let exported = exports_of_reopened(&mut tx, site_id, from, to).await?;
+    if exported.is_empty() {
+        // Not a plain reopen in disguise: nothing was exported, so there is nothing to supersede
+        // and the reason would go unused. `Conflict` is the 409 the client already handles.
+        return Err(HoursError::Conflict("not exported"));
+    }
+    let n = reopen_validations(&mut tx, scope, site_id, from, to).await?;
+    for batch in &exported {
+        let marked =
+            export_batch::supersede(&mut *tx, env.keys, batch.id, scope.person_id, &reason).await?;
+        if marked.is_some() {
+            audit::record(
+                &mut *tx,
+                Some(scope.person_id),
+                "export_batch.superseded",
+                "export_batch",
+                Some(batch.id),
+                &["superseded_at", "reason"],
+            )
+            .await?;
+        }
     }
     tx.commit().await?;
-    Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    Ok(n)
 }
 
 // --- contract data ---
@@ -1398,6 +1671,8 @@ fn my_day(day: &DayFacts, tz: Tz) -> MyDayDto {
         break_minutes: day.summary.break_minutes,
         worked_minutes: day.summary.net_minutes,
         contract_minutes: day.contract_minutes,
+        day_off: day.day_off.clone(),
+        deviation_minutes: day.deviation_minutes,
         corrected: day.flags.corrected,
         missing_stop: day.flags.missing_stop,
         out_of_zone: day.outside,
@@ -1418,11 +1693,16 @@ fn my_weeks(from: NaiveDate, to: NaiveDate, days: &[MyDayDto]) -> Vec<MyWeekDto>
             .fold((0u32, 0u32), |(w, c), day| {
                 (w + day.worked_minutes, c + day.contract_minutes)
             });
+        let deviation = total_deviation(
+            days.iter()
+                .filter(|day| in_week(day))
+                .map(|day| day.deviation_minutes),
+        );
         out.push(MyWeekDto {
             monday,
             worked_minutes: worked,
             contract_minutes: contract,
-            deviation_minutes: deviation_minutes(worked, contract),
+            deviation_minutes: deviation,
         });
         match next {
             Some(next) => monday = next,
@@ -1475,6 +1755,10 @@ mod tests {
     use crypto::{BlindIndexKey, DataKeys, generate_key_line};
     use domain::EventKind;
     use store::repo::site::{SiteInput, ZonePolicy};
+
+    use crate::api::follow_up::{FollowUpRowDto, MAX_PERIODS_BACK};
+    use crate::server::follow_up::follow_up;
+    use domain::FollowUpPeriod;
 
     use super::*;
 
@@ -1611,6 +1895,7 @@ mod tests {
             &SignalSettings {
                 missing_start_after: None,
                 missing_stop_after_minutes: 720,
+                difference_margin_minutes: 0,
             },
         )
         .await
@@ -1629,6 +1914,471 @@ mod tests {
             .unwrap()
             .days;
         assert!(!eva[0].flags.missing_start && !eva[1].flags.missing_start);
+    }
+
+    /// Eva works Monday 2 March 08:01-16:06 local at site A: 485 minutes less the 30 minute
+    /// break is 455 worked against a contract of 456, one minute short.
+    async fn eva_one_minute_short(pool: &PgPool, k: &Keys, s: &Seed) {
+        clock(
+            pool,
+            k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(2, 7, 1),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            pool,
+            k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(2, 15, 6),
+            ZoneStatus::InZone,
+        )
+        .await;
+    }
+
+    async fn set_org_margin(pool: &PgPool, margin: u32) {
+        settings::update_signals(
+            pool,
+            &SignalSettings {
+                difference_margin_minutes: margin,
+                ..SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn set_site_margin(pool: &PgPool, site_id: Uuid, margin: Option<u32>) {
+        site::set_signals(
+            pool,
+            site_id,
+            SignalOverrides {
+                difference_margin_minutes: margin,
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// (worked, difference of the day, difference of the person) of Eva on 2 March, staff view.
+    async fn staff_view(e: &StaffEnv<'_>, s: &Seed) -> (u32, i32, i32) {
+        let out = hours(e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        let p = &out.people[0];
+        (
+            p.days[0].worked_minutes,
+            p.days[0].deviation_minutes,
+            p.deviation_minutes,
+        )
+    }
+
+    // --- days off ---
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_zeroes_the_contract_and_keeps_the_worked_minutes_exact(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_monday(&pool, &k, &s).await;
+        let monday = |out: &HoursDto| out.people[0].days[0].clone();
+        let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        let day = monday(&out);
+        assert_eq!(
+            (
+                day.worked_minutes,
+                day.contract_minutes,
+                day.deviation_minutes
+            ),
+            (480, 456, 24)
+        );
+        assert_eq!(day.day_off, None);
+
+        // A day off of the other school does not apply.
+        days_off::create(&e, &s.admin, Some(s.site_b), d(2), d(2), "Studiedag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        assert_eq!(monday(&out).contract_minutes, 456);
+
+        // One of her school: nothing is expected, the 480 minutes she worked count in full.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(2), "Studiedag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
+            .await
+            .unwrap();
+        let day = monday(&out);
+        assert_eq!(
+            (
+                day.worked_minutes,
+                day.contract_minutes,
+                day.deviation_minutes
+            ),
+            (480, 0, 480)
+        );
+        assert_eq!(day.day_off.as_deref(), Some("Studiedag"));
+        let eva = &out.people[0];
+        assert_eq!(
+            (
+                eva.worked_minutes,
+                eva.contract_minutes,
+                eva.deviation_minutes
+            ),
+            (480, 0, 480)
+        );
+
+        // Her own overview says so too.
+        let mine = my_hours(&e, s.emp_a, d(2), d(10), now()).await.unwrap();
+        let day = own_day(&mine, d(2));
+        assert_eq!(day.day_off.as_deref(), Some("Studiedag"));
+        assert_eq!((day.contract_minutes, day.deviation_minutes), (0, 480));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_without_work_has_no_difference_and_no_missing_start(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        // Monday 9 and today (Tuesday 10 March, 13:00 local) are contract days without a start.
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days.len(), 2);
+        assert!(days.iter().all(|day| day.flags.missing_start));
+        assert_eq!(out.people[0].deviation_minutes, -912);
+
+        days_off::create(&e, &s.admin, Some(s.site_a), d(9), d(9), "Studiedag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days.iter().map(|day| day.date).collect::<Vec<_>>(), [d(10)]);
+        assert_eq!(out.people[0].deviation_minutes, -456);
+
+        // The whole organisation is off today too: nothing left to list or to flag.
+        days_off::create(&e, &s.admin, None, d(10), d(10), "Feestdag")
+            .await
+            .unwrap();
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        assert!(out.people.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn with_two_schools_the_first_event_decides_and_otherwise_both_must_be_off(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let tom = mk_person(&pool, &k, "Tom Tweeschool", Role::Employee, Some(s.site_a)).await;
+        role::assign(&pool, tom, Role::Employee, Some(s.site_b), None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_contract(&e, &s.hr, tom, [456; 7]).await.unwrap();
+        // School A is closed on 9 and 10 March, school B is open.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(9), d(10), "Studiedag")
+            .await
+            .unwrap();
+        let tom_days = |out: &HoursDto| {
+            out.people
+                .iter()
+                .find(|p| p.person_id == tom)
+                .map(|p| p.days.clone())
+                .unwrap_or_default()
+        };
+        // Nothing recorded: school B is open, so he still gets the signals.
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = tom_days(&out);
+        assert_eq!(days.len(), 2);
+        assert!(
+            days.iter()
+                .all(|day| day.flags.missing_start && day.day_off.is_none())
+        );
+
+        // Started at school B on the 9th: B decides, the day counts. Started at school A on the
+        // 10th: A decides, a day off.
+        clock(
+            &pool,
+            &k,
+            tom,
+            s.site_b,
+            EventKind::Start,
+            at(9, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            tom,
+            s.site_b,
+            EventKind::Stop,
+            at(9, 15, 30),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            tom,
+            s.site_a,
+            EventKind::Start,
+            at(10, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
+            .await
+            .unwrap();
+        let days = tom_days(&out);
+        assert_eq!(
+            (days[0].contract_minutes, days[0].day_off.clone()),
+            (456, None)
+        );
+        assert_eq!(days[1].contract_minutes, 0);
+        assert_eq!(days[1].day_off.as_deref(), Some("Studiedag"));
+
+        // Thursday 5 and Friday 6 March are contract days of his; off at one school only, the
+        // other is open, and only when both are off there is nothing left to list.
+        let past = |from, to| hours(&e, &s.admin, from, to, None, None, now());
+        assert_eq!(tom_days(&past(d(5), d(6)).await.unwrap()).len(), 2);
+        days_off::create(&e, &s.admin, Some(s.site_a), d(5), d(6), "Studiedag")
+            .await
+            .unwrap();
+        assert_eq!(tom_days(&past(d(5), d(6)).await.unwrap()).len(), 2);
+        days_off::create(&e, &s.admin, Some(s.site_b), d(5), d(6), "Studiedag")
+            .await
+            .unwrap();
+        assert!(tom_days(&past(d(5), d(6)).await.unwrap()).is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_gives_no_early_stop_in_the_day_detail(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
+        days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(2), "Studiedag")
+            .await
+            .unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, None);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn only_admins_manage_days_off_and_every_change_is_audited(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        for scope in [&s.mgr_a, &s.hr] {
+            assert_eq!(
+                days_off::create(&e, scope, None, d(2), d(2), "Studiedag")
+                    .await
+                    .unwrap_err(),
+                HoursError::Forbidden
+            );
+            assert_eq!(
+                days_off::list(&e, scope, now()).await.unwrap_err(),
+                HoursError::Forbidden
+            );
+        }
+        // Invalid input: a short label, a backwards range, a span over a year, an unknown site.
+        for (site, from, to, label, what) in [
+            (None, d(2), d(2), "x", "label"),
+            (None, d(3), d(2), "Studiedag", "range"),
+            (
+                None,
+                d(2),
+                NaiveDate::from_ymd_opt(2027, 3, 3).unwrap(),
+                "Studiedag",
+                "range",
+            ),
+            (Some(Uuid::new_v4()), d(2), d(2), "Studiedag", "site"),
+        ] {
+            assert_eq!(
+                days_off::create(&e, &s.admin, site, from, to, label)
+                    .await
+                    .unwrap_err(),
+                HoursError::Invalid(what)
+            );
+        }
+        assert_eq!(audit_count(&pool).await, 0);
+
+        let made = days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(3), "  Studiedag ")
+            .await
+            .unwrap();
+        assert_eq!(made.label, "Studiedag");
+        assert_eq!(audit_count(&pool).await, 1);
+        let listed = days_off::list(&e, &s.admin, now()).await.unwrap();
+        assert_eq!(listed, std::slice::from_ref(&made));
+
+        assert_eq!(
+            days_off::delete(&e, &s.mgr_a, made.id).await,
+            Err(HoursError::Forbidden)
+        );
+        days_off::delete(&e, &s.admin, made.id).await.unwrap();
+        assert_eq!(
+            days_off::delete(&e, &s.admin, made.id).await,
+            Err(HoursError::NotFound)
+        );
+        assert!(
+            days_off::list(&e, &s.admin, now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Ids and field names only: no label, no date.
+        let audit = audit_dump(&pool).await;
+        assert!(audit.contains("day_off.created") && audit.contains("day_off.deleted"));
+        assert!(!audit.contains("Studiedag") && !audit.contains("2026"));
+        assert_eq!(audit_count(&pool).await, 2);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_day_detail_names_an_early_stop_outside_the_margin_with_the_reason(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        let stop: Uuid =
+            sqlx::query_scalar("SELECT id FROM time_event WHERE person_id = $1 AND kind = 'stop'")
+                .bind(s.emp_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        clock_note::add(&pool, &k.0, stop, s.emp_a, "dokter")
+            .await
+            .unwrap();
+        // No margin: one minute short counts.
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
+        let reason = det.events.iter().find(|ev| ev.id == stop).unwrap();
+        assert_eq!(reason.note.as_deref(), Some("dokter"));
+        // Within the margin of the school: no signal.
+        set_org_margin(&pool, 1).await;
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, None);
+        // A manager of another school cannot open the day at all.
+        assert!(day_detail(&e, &s.mgr_b, s.emp_a, d(2)).await.is_err());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_margin_zeroes_a_small_difference_and_leaves_worked_minutes_exact(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        // No margin (the default): one minute short.
+        assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
+        // A margin of 5 (and exactly 1) counts the day as on time; the worked minutes stay exact.
+        set_org_margin(&pool, 5).await;
+        assert_eq!(staff_view(&e, &s).await, (455, 0, 0));
+        set_org_margin(&pool, 1).await;
+        assert_eq!(staff_view(&e, &s).await, (455, 0, 0));
+        // "Mijn uren" follows: the day, the week and the exact worked minutes.
+        let mine = my_hours(&e, s.emp_a, d(2), d(2), now()).await.unwrap();
+        let day = own_day(&mine, d(2));
+        assert_eq!((day.worked_minutes, day.deviation_minutes), (455, 0));
+        assert_eq!(mine.weeks[0].deviation_minutes, 0);
+        set_org_margin(&pool, 0).await;
+        let mine = my_hours(&e, s.emp_a, d(2), d(2), now()).await.unwrap();
+        assert_eq!(own_day(&mine, d(2)).deviation_minutes, -1);
+        assert_eq!(mine.weeks[0].deviation_minutes, -1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_school_margin_beats_the_organisation_and_a_difference_over_it_counts_in_full(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        // The organisation allows 5, the school of the day's registrations none.
+        set_org_margin(&pool, 5).await;
+        set_site_margin(&pool, s.site_a, Some(0)).await;
+        assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
+        // The organisation has none, the school allows 5.
+        set_org_margin(&pool, 0).await;
+        set_site_margin(&pool, s.site_a, Some(5)).await;
+        assert_eq!(staff_view(&e, &s).await, (455, 0, 0));
+        // Another school's override does not apply to a day registered at school A.
+        set_site_margin(&pool, s.site_a, None).await;
+        set_site_margin(&pool, s.site_b, Some(5)).await;
+        assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
+        // Next day: 08:00-15:55 is 445 worked, 11 short: over a margin of 10, so the full 11.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(3, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(3, 14, 55),
+            ZoneStatus::InZone,
+        )
+        .await;
+        set_site_margin(&pool, s.site_a, Some(10)).await;
+        let out = hours(&e, &s.admin, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        let p = &out.people[0];
+        assert_eq!(
+            p.days
+                .iter()
+                .map(|d| (d.worked_minutes, d.deviation_minutes))
+                .collect::<Vec<_>>(),
+            [(455, 0), (445, -11)]
+        );
+        assert_eq!(p.deviation_minutes, -11);
     }
 
     #[test]
@@ -1771,6 +2521,7 @@ mod tests {
         let settings = SignalSettings::default();
         let overrides = HashMap::new();
         let no_sites: [Uuid; 0] = [];
+        let no_off = DaysOff::default();
         let no_contract = SignalDay {
             date: d(2),
             person_sites: &no_sites,
@@ -1778,6 +2529,7 @@ mod tests {
             organisation: &settings,
             enrolled_on: None,
             contract_minutes: 0,
+            days_off: &no_off,
             local_time: hms(12, 0),
         };
         let plain = compute_day(&events, &[], &RULE, no_contract, now(), true);
@@ -3340,7 +4092,10 @@ mod tests {
             // Wait until the correction is blocked on the lock, then let the validation commit.
             for _ in 0..1000 {
                 let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
                 )
                 .fetch_one(&pool)
                 .await
@@ -3787,5 +4542,721 @@ mod tests {
         // A period that starts mid-week only counts the days it holds.
         let part = my_hours(&e, s.emp_a, d(4), d(8), now()).await.unwrap();
         assert_eq!(part.weeks, [week(2, 0, 1140)]);
+    }
+    // --- reopen after export ---
+
+    const EXPORT_REASON: &str = "payroll received a wrong total";
+
+    async fn record_export<'e>(
+        db: impl sqlx::PgExecutor<'e>,
+        sites: &[Uuid],
+        from: u32,
+        to: u32,
+    ) -> Uuid {
+        export_batch::insert(
+            db,
+            &export_batch::NewBatch {
+                profile: "generic-csv",
+                profile_sha256: &"a".repeat(64),
+                period_from: d(from),
+                period_to: d(to),
+                site_ids: sites,
+                validated_site_ids: sites,
+                time_basis: "registered",
+                row_count: 1,
+                sha256: &"b".repeat(64),
+                created_by: None,
+                api_key_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn is_validated(pool: &PgPool, site: Uuid, date: u32) -> bool {
+        validation::is_validated(pool, &[site], d(date))
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_exported_period_is_refused_by_the_plain_reopen(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_a], 2, 6).await;
+        for who in [&s.hr, &s.admin] {
+            let Err(HoursError::Exported { batches }) =
+                reopen_period(&e, who, s.site_a, d(1), d(7)).await
+            else {
+                panic!("expected Exported");
+            };
+            assert_eq!(batches.len(), 1);
+            assert_eq!((batches[0].period_from, batches[0].period_to), (d(2), d(6)));
+        }
+        assert!(is_validated(&pool, s.site_a, 3).await);
+        let err = ServerFnError::from(
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+                .await
+                .unwrap_err(),
+        );
+        assert!(matches!(
+            err,
+            ServerFnError::ServerError { code: 409, ref message, details: Some(_) }
+                if message == "period exported"
+        ));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn exports_of_other_sites_or_dates_do_not_block_a_reopen(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_b], 1, 7).await;
+        record_export(&pool, &[s.site_a], 8, 9).await;
+        assert_eq!(
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn only_an_admin_with_a_reason_reopens_an_exported_period(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_a], 2, 6).await;
+        for who in [&s.hr, &s.mgr_a, &s.mgr_b] {
+            let r = reopen_exported_period(&e, who, s.site_a, d(1), d(7), EXPORT_REASON).await;
+            assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        }
+        for reason in ["", "  ", "ab", "bad\u{7}reason"] {
+            let r = reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), reason).await;
+            assert_eq!(r.unwrap_err(), HoursError::Invalid("reason"), "{reason:?}");
+        }
+        assert!(is_validated(&pool, s.site_a, 3).await);
+        let supersessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM export_batch_supersession")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(supersessions, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_admin_reopen_supersedes_the_export_and_keeps_the_reason_private(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let both = record_export(&pool, &[s.site_a, s.site_b], 2, 6).await;
+        let other_dates = record_export(&pool, &[s.site_a], 8, 9).await;
+        let n = reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), EXPORT_REASON)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(!is_validated(&pool, s.site_a, 3).await);
+
+        let marks = export_batch::supersessions(&pool, &k.0, &[both, other_dates])
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].batch_id, both);
+        assert_eq!(marks[0].reason.as_deref(), Some(EXPORT_REASON));
+        assert_eq!(marks[0].superseded_by, s.admin.person_id);
+
+        // Neither the table nor the audit log holds the reason; the audit log names the fields.
+        let blob: Vec<u8> = sqlx::query_scalar("SELECT reason_enc FROM export_batch_supersession")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !blob
+                .windows(EXPORT_REASON.len())
+                .any(|w| w == EXPORT_REASON.as_bytes())
+        );
+        let audit_rows: String =
+            sqlx::query_scalar("SELECT string_agg(a::text, ' ') FROM audit_log a")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!audit_rows.contains("payroll"), "reason in the audit log");
+        let dump = audit_dump(&pool).await;
+        assert_eq!(dump.matches("export_batch.superseded").count(), 1);
+        assert_eq!(dump.matches("period.reopened").count(), 1);
+
+        // The superseded export no longer blocks: validate again, reopen the plain way.
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_export_after_the_reopen_locks_the_period_again(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        record_export(&pool, &[s.site_a], 2, 6).await;
+        reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), EXPORT_REASON)
+            .await
+            .unwrap();
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let second = record_export(&pool, &[s.site_a], 2, 6).await;
+        let Err(HoursError::Exported { batches }) =
+            reopen_period(&e, &s.hr, s.site_a, d(1), d(7)).await
+        else {
+            panic!("expected Exported");
+        };
+        assert_eq!(batches.len(), 1, "only the new export counts: {second}");
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_narrow_range_inside_a_wide_validation_still_meets_the_export(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        // The export covers 6 and 7 March only; the validation, which is reopened as a whole,
+        // covers 1 to 7.
+        let batch = record_export(&pool, &[s.site_a], 6, 7).await;
+        for who in [&s.hr, &s.admin] {
+            let r = reopen_period(&e, who, s.site_a, d(1), d(1)).await;
+            assert!(matches!(r, Err(HoursError::Exported { .. })));
+        }
+        assert!(is_validated(&pool, s.site_a, 6).await);
+        let r = reopen_exported_period(&e, &s.hr, s.site_a, d(1), d(1), EXPORT_REASON).await;
+        assert_eq!(r.unwrap_err(), HoursError::Forbidden);
+        let n = reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(1), EXPORT_REASON)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(!is_validated(&pool, s.site_a, 6).await);
+        let marks = export_batch::supersessions(&pool, &k.0, &[batch])
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1, "the export of 6 and 7 March is superseded");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_admin_reopen_needs_an_export_to_supersede(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let r = reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), EXPORT_REASON).await;
+        assert_eq!(r.unwrap_err(), HoursError::Conflict("not exported"));
+        assert!(
+            is_validated(&pool, s.site_a, 3).await,
+            "nothing was reopened"
+        );
+        let dump = audit_dump(&pool).await;
+        assert_eq!(dump.matches("period.reopened").count(), 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_reopen_waits_for_a_running_export_and_then_sees_its_batch(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        // An export holds the site lock and has not committed its batch yet.
+        let mut export = pool.begin().await.unwrap();
+        validation::lock_all_sites(&mut export).await.unwrap();
+        let reopening = reopen_period(&e, &s.hr, s.site_a, d(1), d(7));
+        let exporting = async {
+            for _ in 0..1000 {
+                let waiting: i64 = sqlx::query_scalar(
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    record_export(&mut *export, &[s.site_a], 2, 6).await;
+                    export.commit().await.unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the reopen never waited for the site lock");
+        };
+        let (result, ()) = tokio::join!(reopening, exporting);
+        assert!(matches!(result, Err(HoursError::Exported { .. })));
+        assert!(is_validated(&pool, s.site_a, 3).await);
+    }
+
+    /// A manager of schools A and B, a second manager of school A only, and a third school C
+    /// with an employee who has one day of events like those of Eva and Bob.
+    struct Shared {
+        site_c: Uuid,
+        emp_c: Uuid,
+        both: Uuid,
+        second_a: Uuid,
+    }
+
+    async fn shared_managers(pool: &PgPool, k: &Keys, s: &Seed) -> Shared {
+        let site_c = site::create_site(pool, &k.0, &site_input("School C"))
+            .await
+            .unwrap()
+            .id;
+        let emp_c = mk_person(pool, k, "Cleo Employee", Role::Employee, Some(site_c)).await;
+        let both = mk_person(pool, k, "Bea Manager", Role::Manager, Some(s.site_a)).await;
+        role::assign(pool, both, Role::Manager, Some(s.site_b), None)
+            .await
+            .unwrap();
+        let second_a = mk_person(pool, k, "Sam Manager", Role::Manager, Some(s.site_a)).await;
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00'")
+            .execute(pool)
+            .await
+            .unwrap();
+        for (person, site) in [(s.emp_a, s.site_a), (s.emp_b, s.site_b), (emp_c, site_c)] {
+            for (kind, t) in [
+                (EventKind::Start, at(2, 7, 0)),
+                (EventKind::Stop, at(2, 15, 30)),
+            ] {
+                clock(pool, k, person, site, kind, t, ZoneStatus::InZone).await;
+            }
+        }
+        Shared {
+            site_c,
+            emp_c,
+            both,
+            second_a,
+        }
+    }
+
+    async fn people_in_hours(e: &StaffEnv<'_>, who: &StaffScope) -> Vec<Uuid> {
+        let out = hours(e, who, d(2), d(3), None, None, now()).await.unwrap();
+        let mut ids: Vec<Uuid> = out.people.iter().map(|p| p.person_id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+        ids.sort();
+        ids
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_of_two_schools_works_on_both_and_not_on_a_third(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let m = shared_managers(&pool, &k, &s).await;
+        let e = env(&pool, &k);
+        let both = scope(&pool, m.both).await;
+        assert_eq!(
+            people_in_hours(&e, &both).await,
+            sorted(vec![s.emp_a, s.emp_b])
+        );
+        let only_c = hours(&e, &both, d(2), d(3), Some(m.site_c), None, now()).await;
+        assert_eq!(only_c.unwrap_err(), HoursError::Forbidden);
+        assert_eq!(
+            hours(&e, &both, d(2), d(3), None, Some(m.emp_c), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        validate_period(&e, &both, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        validate_period(&e, &both, s.site_b, d(1), d(7), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_period(&e, &both, m.site_c, d(1), d(7), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        assert!(is_validated(&pool, s.site_a, 3).await);
+        assert!(is_validated(&pool, s.site_b, 3).await);
+        assert!(!is_validated(&pool, m.site_c, 3).await);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn two_managers_of_one_school_see_the_same_people_and_each_others_validation(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let m = shared_managers(&pool, &k, &s).await;
+        let e = env(&pool, &k);
+        let second = scope(&pool, m.second_a).await;
+        for who in [&s.mgr_a, &second] {
+            assert_eq!(people_in_hours(&e, who).await, vec![s.emp_a]);
+        }
+        validate_period(&e, &second, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let seen = period_status(&e, &s.mgr_a, s.site_a, d(1), d(7))
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].validated_by_name, "Sam Manager");
+        assert_eq!(
+            validate_period(&e, &s.mgr_a, s.site_a, d(1), d(7), now())
+                .await
+                .unwrap_err(),
+            HoursError::Conflict("overlap")
+        );
+        let out = hours(&e, &s.mgr_a, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        assert!(out.people[0].days[0].flags.validated);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn removing_a_school_from_a_manager_ends_access_on_the_next_request(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let m = shared_managers(&pool, &k, &s).await;
+        let e = env(&pool, &k);
+        // Every request builds the scope from the roles in the database, as the server does.
+        assert_eq!(
+            people_in_hours(&e, &scope(&pool, m.both).await).await,
+            sorted(vec![s.emp_a, s.emp_b])
+        );
+        staff::set_person_sites(&e, &s.admin, m.both, vec![s.site_a])
+            .await
+            .unwrap();
+        let after = scope(&pool, m.both).await;
+        assert_eq!(after.site_ids, vec![s.site_a]);
+        assert_eq!(people_in_hours(&e, &after).await, vec![s.emp_a]);
+        assert_eq!(
+            validate_period(&e, &after, s.site_b, d(1), d(7), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        validate_period(&e, &after, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+    }
+
+    // --- follow-up ---
+
+    /// Monday 2 March 2026: Bob (site B) works 08:01-16:06 local, 455 worked minutes.
+    async fn bob_one_minute_short(pool: &PgPool, k: &Keys, s: &Seed, day: u32) {
+        for (kind, h, m) in [(EventKind::Start, 7, 1), (EventKind::Stop, 15, 6)] {
+            clock(
+                pool,
+                k,
+                s.emp_b,
+                s.site_b,
+                kind,
+                at(day, h, m),
+                ZoneStatus::InZone,
+            )
+            .await;
+        }
+    }
+
+    /// Eva (contract on Mondays, 456 minutes) worked 480 minutes on Monday 2 March; Bob has a
+    /// contract on Monday and Tuesday and was one minute short on Monday only.
+    async fn follow_up_seed(pool: &PgPool, k: &Keys, s: &Seed) {
+        let e = env(pool, k);
+        set_contract(&e, &s.hr, s.emp_a, [456, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        set_contract(&e, &s.hr, s.emp_b, [456, 456, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        eva_monday(pool, k, s).await;
+        bob_one_minute_short(pool, k, s, 2).await;
+    }
+
+    fn row_of(rows: &[FollowUpRowDto], id: Uuid) -> Option<(u32, u32, i32)> {
+        rows.iter()
+            .find(|r| r.person_id == id)
+            .map(|r| (r.worked_minutes, r.contract_minutes, r.deviation_minutes))
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_splits_too_many_and_too_few_hours_over_the_last_closed_week(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        // Today is Tuesday 10 March: the last closed week is 2 to 8 March.
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(
+            (out.period, out.back, out.from, out.to),
+            (FollowUpPeriod::Week, 0, d(2), d(8))
+        );
+        // Eva: 480 against 456. Bob: 455 against 912 (Tuesday without a start counts in full).
+        assert_eq!(row_of(&out.over, s.emp_a), Some((480, 456, 24)));
+        assert_eq!(row_of(&out.under, s.emp_b), Some((455, 912, -457)));
+        assert!(row_of(&out.under, s.emp_a).is_none() && row_of(&out.over, s.emp_b).is_none());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_applies_the_margin_per_day(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        // Bob is one minute short on Tuesday as well: -2 over the week.
+        bob_one_minute_short(&pool, &k, &s, 3).await;
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(row_of(&out.under, s.emp_b), Some((910, 912, -2)));
+        // With a margin of one minute each day is on time: nothing is left to follow up, although
+        // the two days together are two minutes short. Eva's 24 minutes stay.
+        set_org_margin(&pool, 1).await;
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert!(out.under.iter().all(|r| r.person_id != s.emp_b));
+        assert_eq!(row_of(&out.over, s.emp_a), Some((480, 456, 24)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_counts_as_no_contract_in_the_follow_up(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        set_contract(&e, &s.hr, s.emp_a, [456, 456, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(row_of(&out.under, s.emp_a), Some((480, 912, -432)));
+        // Monday and Tuesday are off for Eva's school: nothing was expected, her 480 minutes
+        // are all extra and the free Tuesday is not a missing day.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(3), "Studiedag")
+            .await
+            .unwrap();
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(row_of(&out.over, s.emp_a), Some((480, 0, 480)));
+        assert!(row_of(&out.under, s.emp_a).is_none());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_school_period_switches_its_view_to_months(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        // Eva also worked on Monday 2 February; the other three Mondays of February are empty.
+        for (kind, h, m) in [(EventKind::Start, 7, 0), (EventKind::Stop, 15, 30)] {
+            clock(
+                &pool,
+                &k,
+                s.emp_a,
+                s.site_a,
+                kind,
+                Utc.with_ymd_and_hms(2026, 2, 2, h, m, 0).unwrap(),
+                ZoneStatus::InZone,
+            )
+            .await;
+        }
+        site::set_follow_up_period(&pool, s.site_a, Some(FollowUpPeriod::Month))
+            .await
+            .unwrap();
+        let first = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let last = NaiveDate::from_ymd_opt(2026, 2, 28).unwrap();
+        let out = follow_up(&e, &s.admin, Some(s.site_a), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.period, out.from, out.to),
+            (FollowUpPeriod::Month, first, last)
+        );
+        // 480 minutes worked against four Mondays of 456 minutes.
+        assert_eq!(row_of(&out.under, s.emp_a), Some((480, 1824, -1344)));
+        // Without a school the organisation's weekly period applies, and the other school keeps
+        // following the organisation.
+        let all = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert_eq!(
+            (all.period, all.from, all.to),
+            (FollowUpPeriod::Week, d(2), d(8))
+        );
+        let other = follow_up(&e, &s.admin, Some(s.site_b), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(other.period, FollowUpPeriod::Week);
+        // When the organisation goes monthly, a school without its own value follows it.
+        settings::update_follow_up_period(&pool, FollowUpPeriod::Month)
+            .await
+            .unwrap();
+        let other = follow_up(&e, &s.admin, Some(s.site_b), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(
+            (other.period, other.from, other.to),
+            (FollowUpPeriod::Month, first, last)
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_only_follows_up_the_people_of_their_own_sites(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        let out = follow_up(&e, &s.mgr_a, None, 0, now()).await.unwrap();
+        assert!(row_of(&out.over, s.emp_a).is_some());
+        assert!(row_of(&out.under, s.emp_b).is_none() && row_of(&out.over, s.emp_b).is_none());
+        let own = follow_up(&e, &s.mgr_a, Some(s.site_a), 0, now())
+            .await
+            .unwrap();
+        assert_eq!(own.over, out.over);
+        assert_eq!(
+            follow_up(&e, &s.mgr_a, Some(s.site_b), 0, now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        // HR sees both schools; an unknown school is not found.
+        let all = follow_up(&e, &s.hr, None, 0, now()).await.unwrap();
+        assert!(row_of(&all.over, s.emp_a).is_some() && row_of(&all.under, s.emp_b).is_some());
+        assert_eq!(
+            follow_up(&e, &s.hr, Some(Uuid::new_v4()), 0, now())
+                .await
+                .unwrap_err(),
+            HoursError::NotFound
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_navigates_to_earlier_periods(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        follow_up_seed(&pool, &k, &s).await;
+        let before = NaiveDate::from_ymd_opt(2026, 2, 23).unwrap();
+        let out = follow_up(&e, &s.admin, None, 1, now()).await.unwrap();
+        assert_eq!(
+            (out.back, out.from, out.to),
+            (1, before, NaiveDate::from_ymd_opt(2026, 3, 1).unwrap())
+        );
+        // Nobody worked then: Eva missed her Monday contract.
+        assert_eq!(row_of(&out.under, s.emp_a), Some((0, 456, -456)));
+        assert!(out.over.is_empty());
+        assert_eq!(
+            follow_up(&e, &s.admin, None, MAX_PERIODS_BACK + 1, now())
+                .await
+                .unwrap_err(),
+            HoursError::Invalid("back")
+        );
+    }
+
+    /// An event at `north_m` metres north of the seeded sites (51.0, 4.0) with a location.
+    async fn clock_at(
+        pool: &PgPool,
+        k: &Keys,
+        s: &Seed,
+        north_m: f64,
+        zone: ZoneStatus,
+        t: DateTime<Utc>,
+    ) -> Uuid {
+        time_event::append(
+            pool,
+            &k.0,
+            time_event::NewEvent {
+                person_id: s.emp_a,
+                kind: EventKind::Start,
+                server_ts: t,
+                client_ts: None,
+                site_id: Some(s.site_a),
+                location: Some(domain::Fix {
+                    point: domain::GeoPoint {
+                        lat: 51.0 + north_m / 111_195.0,
+                        lng: 4.0,
+                    },
+                    accuracy_m: 25.0,
+                }),
+                zone_status: zone,
+                source: "personal",
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_flagged_registration_shows_where_it_happened(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let out = clock_at(&pool, &k, &s, 340.0, ZoneStatus::OutOfZone, at(2, 7, 0)).await;
+        let inside = clock_at(&pool, &k, &s, 10.0, ZoneStatus::InZone, at(3, 7, 0)).await;
+
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let hint = det
+            .events
+            .iter()
+            .find(|ev| ev.id == out)
+            .and_then(|ev| ev.location.clone())
+            .unwrap();
+        assert_eq!(hint.site_name, "School A");
+        assert_eq!(hint.metres, 340);
+        assert_eq!(hint.direction, Some(domain::Compass8::N));
+        assert_eq!((hint.accuracy_m, hint.radius_m), (25, 120));
+
+        let det = day_detail(&e, &s.admin, s.emp_a, d(3)).await.unwrap();
+        let ev = det.events.iter().find(|ev| ev.id == inside).unwrap();
+        assert!(ev.location.is_none() && !ev.location_purged);
+
+        // The DTO carries no coordinates.
+        let det = day_detail(&e, &s.hr, s.emp_a, d(2)).await.unwrap();
+        let json = serde_json::to_string(&det).unwrap().to_lowercase();
+        assert!(!json.contains("\"lat\"") && !json.contains("\"lng\""));
+        assert!(!json.contains("51.00"));
+
+        // Another site's manager gets nothing.
+        assert_eq!(
+            day_detail(&e, &s.mgr_b, s.emp_a, d(2)).await.unwrap_err(),
+            HoursError::Forbidden
+        );
+
+        // After the purge: no hint, but flagged as purged.
+        sqlx::query("UPDATE time_event SET location_enc = NULL WHERE id = $1")
+            .bind(out)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let ev = det.events.iter().find(|ev| ev.id == out).unwrap();
+        assert!(ev.location.is_none() && ev.location_purged);
+        assert_eq!(
+            det.location_retention_days,
+            u32::try_from(settings::get_settings(&pool).await.unwrap().retention_days).unwrap()
+        );
     }
 }

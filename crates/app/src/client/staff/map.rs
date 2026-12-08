@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::enroll::EnrollState;
 use super::sites::{SiteForm, SiteRow};
+use crate::api::impersonation::VIEW_ONLY;
 use crate::api::staff::{
     EnrollStateDto, PersonRowDto, RoleDto, SiteFormDto, SiteRowDto, TodayStatusDto,
 };
@@ -95,6 +96,27 @@ pub fn toggle_site(current: &[Uuid], site: Uuid, on: bool) -> Vec<Uuid> {
     sites
 }
 
+/// Whether every site of a group is selected (a group without sites never is).
+pub fn group_selected(current: &[Uuid], group_sites: &[Uuid]) -> bool {
+    !group_sites.is_empty() && group_sites.iter().all(|s| current.contains(s))
+}
+
+/// `current` with all sites of a group added, or, when they are all selected already, removed.
+pub fn toggle_group(current: &[Uuid], group_sites: &[Uuid]) -> Vec<Uuid> {
+    let on = !group_selected(current, group_sites);
+    let mut sites: Vec<Uuid> = current
+        .iter()
+        .copied()
+        .filter(|s| !group_sites.contains(s))
+        .collect();
+    if on {
+        sites.extend_from_slice(group_sites);
+    }
+    sites.sort();
+    sites.dedup();
+    sites
+}
+
 /// The time of a start from today, for "sinds 07:42".
 pub fn started_at(status: &TodayStatusDto) -> Option<&str> {
     match status {
@@ -115,9 +137,12 @@ pub fn site_from_dto(dto: SiteRowDto) -> SiteRow {
         break_after_minutes: dto.break_after_minutes,
         active: dto.active,
         cost_centre: dto.cost_centre.unwrap_or_default(),
+        group_id: None,
         missing_start_off: dto.missing_start_off,
         missing_start_after: dto.missing_start_after,
         missing_stop_after_minutes: dto.missing_stop_after_minutes,
+        difference_margin_minutes: dto.difference_margin_minutes,
+        follow_up_period: dto.follow_up_period,
     }
 }
 
@@ -134,6 +159,8 @@ pub fn site_form_to_dto(form: SiteForm) -> SiteFormDto {
         missing_start_off: form.missing_start_off,
         missing_start_after: form.missing_start_after,
         missing_stop_after_minutes: form.missing_stop_after_minutes,
+        difference_margin_minutes: form.difference_margin_minutes,
+        follow_up_period: form.follow_up_period,
     }
 }
 
@@ -151,7 +178,13 @@ pub fn seconds_left(expires_at_ms: i64, now_ms: i64) -> u32 {
     u32::try_from((ms + 999) / 1000).unwrap_or(u32::MAX)
 }
 
+/// The server refused a state-changing call because an admin is looking along (view-only).
+pub fn is_view_only(error: &ServerFnError) -> bool {
+    matches!(error, ServerFnError::ServerError { message, code: 403, .. } if message == VIEW_ONLY)
+}
+
 /// 401 and 403 mean the session is gone or lacks the role: send the person to sign in again.
+/// Not the view-only refusal: the session is fine, the call is just not allowed while looking along.
 pub fn is_auth_error(error: &ServerFnError) -> bool {
     matches!(
         error,
@@ -159,13 +192,14 @@ pub fn is_auth_error(error: &ServerFnError) -> bool {
             code: 401 | 403,
             ..
         }
-    )
+    ) && !is_view_only(error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::staff::RoleRowDto;
+    use domain::FollowUpPeriod;
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -287,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn a_group_selects_and_clears_all_its_sites_at_once() {
+        let group = [id(2), id(3)];
+        assert!(!group_selected(&[], &group));
+        assert!(!group_selected(&[id(2)], &group));
+        assert!(!group_selected(&[id(2)], &[]));
+        assert!(group_selected(&[id(3), id(2), id(9)], &group));
+        // A partly selected group is completed; a complete one is cleared, other sites stay.
+        assert_eq!(
+            toggle_group(&[id(2), id(9)], &group),
+            vec![id(2), id(3), id(9)]
+        );
+        assert_eq!(toggle_group(&[id(9), id(3), id(2)], &group), vec![id(9)]);
+    }
+
+    #[test]
     fn site_form_round_trips_numbers() {
         let dto = site_form_to_dto(SiteForm {
             id: Some(id(3)),
@@ -298,10 +347,15 @@ mod tests {
             break_minutes: 30,
             break_after_minutes: 360,
             cost_centre: None,
+            group_id: None,
             missing_start_off: true,
             missing_start_after: None,
             missing_stop_after_minutes: Some(600),
+            difference_margin_minutes: Some(5),
+            follow_up_period: Some(FollowUpPeriod::TwoWeeks),
         });
+        assert_eq!(dto.difference_margin_minutes, Some(5));
+        assert_eq!(dto.follow_up_period, Some(FollowUpPeriod::TwoWeeks));
         assert_eq!(dto.id, Some(id(3)));
         assert_eq!(dto.radius_m, 150);
         assert_eq!(dto.break_after_minutes, 360);
@@ -326,8 +380,11 @@ mod tests {
             missing_start_off: true,
             missing_start_after: None,
             missing_stop_after_minutes: Some(480),
+            difference_margin_minutes: None,
+            follow_up_period: Some(FollowUpPeriod::Month),
         });
         assert!(!row.active);
+        assert_eq!(row.follow_up_period, Some(FollowUpPeriod::Month));
         assert_eq!(row.radius_m, 100);
         assert_eq!(row.cost_centre, "KP-7");
         assert!(row.missing_start_off);
@@ -369,6 +426,19 @@ mod tests {
             code,
             details: None,
         }
+    }
+
+    #[test]
+    fn view_only_is_a_403_that_is_not_an_auth_error() {
+        let view_only = ServerFnError::ServerError {
+            message: VIEW_ONLY.to_string(),
+            code: 403,
+            details: None,
+        };
+        assert!(is_view_only(&view_only));
+        assert!(!is_auth_error(&view_only));
+        assert!(!is_view_only(&server_error(403)));
+        assert!(is_auth_error(&server_error(403)));
     }
 
     #[test]

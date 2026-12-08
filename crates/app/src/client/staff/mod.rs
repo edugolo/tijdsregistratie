@@ -3,20 +3,26 @@
 
 mod contract;
 mod contract_types;
+mod days_off;
 mod devices;
 mod download;
+mod email;
 pub mod enroll;
 mod export;
 mod export_fmt;
 mod field;
 mod flow;
+mod follow_up;
 mod free_text;
+mod groups;
 mod hours;
 mod hours_fmt;
 mod icons;
+mod impersonate;
 mod integrations;
 pub mod layout;
 mod load;
+mod location_hint;
 mod map;
 mod messages;
 pub mod people;

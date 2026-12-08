@@ -7,7 +7,7 @@ use webauthn_rs_proto::{PublicKeyCredential, RequestChallengeResponse};
 
 use super::enroll::{EnrollPanel, EnrollState};
 use super::icons::{Icon, IconKind};
-use super::map::{enroll_state_from_dto, is_auth_error, seconds_left};
+use super::map::{enroll_state_from_dto, is_auth_error, is_view_only, seconds_left};
 use super::timing::{now_ms, sleep_ms};
 use crate::api::auth::{begin_reauth, finish_reauth};
 use crate::api::staff::{EnrollmentDto, enrollment_status, start_enrollment, start_own_enrollment};
@@ -29,6 +29,8 @@ pub fn is_reauth_required(error: &ServerFnError) -> bool {
 pub fn report_error(error: &ServerFnError, mut message: Signal<Option<String>>) {
     if is_reauth_required(error) {
         message.set(Some(fl!(LANGUAGE_LOADER, "reauth-failed")));
+    } else if is_view_only(error) {
+        message.set(Some(fl!(LANGUAGE_LOADER, "impersonation-view-only")));
     } else if is_auth_error(error) {
         navigator().replace(SIGN_IN);
     } else {

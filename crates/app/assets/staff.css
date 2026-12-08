@@ -86,6 +86,7 @@
 .st-page h1 { margin: 0; font-size: 28px; font-weight: 600; }
 .st-page h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .st-page h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--st-on-variant); }
+.st-nowrap { white-space: nowrap; }
 .st-sub { color: var(--st-on-variant); font-size: 14px; margin: 0; }
 .st-center { align-items: center; text-align: center; }
 
@@ -134,7 +135,7 @@
 /* Chips */
 .st-chip {
   display: inline-flex; align-items: center; gap: 5px; padding: 4px 12px; border-radius: 8px;
-  font-size: 13px; font-weight: 600; white-space: nowrap;
+  font-size: 13px; font-weight: 600; white-space: nowrap; line-height: 1;
 }
 .st-chip-big { font-size: 18px; padding: 8px 16px; }
 .st-chip-ok { background: var(--st-ok-container); color: var(--st-on-ok-container); }
@@ -148,14 +149,15 @@
 .st-chip-secondary { background: var(--st-secondary-container); color: var(--st-on-secondary-container); }
 /* HR (personeelsdienst) uses the primary pair: distinct from manager (secondary) and admin (tertiary). */
 .st-chip-hr { background: var(--st-primary-container); color: var(--st-on-primary-container); }
-.st-icon { flex: none; }
+.st-icon { flex: none; display: block; }
 
 /* Filter and toggle chips */
 .st-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .st-filter {
   display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 14px;
   border: 1px solid var(--st-outline); border-radius: 8px; background: transparent;
-  color: var(--st-on-variant); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+  color: var(--st-on-variant); font: inherit; font-size: 14px; font-weight: 600; line-height: 1; cursor: pointer;
+  text-decoration: none;
 }
 .st-filter:hover { background: var(--st-low); }
 .st-filter-active, .st-filter-active:hover {
@@ -172,6 +174,8 @@
   font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer;
 }
 .st-btn:disabled, .st-btn[aria-disabled="true"] { opacity: .5; cursor: default; }
+.st-file-pick:focus-within { outline: 3px solid var(--st-primary); outline-offset: 2px; }
+.st-field > .st-file-pick { align-self: flex-start; }
 .st-btn-tonal { background: var(--st-secondary-container); color: var(--st-on-secondary-container); }
 .st-btn-ghost, .st-btn-text { background: transparent; color: var(--st-primary); padding: 0 12px; }
 .st-btn-ghost { border: 1px solid var(--st-outline); padding: 0 24px; }
@@ -192,6 +196,8 @@
 /* Fields */
 .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 600; flex: 1 1 200px; }
 .st-field-compact { flex: 0 1 240px; }
+/* A hint inside a field reads as help text, not as part of the bold label. */
+.st-field > .st-sub { font-weight: 400; }
 /* In a column form the flex-basis would become a height: fields keep their natural size. */
 .st-form > .st-field, .st-form-inline > .st-field { flex: none; }
 .st-input {
@@ -297,6 +303,18 @@
 .st-hours-person { display: flex; flex-direction: column; gap: 8px; padding: 16px 16px 8px; }
 .st-hours-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
 .st-table-wrap { overflow-x: auto; }
+/* Every person card has its own table: fixed widths keep the columns aligned across cards. */
+@media (min-width: 641px) {
+  /* People list: a fixed chip column keeps the site column aligned whatever the role and status. */
+  .st-person-chips { flex: 0 0 320px; justify-content: flex-end; }
+  .st-hours-person .st-table { table-layout: fixed; min-width: 680px; }
+  .st-hours-person .st-table th:nth-child(1) { width: 15%; }
+  .st-hours-person .st-table th:nth-child(2), .st-hours-person .st-table th:nth-child(3),
+  .st-hours-person .st-table th:nth-child(4) { width: 9%; }
+  .st-hours-person .st-table th:nth-child(5), .st-hours-person .st-table th:nth-child(6) { width: 11%; }
+  .st-hours-person .st-table th:nth-child(7) { width: 13%; }
+  .st-hours-person .st-table th:nth-child(8) { width: 23%; }
+}
 .st-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .st-table th {
   padding: 8px 8px; text-align: left; font-size: 13px; font-weight: 600; color: var(--st-on-variant);
@@ -324,11 +342,16 @@
   padding: 10px 12px; border-radius: 12px; background: var(--st-lowest);
 }
 .st-event-column { flex-direction: column; align-items: flex-start; }
+.st-loc { flex-basis: 100%; display: flex; align-items: center; gap: 12px; }
+.st-loc p { margin: 0; }
+.st-loc-purged { flex-basis: 100%; margin: 0; }
+.st-loc-svg { width: 120px; height: 120px; flex: none; }
 .st-event-column > .st-inline { align-self: stretch; gap: 4px 8px; }
 .st-event-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
 /* The recorded time next to a corrected one, struck through. */
 .st-event-was { margin-left: 6px; color: var(--st-on-variant); font-size: 14px; font-weight: 400; }
 .st-reason { overflow-wrap: anywhere; font-size: 14px; }
+.st-superseded { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 6px 0 0; }
 .st-free-text { unicode-bidi: isolate; }
 .st-textarea { padding: 12px 16px; min-height: 88px; resize: vertical; }
 .st-contract-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 8px; align-self: stretch; }
@@ -385,11 +408,14 @@
 .st-count { align-self: flex-end; }
 .st-sent { flex-direction: column; align-items: stretch; gap: 6px; }
 .st-sent-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.st-sent > .st-btn, .st-sent > .st-inline { align-self: flex-start; }
+.st-sent > .st-btn-text { margin-left: -12px; }
 .st-sent-text { font-size: 16px; color: var(--st-on-surface); }
 
 /* Uren tabs, export, profiles and integrations */
 .st-subnav { display: flex; flex-wrap: wrap; gap: 8px; }
 .st-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.st-issue-detail { margin: 6px 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 .st-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5; min-height: 320px; white-space: pre; overflow: auto; }
 .st-table-preview td, .st-table-preview th { white-space: nowrap; }
 .st-help > summary { cursor: pointer; min-height: 40px; display: flex; align-items: center; font-weight: 600; color: var(--st-primary); }

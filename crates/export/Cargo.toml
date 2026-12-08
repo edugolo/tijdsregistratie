@@ -18,3 +18,4 @@ toml.workspace = true
 
 [dev-dependencies]
 calamine.workspace = true
+serde_json.workspace = true

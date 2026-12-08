@@ -66,6 +66,8 @@ struct Rec {
     person_name: String,
     contract_type: String,
     site_code: Option<String>,
+    group_name: Option<String>,
+    group_cost_centre: Option<String>,
     date: NaiveDate,
     start: Option<NaiveTime>,
     stop: Option<NaiveTime>,
@@ -78,6 +80,10 @@ struct Rec {
 
 fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
     let by_site = profile.columns.iter().any(|c| c.field == Field::SiteCode);
+    let by_group = profile
+        .columns
+        .iter()
+        .any(|c| matches!(c.field, Field::GroupName | Field::GroupCostCentre));
     let mut out: Vec<Rec> = Vec::new();
     for r in rows {
         match out.last_mut() {
@@ -85,7 +91,10 @@ fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
                 if last.person_key == r.person_key
                     && last.date == r.date
                     && last.kind == r.kind
-                    && (!by_site || last.site_code == r.site_code) =>
+                    && (!by_site || last.site_code == r.site_code)
+                    && (!by_group
+                        || (last.group_name == r.group_name
+                            && last.group_cost_centre == r.group_cost_centre)) =>
             {
                 last.break_minutes += r.break_minutes;
                 last.worked += r.worked_minutes;
@@ -98,6 +107,8 @@ fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
                 person_name: r.person_name.clone(),
                 contract_type: r.contract_type.clone(),
                 site_code: r.site_code.clone(),
+                group_name: r.group_name.clone(),
+                group_cost_centre: r.group_cost_centre.clone(),
                 date: r.date,
                 start: r.start,
                 stop: r.stop,
@@ -205,6 +216,11 @@ fn cell_for(
         Field::PersonName => Cell::Text(rec.person_name.clone()),
         Field::ContractType => Cell::Text(rec.contract_type.clone()),
         Field::SiteCode => rec.site_code.clone().map_or(Cell::Empty, Cell::Text),
+        Field::GroupName => rec.group_name.clone().map_or(Cell::Empty, Cell::Text),
+        Field::GroupCostCentre => rec
+            .group_cost_centre
+            .clone()
+            .map_or(Cell::Empty, Cell::Text),
         Field::Date => date(rec.date),
         Field::Start => time(rec.start)?,
         Field::Stop => time(rec.stop)?,
@@ -245,13 +261,24 @@ pub(crate) fn build(
 
     let mut sorted: Vec<&ExportRow> = rows.iter().collect();
     sorted.sort_by(|a, b| {
-        (&a.person_key, a.date, &a.kind, &a.site_code, a.start).cmp(&(
-            &b.person_key,
-            b.date,
-            &b.kind,
-            &b.site_code,
-            b.start,
-        ))
+        (
+            &a.person_key,
+            a.date,
+            &a.kind,
+            &a.site_code,
+            &a.group_name,
+            &a.group_cost_centre,
+            a.start,
+        )
+            .cmp(&(
+                &b.person_key,
+                b.date,
+                &b.kind,
+                &b.site_code,
+                &b.group_name,
+                &b.group_cost_centre,
+                b.start,
+            ))
     });
 
     let mut recs = merge_per_day(profile, &sorted);

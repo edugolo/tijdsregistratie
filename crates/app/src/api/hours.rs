@@ -5,7 +5,7 @@
 
 use chrono::NaiveDate;
 use dioxus::prelude::*;
-use domain::{EventKind, ZoneStatus};
+use domain::{Compass8, EventKind, StopDeviation, ZoneStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -40,6 +40,9 @@ pub struct DayHoursDto {
     pub worked_minutes: u32,
     /// Contract minutes of this weekday (0 without a contract).
     pub contract_minutes: u32,
+    /// The label of the day off when this day is one for the person: the contract then counts
+    /// as 0 (see `contract_minutes`).
+    pub day_off: Option<String>,
     /// `worked_minutes - contract_minutes`.
     pub deviation_minutes: i32,
     pub flags: DayFlagsDto,
@@ -66,6 +69,19 @@ pub struct HoursDto {
     pub people: Vec<PersonHoursDto>,
 }
 
+/// Where a flagged registration happened, relative to a site. Never holds coordinates: only the
+/// rounded distance and the compass direction.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LocationHintDto {
+    pub site_name: String,
+    /// Rounded distance to the site centre in metres.
+    pub metres: u32,
+    /// `None` when the registration was at the centre of the site.
+    pub direction: Option<Compass8>,
+    pub accuracy_m: u32,
+    pub radius_m: u32,
+}
+
 /// A recorded clock event.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RawEventDto {
@@ -77,6 +93,11 @@ pub struct RawEventDto {
     pub zone_status: ZoneStatus,
     /// The employee's own explanation of a start or stop outside the zone.
     pub note: Option<String>,
+    /// For a flagged registration (outside the zone or poor accuracy) whose coordinates still
+    /// exist: where it happened.
+    pub location: Option<LocationHintDto>,
+    /// A flagged registration whose coordinates were already purged.
+    pub location_purged: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -125,8 +146,13 @@ pub struct DayDetailDto {
     pub date: NaiveDate,
     pub validated: bool,
     pub events: Vec<RawEventDto>,
+    /// Days after which coordinates are erased (organisation setting), for the purged message.
+    pub location_retention_days: u32,
     pub corrections: Vec<CorrectionDto>,
     pub effective: Vec<EffectiveEventDto>,
+    /// The day ended with a stop outside the margin around the contract (early or late). The
+    /// employee's reason, if any, is the note of the last recorded stop in `events`.
+    pub stop_deviation: Option<StopDeviation>,
 }
 
 /// A change to one day. `event_id` is a key from `DayDetailDto::effective`.
@@ -160,6 +186,20 @@ pub async fn hours(
         chrono::Utc::now(),
     )
     .await?)
+}
+
+/// Like `hours` for the sites of a group, limited to the caller's scope.
+#[post("/api/hours/overview/group")]
+pub async fn hours_group(
+    from: NaiveDate,
+    to: NaiveDate,
+    group_id: Uuid,
+) -> Result<HoursDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::hours_group(&env, &scope, from, to, group_id, chrono::Utc::now()).await?)
 }
 
 #[post("/api/hours/day")]
@@ -212,8 +252,19 @@ pub async fn validate_period(
     Ok(logic::validate_period(&env, &scope, site_id, from, to, chrono::Utc::now()).await?)
 }
 
+/// An export that covers a period someone wants to reopen.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ExportedBatchDto {
+    pub period_from: NaiveDate,
+    pub period_to: NaiveDate,
+    /// When the export was made, unix milliseconds.
+    pub created_at_ms: i64,
+}
+
 /// HR and admins only. Reopens every active validation of the site that overlaps `[from, to]`
-/// (as a whole). Returns how many were reopened; 404 when there were none.
+/// (as a whole). Returns how many were reopened; 404 when there were none. 409 `period exported`
+/// when an export covers part of the period (not superseded): the details are the
+/// [`ExportedBatchDto`]s, and only [`reopen_exported_period`] reopens it.
 #[post("/api/hours/reopen")]
 pub async fn reopen_period(
     site_id: Uuid,
@@ -225,6 +276,23 @@ pub async fn reopen_period(
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
     Ok(logic::reopen_period(&env, &scope, site_id, from, to).await?)
+}
+
+/// Admins only, exceptional: like [`reopen_period`] for a period that was exported, with a
+/// required `reason` (3 to 500 characters). The exports that overlap are marked superseded and
+/// the reason is stored encrypted. 403 for anyone else, 400 for a missing or invalid reason.
+#[post("/api/hours/reopen-exported")]
+pub async fn reopen_exported_period(
+    site_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    reason: String,
+) -> Result<u32, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::reopen_exported_period(&env, &scope, site_id, from, to, &reason).await?)
 }
 
 /// HR and admins, on people they may manage (not admins, HR members or themselves). Contract

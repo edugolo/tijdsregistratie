@@ -36,7 +36,7 @@ use super::session::{self, SessionKind, SessionUser};
 use crate::api::auth::{EnrollmentInfo, Me};
 use store::repo::person::{self, Person};
 use store::repo::role::{self, scope_from_roles};
-use store::repo::{audit, enrollment, passkey, settings};
+use store::repo::{audit, enrollment, impersonation, passkey, settings};
 
 const REGISTRATION_KEY: &str = "ceremony.registration";
 const LOGIN_KEY: &str = "ceremony.login";
@@ -157,6 +157,7 @@ async fn sign_in(state: &AppState, session: &Session, p: &Person, passkey_id: Uu
             kind,
             authenticated_at: chrono::Utc::now(),
             passkey_id,
+            impersonated_by: None,
         },
     )
     .await
@@ -562,14 +563,22 @@ pub async fn finish_reauth(
         .map_err(sess)
 }
 
-pub async fn logout(session: &Session) -> Result<()> {
+/// Signs out. An impersonation in this session ends with it; failing to record that never keeps
+/// the person signed in.
+pub async fn logout(state: &AppState, session: &Session) -> Result<()> {
+    if let Err(e) =
+        session::end_impersonation(&state.pool, session, impersonation::EndReason::Logout).await
+    {
+        tracing::error!(error = %e, "ending the impersonation at sign-out failed");
+    }
     session::clear(session).await.map_err(sess)
 }
 
 /// The active signed-in person, or `None`. A deactivated person, a revoked passkey or ended
-/// sessions count as signed out.
+/// sessions count as signed out. While an admin looks along, this is the person they look
+/// along as, so the app shows what that person sees.
 pub async fn me(state: &AppState, session: &Session) -> Result<Option<Me>> {
-    let Some(user) = session::current(&state.pool, session)
+    let Some(user) = session::effective(&state.pool, session)
         .await
         .map_err(|e| internal("session check failed")(&e))?
     else {
@@ -746,7 +755,7 @@ mod tests {
                 .unwrap();
         assert_eq!(actions, vec!["passkey.registered", "login"]);
 
-        logout(&session).await.unwrap();
+        logout(&state, &session).await.unwrap();
         assert!(me_none(&state, &session).await);
     }
 

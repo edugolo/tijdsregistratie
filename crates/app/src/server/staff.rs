@@ -9,8 +9,9 @@ use chrono_tz::Tz;
 use crypto::{BlindIndexKey, DataKeys};
 use dioxus::prelude::ServerFnError;
 use domain::{
-    BreakRule, EffectiveEvent, Event, EventKind, MissingSignal, ZoneStatus, apply_corrections,
-    contract_minutes_on, missing_signal, summarize_day,
+    BreakRule, EffectiveEvent, Event, EventKind, FORGOT_STOP_GRACE_MINUTES, MissingSignal,
+    StopDeviation, ZoneStatus, apply_corrections, contract_minutes_on, forgot_stop_since,
+    missing_signal, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::correction::CorrectionRow;
@@ -21,12 +22,14 @@ use store::repo::{audit, clock_note, contract, correction, enrollment, passkey, 
 use uuid::Uuid;
 
 use super::AppState;
+use super::days_off::DaysOff;
 use super::session::Reauth;
-use super::{hours, signals};
+use super::signals::StopContext;
+use super::{hours, signals, site_groups};
 use crate::api::staff::{
-    DeviceDto, EnrollStateDto, EnrollmentDto, PersonRowDto, RoleDto, RoleRowDto, SiteFormDto,
-    SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto, TodayRowDto,
-    TodayStatusDto,
+    DeviceDto, EnrollStateDto, EnrollmentDto, NoticeAudience, PersonRowDto, RoleDto, RoleRowDto,
+    SiteFormDto, SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto,
+    TodayRowDto, TodayStatusDto,
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +43,9 @@ pub enum StaffError {
     NotFound,
     #[error("invalid input: {0}")]
     Invalid(&'static str),
+    /// The request clashes with what is stored: a name that is taken, a group that still has sites.
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
     #[error("internal error")]
     Internal,
 }
@@ -86,6 +92,7 @@ impl From<StaffError> for ServerFnError {
             StaffError::ReauthRequired => (403, "reauth-required"),
             StaffError::NotFound => (404, "not found"),
             StaffError::Invalid(_) => (400, "invalid input"),
+            StaffError::Conflict(_) => (409, "conflict"),
             StaffError::Internal => (500, "internal error"),
         };
         ServerFnError::ServerError {
@@ -169,12 +176,23 @@ async fn keep_one_working_admin(conn: &mut PgConnection, person_id: Uuid) -> Res
     Ok(())
 }
 
-/// One person's status of today, with the recorded start outside the zone that an employee's
-/// note explains, if any.
+/// One person's status of today, with the recorded event that an employee's note explains, if
+/// any: a start outside the zone, or the stop that was early or late (`stop`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DayStatus {
     pub today: TodayStatusDto,
     pub flagged: Option<Uuid>,
+    /// The day is stopped outside the margin around the contract; filled in by [`day_statuses`].
+    pub stop: Option<StopDeviation>,
+    /// The start that is still open when this person should be nudged to stop (see
+    /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
+    pub forgot_stop: Option<DateTime<Utc>>,
+    /// When the stop that `stop` is about was recorded; filled in by [`day_statuses`]. `None` when
+    /// a correction made or moved that stop: a manager is not told about their own correction.
+    pub stop_at: Option<DateTime<Utc>>,
+    /// The school that decides the day (where its first event was recorded); filled in by
+    /// [`day_statuses`].
+    pub day_site: Option<Uuid>,
 }
 
 /// Status from the latest effective event of a day (one person). `zones` holds the zone status of
@@ -192,6 +210,10 @@ pub fn day_status(
         return DayStatus {
             today: TodayStatusDto::NotStarted,
             flagged: None,
+            stop: None,
+            forgot_stop: None,
+            stop_at: None,
+            day_site: None,
         };
     };
     let time = signals::clock(latest.event.at, tz);
@@ -204,7 +226,14 @@ pub fn day_status(
         },
     };
     let flagged = matches!(today, TodayStatusDto::OutOfZone(_)).then_some(latest.key);
-    DayStatus { today, flagged }
+    DayStatus {
+        today,
+        flagged,
+        stop: None,
+        forgot_stop: None,
+        stop_at: None,
+        day_site: None,
+    }
 }
 
 /// `MissingStop` for a day that is over with a start still open at `open_since`; `since` is like
@@ -294,7 +323,7 @@ pub async fn request_reauth(person_id: Uuid) -> std::result::Result<Reauth, Serv
 
 /// Sensitive device changes need a passkey check from the last five minutes, on top of the
 /// session: a stolen session alone cannot add a permanent device or remove the victim's.
-fn require_reauth(reauth: Reauth) -> Result<()> {
+pub(super) fn require_reauth(reauth: Reauth) -> Result<()> {
     reauth
         .is_fresh()
         .then_some(())
@@ -381,7 +410,7 @@ pub(super) async fn commit(tx: Transaction<'static, Postgres>) -> Result<()> {
 /// Writes the audit row on `executor`; pass the mutation's transaction (`&mut *tx`). Mutation,
 /// audit row and any lockout check all run on that one connection, so a failing audit row rolls
 /// the mutation back and no second pool connection is needed while the transaction is open.
-async fn audit<'e>(
+pub(super) async fn audit<'e>(
     executor: impl PgExecutor<'e>,
     scope: &StaffScope,
     action: &str,
@@ -427,6 +456,10 @@ fn site_row(site: &Site) -> SiteRowDto {
         missing_stop_after_minutes: site
             .missing_stop_after_minutes
             .and_then(|m| u32::try_from(m).ok()),
+        difference_margin_minutes: site
+            .difference_margin_minutes
+            .and_then(|m| u32::try_from(m).ok()),
+        follow_up_period: site.follow_up_period,
     }
 }
 
@@ -460,8 +493,17 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         .filter(|s| scope.can_view_all_sites() || scope.site_ids.contains(&s.id))
         .map(site_option)
         .collect();
+    let roles = role::roles_of(env.pool, scope.person_id).await?;
+    let has = |wanted: Role| roles.iter().any(|r| r.role == wanted);
+    let notices = match (has(Role::Manager), has(Role::Hr)) {
+        (true, true) => NoticeAudience::ManagerAndHr,
+        (true, false) => NoticeAudience::Manager,
+        (false, true) => NoticeAudience::Hr,
+        (false, false) => NoticeAudience::None,
+    };
     Ok(StaffContext {
         person_id: me.id,
+        notices,
         first_name: me
             .display_name
             .split_whitespace()
@@ -471,6 +513,7 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         is_admin: scope.is_admin(),
         is_hr: scope.is_hr(),
         sites,
+        groups: site_groups::options(env, scope).await?,
         timezone: settings::get_settings(env.pool)
             .await?
             .timezone
@@ -496,7 +539,7 @@ fn member_dto(p: &person::Person, device_linked: bool, today: TodayStatusDto) ->
 /// organisation (`signals::settings_for`). The forgotten stop of an earlier day is decided on that
 /// day's effective events and wins over a missing start of today; nobody gets a missing start from
 /// before the person was created.
-async fn day_statuses(
+pub(super) async fn day_statuses(
     env: &StaffEnv<'_>,
     ids: &[Uuid],
     now: DateTime<Utc>,
@@ -517,9 +560,11 @@ async fn day_statuses(
     let overrides = site::signal_overrides(env.pool).await?;
     let employee_sites = hours::employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let rules = site::break_rules(env.pool).await?;
     let created = person::created_at(env.pool, ids).await?;
     let local = now.with_timezone(&tz);
     let (today, local_time) = (local.date_naive(), local.time());
+    let days_off = DaysOff::load(env.pool, today, today).await?;
     let no_sites: Vec<Uuid> = Vec::new();
 
     /// One person's effective events of today and, without any, the earlier day their last event
@@ -610,13 +655,20 @@ async fn day_statuses(
             let existed = created
                 .get(&t.id)
                 .is_none_or(|at| today >= at.with_timezone(&tz).date_naive());
-            let contract_minutes = schedules
+            // `today` is shadowed below by the status.
+            let date = today;
+            // The school of the first event decides; a day off has no contract time.
+            let site = signals::day_site(&t.mine, &t.effective);
+            let scheduled = schedules
                 .get(&t.id)
                 .map_or(0, |s| contract_minutes_on(s, today));
+            let contract_minutes = days_off.contract_minutes(scheduled, today, site, t.own_sites);
+            let day_off = days_off.covering(today, site, t.own_sites).is_some();
             let plain: Vec<Event> = t.effective.iter().map(|e| e.event).collect();
             let (base, flagged) = if t.effective.is_empty() {
                 match t.earlier.and_then(|date| open_days.get(&(t.id, date))) {
                     Some(open_since) => (forgotten_stop(*open_since, tz), None),
+                    None if day_off => (TodayStatusDto::DayOff, None),
                     None => (TodayStatusDto::NotStarted, None),
                 }
             } else {
@@ -641,7 +693,49 @@ async fn day_statuses(
                 },
                 (plain, None) => plain,
             };
-            DayStatus { today, flagged }
+            // The stop that explains itself: the day ended with it and it left the day outside the
+            // margin; its note is the reason.
+            let stop = matches!(today, TodayStatusDto::Stopped(_))
+                .then(|| {
+                    signals::stop_deviation_of(
+                        &t.mine,
+                        &t.effective,
+                        t.own_sites,
+                        &StopContext {
+                            rules: &rules,
+                            overrides: &overrides,
+                            organisation: &settings.signals,
+                            days_off: &days_off,
+                        },
+                        date,
+                        scheduled,
+                    )
+                })
+                .flatten();
+            let flagged = match stop {
+                Some(_) => t.effective.last().map(|e| e.key),
+                None => flagged,
+            };
+            let forgot_stop = forgot_stop_since(
+                &plain,
+                &signals::break_rule_of(&t.mine, t.own_sites, &rules),
+                if existed { contract_minutes } else { 0 },
+                &apply,
+                FORGOT_STOP_GRACE_MINUTES,
+                now,
+            );
+            let stop_at = stop
+                .and(t.effective.last())
+                .filter(|last| !last.corrected)
+                .map(|last| last.event.at);
+            DayStatus {
+                today,
+                flagged,
+                stop,
+                forgot_stop,
+                stop_at,
+                day_site: site,
+            }
         })
         .collect())
 }
@@ -675,7 +769,28 @@ pub async fn today_overview(
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
     let site_ids = sites_in_scope(env, scope, site_id).await?;
-    let people: Vec<person::Person> = person::list_people_for_sites(env.pool, env.keys, &site_ids)
+    today_overview_of(env, &site_ids, now).await
+}
+
+/// [`today_overview`] for the sites of a group, limited to the caller's scope (see
+/// [`site_groups::sites_in_scope`]).
+pub async fn today_overview_group(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    group_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TodayOverviewDto> {
+    let site_ids = site_groups::sites_in_scope(env, scope, group_id).await?;
+    today_overview_of(env, &site_ids, now).await
+}
+
+/// The overview of `site_ids`, which the caller has already checked against the scope.
+async fn today_overview_of(
+    env: &StaffEnv<'_>,
+    site_ids: &[Uuid],
+    now: DateTime<Utc>,
+) -> Result<TodayOverviewDto> {
+    let people: Vec<person::Person> = person::list_people_for_sites(env.pool, env.keys, site_ids)
         .await?
         .into_iter()
         .filter(|p| p.active)
@@ -686,7 +801,7 @@ pub async fn today_overview(
     let flagged: Vec<Uuid> = statuses.iter().filter_map(|s| s.flagged).collect();
     let mut notes = clock_note::notes_for_events(env.pool, env.keys, &flagged).await?;
     let mut overview = TodayOverviewDto::default();
-    let mut attention = [Vec::new(), Vec::new(), Vec::new()];
+    let mut attention = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (p, status) in people.iter().zip(statuses) {
         overview.signals += u32::from(is_signal(&status.today));
         let row = TodayRowDto {
@@ -694,13 +809,18 @@ pub async fn today_overview(
             name: p.display_name.clone(),
             today: status.today.clone(),
             note: status.flagged.and_then(|id| notes.remove(&id)),
+            stop_deviation: status.stop,
         };
         match status.today {
             TodayStatusDto::Started(_) => {
                 overview.working += 1;
                 overview.working_rows.push(row);
             }
-            TodayStatusDto::Stopped(_) => {}
+            TodayStatusDto::Stopped(_) => {
+                if row.stop_deviation.is_some() {
+                    attention[3].push(row);
+                }
+            }
             TodayStatusDto::MissingStop { .. } => {
                 overview.not_stopped += 1;
                 attention[0].push(row);
@@ -713,6 +833,7 @@ pub async fn today_overview(
                 overview.not_started += 1;
                 attention[2].push(row);
             }
+            TodayStatusDto::DayOff => {}
         }
     }
     overview.attention = attention.into_iter().flatten().collect();
@@ -1075,11 +1196,22 @@ pub async fn save_site(
                     existing.missing_stop_after_minutes != stop,
                     "missing_stop_after_minutes",
                 ),
+                (
+                    existing.difference_margin_minutes
+                        != overrides
+                            .difference_margin_minutes
+                            .and_then(|m| i32::try_from(m).ok()),
+                    "difference_margin_minutes",
+                ),
             ];
             for (changed, field) in signals_changed {
                 if changed {
                     fields.push(field);
                 }
+            }
+            let follow_up_changed = existing.follow_up_period != form.follow_up_period;
+            if follow_up_changed {
+                fields.push("follow_up_period");
             }
             if fields.is_empty() {
                 return Ok(site_row(&existing));
@@ -1089,6 +1221,9 @@ pub async fn save_site(
             site::update_site(&mut *tx, env.keys, id, &input).await?;
             if signals_changed.iter().any(|(changed, _)| *changed) {
                 site::set_signals(&mut *tx, id, overrides).await?;
+            }
+            if follow_up_changed {
+                site::set_follow_up_period(&mut *tx, id, form.follow_up_period).await?;
             }
             let saved = site::get_site(&mut *tx, env.keys, id)
                 .await?
@@ -1108,6 +1243,13 @@ pub async fn save_site(
             }
             if overrides.missing_stop_after_minutes.is_some() {
                 fields.push("missing_stop_after_minutes");
+            }
+            if overrides.difference_margin_minutes.is_some() {
+                fields.push("difference_margin_minutes");
+            }
+            if form.follow_up_period.is_some() {
+                fields.push("follow_up_period");
+                site::set_follow_up_period(&mut *tx, saved.id, form.follow_up_period).await?;
             }
             site::set_signals(&mut *tx, saved.id, overrides).await?;
             audit(&mut *tx, scope, "site.created", "site", saved.id, &fields).await?;
@@ -1385,7 +1527,7 @@ mod tests {
     use super::*;
     use crate::server::{auth, session};
     use crypto::generate_key_line;
-    use domain::{SignalOverrides, SignalSettings};
+    use domain::{FollowUpPeriod, SignalOverrides, SignalSettings};
     const ORIGIN: &str = "https://tijd.example.org";
     const BRU: Tz = chrono_tz::Europe::Brussels;
 
@@ -1426,6 +1568,8 @@ mod tests {
             missing_start_off: false,
             missing_start_after: None,
             missing_stop_after_minutes: None,
+            difference_margin_minutes: None,
+            follow_up_period: None,
         }
     }
 
@@ -1682,9 +1826,12 @@ mod tests {
         assert_eq!(ctx.sites.len(), 1);
         assert_eq!(ctx.sites[0].id, s.site_a);
         assert_eq!(ctx.timezone, "Europe/Brussels");
+        assert_eq!(ctx.notices, NoticeAudience::Manager);
         let ctx = staff_context(&e, &s.admin).await.unwrap();
         assert!(ctx.is_admin);
         assert_eq!(ctx.sites.len(), 2);
+        // An admin without a manager or HR role gets no notices, so no card.
+        assert_eq!(ctx.notices, NoticeAudience::None);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1796,6 +1943,86 @@ mod tests {
         assert_eq!(bob.note, None);
     }
 
+    async fn insert_event(
+        pool: &PgPool,
+        person: Uuid,
+        site: Uuid,
+        kind: &str,
+        at: DateTime<Utc>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO time_event (id, person_id, kind, server_ts, zone_status, site_id) \
+             VALUES ($1, $2, $3, $4, 'in_zone', $5)",
+        )
+        .bind(id)
+        .bind(person)
+        .bind(kind)
+        .bind(at)
+        .bind(site)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// A day started at 07:30 UTC and stopped at `stop`; returns the id of the stop.
+    async fn stopped_day(pool: &PgPool, person: Uuid, site: Uuid, stop: (u32, u32)) -> Uuid {
+        insert_event(pool, person, site, "start", ts(7, 30)).await;
+        insert_event(pool, person, site, "stop", ts(stop.0, stop.1)).await
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn today_overview_lists_an_early_stop_with_its_reason_for_the_managers_in_scope(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let mut conn = pool.acquire().await.unwrap();
+        for person in [s.emp_a, s.emp_b] {
+            contract::set_schedule(&mut conn, person, &[480; 7])
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        settings::update_signals(
+            &pool,
+            &SignalSettings {
+                difference_margin_minutes: 5,
+                ..SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+        let now = ts(20, 0);
+        // 07:30-15:35 less the 30 minute break is 455 against 480: 25 minutes early. The other
+        // school stops within the margin.
+        let early = stopped_day(&pool, s.emp_a, s.site_a, (15, 35)).await;
+        stopped_day(&pool, s.emp_b, s.site_b, (15, 57)).await;
+        store::repo::clock_note::add(&pool, &k.0, early, s.emp_a, "dokter")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.mgr_a, None, now).await.unwrap();
+        assert_eq!(o.attention.len(), 1);
+        let row = &o.attention[0];
+        assert_eq!(row.id, s.emp_a);
+        assert_eq!(row.stop_deviation, Some(StopDeviation::Early(25)));
+        assert_eq!(row.note.as_deref(), Some("dokter"));
+        // The admin sees the early stop only: the one within the margin gives no signal.
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(
+            o.attention.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![s.emp_a]
+        );
+        // The manager of school A may not ask for school B.
+        assert!(
+            today_overview(&e, &s.mgr_a, Some(s.site_b), now)
+                .await
+                .is_err()
+        );
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn today_overview_none_is_limited_to_the_scope(pool: PgPool) {
         let k = keys();
@@ -1839,6 +2066,98 @@ mod tests {
             .unwrap()
             .today
             .clone()
+    }
+
+    fn listed(o: &TodayOverviewDto, id: Uuid) -> bool {
+        o.attention
+            .iter()
+            .chain(&o.working_rows)
+            .any(|r| r.id == id)
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_gives_no_missing_start_for_the_people_it_covers(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        contract_tuesday(&pool, s.emp_a).await;
+        contract_tuesday(&pool, s.emp_b).await;
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        // School A is closed today: its employee gets no signal and is not listed as not started;
+        // the other school still has its signal.
+        let off = days_off::create(&e, &s.admin, Some(s.site_a), today, today, "Studiedag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, ts(9, 0)).await.unwrap();
+        assert!(!listed(&o, s.emp_a));
+        assert_eq!(
+            status_of(&o, s.emp_b),
+            TodayStatusDto::MissingStart {
+                since: "10:00".into()
+            }
+        );
+        assert_eq!((o.not_started, o.signals), (1, 1));
+        assert_eq!(today_signal_count(&e, &s.admin, ts(9, 0)).await.unwrap(), 1);
+        // A day off of the whole organisation covers both.
+        days_off::create(&e, &s.admin, None, today, today, "Feestdag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, ts(9, 0)).await.unwrap();
+        assert!(!listed(&o, s.emp_a) && !listed(&o, s.emp_b));
+        assert_eq!((o.not_started, o.signals), (0, 0));
+        // Deleting them brings the signals back.
+        days_off::delete(&e, &s.admin, off.id).await.unwrap();
+        let all: Vec<Uuid> = days_off::list(&e, &s.admin, ts(9, 0))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(all.len(), 1);
+        days_off::delete(&e, &s.admin, all[0]).await.unwrap();
+        let o = today_overview(&e, &s.admin, None, ts(9, 0)).await.unwrap();
+        assert_eq!((o.not_started, o.signals), (2, 2));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_gives_no_early_stop(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, s.emp_a, &[480; 7])
+            .await
+            .unwrap();
+        drop(conn);
+        let now = ts(20, 0);
+        // 455 worked against 480: 25 minutes early.
+        stopped_day(&pool, s.emp_a, s.site_a, (15, 35)).await;
+        // Only Eva's stop matters here; the other employee has not started and is listed too.
+        let deviation = |o: &TodayOverviewDto| {
+            o.attention
+                .iter()
+                .find(|r| r.id == s.emp_a)
+                .map(|r| r.stop_deviation)
+        };
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(deviation(&o), Some(Some(StopDeviation::Early(25))));
+        // The first event was recorded at school A: a day off of school B changes nothing, one
+        // of school A removes the signal.
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        days_off::create(&e, &s.admin, Some(s.site_b), today, today, "Studiedag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(deviation(&o), Some(Some(StopDeviation::Early(25))));
+        days_off::create(&e, &s.admin, Some(s.site_a), today, today, "Studiedag")
+            .await
+            .unwrap();
+        let o = today_overview(&e, &s.admin, None, now).await.unwrap();
+        assert_eq!(deviation(&o), None);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1918,6 +2237,7 @@ mod tests {
             &SignalSettings {
                 missing_start_after: None,
                 missing_stop_after_minutes: 720,
+                difference_margin_minutes: 0,
             },
         )
         .await
@@ -2526,6 +2846,51 @@ mod tests {
         );
     }
 
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_school_saves_its_own_follow_up_period_and_audits_it(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let mut with = form("School C");
+        with.follow_up_period = Some(FollowUpPeriod::Month);
+        let created = save_site(&e, &s.admin, with.clone()).await.unwrap();
+        assert_eq!(created.follow_up_period, Some(FollowUpPeriod::Month));
+        // Saving the same form again changes nothing.
+        let again = SiteFormDto {
+            id: Some(created.id),
+            ..with
+        };
+        assert_eq!(
+            save_site(&e, &s.admin, again.clone()).await.unwrap(),
+            created
+        );
+        // Back to "as the organisation".
+        let cleared = save_site(
+            &e,
+            &s.admin,
+            SiteFormDto {
+                follow_up_period: None,
+                ..again
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.follow_up_period, None);
+        let fields: Vec<Vec<String>> = sqlx::query_scalar(
+            "SELECT changed_fields FROM audit_log WHERE action LIKE 'site.%' ORDER BY at, id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            fields,
+            vec![
+                vec!["name".to_string(), "follow_up_period".to_string()],
+                vec!["follow_up_period".to_string()],
+            ]
+        );
+    }
+
     /// A contract on Tuesday 10 March 2026 for `person_id`.
     async fn clock_event(
         pool: &PgPool,
@@ -2782,12 +3147,14 @@ mod tests {
         .await;
         let o = today_overview(&e, &s.admin, None, ts(13, 0)).await.unwrap();
         // Without the corrections both would be "Geen start sinds 10:00" at 14:00. Eva's day is
-        // stopped, so she is in no list; Bob's day is started.
+        // stopped: she is not working, and if she needs attention it is only for the length of
+        // her day against her contract, never for a missing start; Bob's day is started.
+        assert!(o.working_rows.iter().all(|r| r.id != s.emp_a));
         assert!(
             o.attention
                 .iter()
-                .chain(&o.working_rows)
-                .all(|r| r.id != s.emp_a)
+                .filter(|r| r.id == s.emp_a)
+                .all(|r| r.stop_deviation.is_some())
         );
         assert_eq!(
             o.working_rows
@@ -2937,6 +3304,7 @@ mod tests {
                 kind,
                 authenticated_at: now,
                 passkey_id: Uuid::nil(),
+                impersonated_by: None,
             };
             match auth::staff_scope_of(&pool, &user).await.unwrap_err() {
                 ServerFnError::ServerError { code, .. } => assert_eq!(code, 403),
@@ -2949,6 +3317,7 @@ mod tests {
             kind: session::SessionKind::Staff,
             authenticated_at: now,
             passkey_id: Uuid::nil(),
+            impersonated_by: None,
         };
         assert_eq!(
             auth::staff_scope_of(&pool, &manager).await.unwrap(),
@@ -3809,12 +4178,27 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn hr_who_also_manages_a_school_hears_about_both_notices(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let id = mk_person(&pool, &k, "Hanne Personeel").await;
+        role::assign(&pool, id, Role::Hr, None, None).await.unwrap();
+        role::assign(&pool, id, Role::Manager, Some(s.site_a), None)
+            .await
+            .unwrap();
+        let scope = role::scope_from_roles(id, &role::roles_of(&pool, id).await.unwrap()).unwrap();
+        let ctx = staff_context(&env(&pool, &k), &scope).await.unwrap();
+        assert_eq!(ctx.notices, NoticeAudience::ManagerAndHr);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn hr_sees_every_site_but_is_no_admin(pool: PgPool) {
         let k = keys();
         let w = world(&pool, &k).await;
         let e = env(&pool, &k);
         let ctx = staff_context(&e, &w.hr).await.unwrap();
         assert!(ctx.is_hr && !ctx.is_admin && ctx.can_view_all_sites());
+        assert_eq!(ctx.notices, NoticeAudience::Hr);
         assert_eq!(ctx.sites.len(), 2);
         let today = today_overview(&e, &w.hr, None, Utc::now()).await.unwrap();
         assert_eq!(today.not_started, 2, "both schools' employees are counted");

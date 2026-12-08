@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveTime, Utc};
 use crypto::DataKeys;
-use domain::{GeoPoint, SignalOverrides, SiteZone};
+use domain::{BreakRule, FollowUpPeriod, GeoPoint, SignalOverrides, SiteZone};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -61,9 +61,21 @@ pub struct Site {
     pub missing_start_off: bool,
     pub missing_start_after: Option<NaiveTime>,
     pub missing_stop_after_minutes: Option<i32>,
+    /// The school's own margin on the daily difference; `None` follows the organisation.
+    pub difference_margin_minutes: Option<i32>,
+    /// The school's own follow-up period; `None` follows the organisation.
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 impl Site {
+    /// The school's unpaid break as the domain deducts it.
+    pub fn break_rule(&self) -> BreakRule {
+        BreakRule {
+            minutes: u32::try_from(self.break_minutes).unwrap_or(0),
+            applies_after_minutes: u32::try_from(self.break_after_minutes).unwrap_or(0),
+        }
+    }
+
     /// The school's signal overrides as the domain decides about them.
     pub fn overrides(&self) -> SignalOverrides {
         SignalOverrides {
@@ -71,6 +83,9 @@ impl Site {
             missing_start_after: self.missing_start_after,
             missing_stop_after_minutes: self
                 .missing_stop_after_minutes
+                .and_then(|m| u32::try_from(m).ok()),
+            difference_margin_minutes: self
+                .difference_margin_minutes
                 .and_then(|m| u32::try_from(m).ok()),
         }
     }
@@ -107,6 +122,8 @@ struct SiteRow {
     missing_start_after: Option<NaiveTime>,
     missing_start_off: bool,
     missing_stop_after_minutes: Option<i32>,
+    difference_margin_minutes: Option<i32>,
+    follow_up_period: Option<String>,
 }
 
 impl SiteRow {
@@ -132,13 +149,19 @@ impl SiteRow {
             missing_start_after: self.missing_start_after,
             missing_start_off: self.missing_start_off,
             missing_stop_after_minutes: self.missing_stop_after_minutes,
+            difference_margin_minutes: self.difference_margin_minutes,
+            follow_up_period: self
+                .follow_up_period
+                .map(|p| p.parse::<FollowUpPeriod>())
+                .transpose()
+                .map_err(|_| RepoError::InvalidValue("follow_up_period"))?,
         })
     }
 }
 
 macro_rules! site_columns {
     () => {
-        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre, missing_start_after, missing_start_off, missing_stop_after_minutes"
+        "id, name, address_enc, lat, lng, radius_m, break_minutes, break_after_minutes, zone_policy, active, created_at, cost_centre, missing_start_after, missing_start_off, missing_stop_after_minutes, difference_margin_minutes, follow_up_period"
     };
 }
 
@@ -257,22 +280,92 @@ pub async fn list_sites(pool: &PgPool, keys: &DataKeys, active_only: bool) -> Re
     .collect()
 }
 
+/// The follow-up period of every active school, by id: its own, or `None` for "as the
+/// organisation". A plain read: no address is decrypted.
+pub async fn follow_up_periods(pool: &PgPool) -> Result<HashMap<Uuid, Option<FollowUpPeriod>>> {
+    let rows: Vec<(Uuid, Option<String>)> =
+        sqlx::query_as("SELECT id, follow_up_period FROM site WHERE active")
+            .fetch_all(pool)
+            .await?;
+    rows.into_iter()
+        .map(|(id, period)| {
+            let period = period
+                .map(|p| p.parse::<FollowUpPeriod>())
+                .transpose()
+                .map_err(|_| RepoError::InvalidValue("follow_up_period"))?;
+            Ok((id, period))
+        })
+        .collect()
+}
+
 /// The signal overrides of every school, by id. A plain read: no address is decrypted.
 pub async fn signal_overrides(pool: &PgPool) -> Result<HashMap<Uuid, SignalOverrides>> {
-    let rows: Vec<(Uuid, Option<NaiveTime>, bool, Option<i32>)> = sqlx::query_as(
-        "SELECT id, missing_start_after, missing_start_off, missing_stop_after_minutes FROM site",
+    #[derive(sqlx::FromRow)]
+    struct OverrideRow {
+        id: Uuid,
+        missing_start_after: Option<NaiveTime>,
+        missing_start_off: bool,
+        missing_stop_after_minutes: Option<i32>,
+        difference_margin_minutes: Option<i32>,
+    }
+    let rows: Vec<OverrideRow> = sqlx::query_as(
+        "SELECT id, missing_start_after, missing_start_off, missing_stop_after_minutes, \
+         difference_margin_minutes FROM site",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, start, off, stop)| {
+        .map(|r| {
+            (
+                r.id,
+                SignalOverrides {
+                    missing_start_off: r.missing_start_off,
+                    missing_start_after: r.missing_start_after,
+                    missing_stop_after_minutes: r
+                        .missing_stop_after_minutes
+                        .and_then(|m| u32::try_from(m).ok()),
+                    difference_margin_minutes: r
+                        .difference_margin_minutes
+                        .and_then(|m| u32::try_from(m).ok()),
+                },
+            )
+        })
+        .collect())
+}
+
+/// Sets or clears (`None`: as the organisation) the follow-up period of a school. Fails with
+/// [`RepoError::NotFound`] if the site does not exist. Takes a pool or a transaction.
+pub async fn set_follow_up_period<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    period: Option<FollowUpPeriod>,
+) -> Result<()> {
+    let done = sqlx::query("UPDATE site SET follow_up_period = $2 WHERE id = $1")
+        .bind(id)
+        .bind(period.map(FollowUpPeriod::as_str))
+        .execute(db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(RepoError::NotFound);
+    }
+    Ok(())
+}
+
+/// The break rule of every school, by id. A plain read: no address is decrypted.
+pub async fn break_rules(pool: &PgPool) -> Result<HashMap<Uuid, BreakRule>> {
+    let rows: Vec<(Uuid, i32, i32)> =
+        sqlx::query_as("SELECT id, break_minutes, break_after_minutes FROM site")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, minutes, after)| {
             (
                 id,
-                SignalOverrides {
-                    missing_start_off: off,
-                    missing_start_after: start,
-                    missing_stop_after_minutes: stop.and_then(|m| u32::try_from(m).ok()),
+                BreakRule {
+                    minutes: u32::try_from(minutes).unwrap_or(0),
+                    applies_after_minutes: u32::try_from(after).unwrap_or(0),
                 },
             )
         })
@@ -298,7 +391,7 @@ pub async fn set_signals<'e>(
 ) -> Result<()> {
     let done = sqlx::query(
         "UPDATE site SET missing_start_after = $2, missing_start_off = $3, \
-         missing_stop_after_minutes = $4 WHERE id = $1",
+         missing_stop_after_minutes = $4, difference_margin_minutes = $5 WHERE id = $1",
     )
     .bind(id)
     .bind(overrides.missing_start_after)
@@ -309,6 +402,13 @@ pub async fn set_signals<'e>(
             .map(i32::try_from)
             .transpose()
             .map_err(|_| RepoError::InvalidValue("missing_stop_after_minutes"))?,
+    )
+    .bind(
+        overrides
+            .difference_margin_minutes
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| RepoError::InvalidValue("difference_margin_minutes"))?,
     )
     .execute(db)
     .await?;

@@ -12,6 +12,7 @@ use crate::api::staff::{StaffContext, staff_context, today_signal_count};
 use crate::client::Route;
 use crate::client::employee::use_org_name;
 use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::impersonation::{ImpersonationBanner, ImpersonationCtx};
 use i18n_embed_fl::fl;
 
 const STAFF_CSS: Asset = asset!("/assets/staff.css");
@@ -47,7 +48,7 @@ impl StaffNav {
         match route {
             Route::StaffTodayPage {} => Some(Self::Today),
             Route::StaffPeoplePage { .. } => Some(Self::People),
-            Route::StaffHoursPage {} => Some(Self::Hours),
+            Route::StaffHoursPage { .. } => Some(Self::Hours),
             Route::StaffSettingsPage {} => Some(Self::Settings),
             _ => None,
         }
@@ -74,6 +75,7 @@ pub fn StaffLayout() -> Element {
     let active = StaffNav::of(&use_route::<Route>());
     let items = nav_items();
     let org_name = use_org_name();
+    let impersonation = use_context::<ImpersonationCtx>();
     let initial = org_name
         .chars()
         .next()
@@ -99,6 +101,7 @@ pub fn StaffLayout() -> Element {
     rsx! {
         document::Stylesheet { href: STAFF_CSS }
         div { class: "st-shell",
+            ImpersonationBanner { on_stopped: move |_| context.reload() }
             header { class: "st-appbar",
                 span { class: "st-brand",
                     span { class: "st-brand-mark", aria_hidden: "true", "{initial}" }
@@ -136,6 +139,8 @@ pub fn StaffLayout() -> Element {
                         onclick: move |_| {
                             spawn(async move {
                                 let _ = logout().await;
+                                // Signing out also ends looking along.
+                                impersonation.set(None);
                                 navigator().replace(SIGN_IN);
                             });
                         },

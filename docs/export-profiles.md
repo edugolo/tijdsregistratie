@@ -38,10 +38,10 @@ problems are listed together.
 | `skip_zero` | bool | `false` | Drop rows whose `amount` is zero. |
 
 **Granularity.** `per_day`: rows with the same person, date, kind (and site, only when a `site_code`
-column exists) are merged: minutes are summed, start is the earliest, stop the latest. Upstream should
+column exists; and group, only when a group column exists) are merged: minutes are summed, start is the earliest, stop the latest. Upstream should
 therefore give contract minutes on one row per day only. `per_period`: after the per-day merge and
-rounding, minutes are summed per person and kind; `date`, `start`, `stop`, `site_code` and
-`source_mode` are not available (use `period_from` / `period_to`).
+rounding, minutes are summed per person and kind; `date`, `start`, `stop`, `site_code`,
+`group_name`, `group_cost_centre` and `source_mode` are not available (use `period_from` / `period_to`).
 
 ### Code mapping
 
@@ -72,6 +72,8 @@ format = "%d/%m/%Y"
 | `person_name` | name | none |
 | `contract_type` | code of the person's contract type (Instellingen > Contracttypes), empty if none | none |
 | `site_code` | site (cost centre), empty if none | none |
+| `group_name` | name of the group the site belongs to (Instellingen > Vestigingen > Groepen), empty if none | none |
+| `group_cost_centre` | cost centre of that group, empty if none | none |
 | `date` | day | strftime, default `%Y-%m-%d` |
 | `start`, `stop` | clock times, empty if missing | strftime, default `%H:%M` |
 | `break`, `worked`, `contract` | durations | duration, default `hours_decimal` |
@@ -148,9 +150,29 @@ stay empty (`header = ""` gives an empty header cell). The knobs: `format` (CSV 
 (`hours_decimal(n)`), column order and headers, `[codes]` for presence and absence codes, `rounding`
 and `skip_zero`.
 
+## Via the API
+
+A key with the scope `export-profiles:write` (not restricted to sites) can create and replace
+custom profiles; `export:read` lists them. The TOML travels as a JSON string:
+
+```sh
+curl -X POST https://tijd.example.org/api/v1/export-profiles \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg toml "$(cat my-profile.toml)" '{name: "My payroll", toml: $toml}')"
+# 201 { "key": "<uuid>", "name": "My payroll", "format": "csv", ... }
+
+curl -X PUT https://tijd.example.org/api/v1/export-profiles/<uuid> \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg toml "$(cat my-profile.toml)" '{name: "My payroll", toml: $toml}')"
+```
+
+An invalid profile gives `400` with `problems` (`code`, `message` and the values involved). See
+`docs/api.md`.
+
 ## Custom profiles and batches in the app
 
-Admins can copy a shipped profile, edit its TOML (validated with the same rules before saving, all
+Admins can start a new profile, load its TOML from a `.toml` file (up to 64 KiB, UTF-8; the name is
+taken from the file when left empty) or copy a shipped profile, and edit the TOML (validated with the same rules before saving, all
 problems listed) and deactivate it; HR and admins use profiles for exports. Custom profiles live in
 the `export_profile` table; deactivating one keeps its history. Every export is recorded as a batch
 (profile, period, sites, time basis, row count, SHA-256, who or which API key) without the file or

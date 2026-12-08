@@ -4,16 +4,25 @@ pub mod api_v1;
 pub mod auth;
 pub mod clock;
 pub mod config;
+pub mod days_off;
+pub mod email_settings;
 pub mod export;
+pub mod follow_up;
+pub mod forgot_stop;
 pub mod geocode;
 pub mod hours;
+pub mod impersonation;
 pub mod location_purge;
+pub mod mail;
 pub mod messages;
 pub mod passkey;
+pub mod push;
 pub mod session;
 pub mod setup;
 pub mod signals;
+pub mod site_groups;
 pub mod staff;
+pub mod staff_notices;
 pub mod state;
 pub mod theme;
 
@@ -100,17 +109,24 @@ pub fn serve(app: fn() -> dioxus::prelude::Element) -> ! {
 fn key_permission_warnings(config: &config::AppConfig) -> Vec<String> {
     #[cfg(unix)]
     {
-        [
+        let mut files = vec![
             ("DATA_KEY_FILE", &config.data_key_file),
             ("BLIND_INDEX_KEY_FILE", &config.blind_index_key_file),
-        ]
-        .into_iter()
-        .filter_map(|(name, path)| {
-            crypto::check_permissions(path)
-                .err()
-                .map(|w| format!("{name}: {w}"))
-        })
-        .collect()
+        ];
+        files.extend(
+            config
+                .vapid
+                .as_ref()
+                .map(|v| ("VAPID_KEY_FILE", &v.key_file)),
+        );
+        files
+            .into_iter()
+            .filter_map(|(name, path)| {
+                crypto::check_permissions(path)
+                    .err()
+                    .map(|w| format!("{name}: {w}"))
+            })
+            .collect()
     }
     #[cfg(not(unix))]
     {
@@ -151,6 +167,8 @@ pub async fn build_router(app: fn() -> dioxus::prelude::Element) -> anyhow::Resu
     let session_layer = session::layer(pool.clone(), &config).await?;
     let guard = auth::http::HttpGuard::new(&config).with_audit(pool.clone());
     let state = AppState::new(pool, config, keys, blind)?;
+    forgot_stop::spawn(&state);
+    staff_notices::spawn(&state);
     let router = dioxus::server::router(app)
         .route("/theme.css", axum::routing::get(theme::theme_css))
         .merge(api_v1::router(state.clone()))

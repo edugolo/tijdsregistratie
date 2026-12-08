@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::day::{Event, EventKind};
+use crate::day::{BreakRule, Event, EventKind, summarize_day};
 
 /// A correction row. `target` is the id of the raw event or of an earlier addition it replaces or
 /// voids; `None` adds a missing event (the addition's own `id` then identifies it).
@@ -137,6 +138,75 @@ pub fn correction_history(
 pub fn deviation_minutes(worked: u32, contract: u32) -> i32 {
     let diff = i64::from(worked) - i64::from(contract);
     i32::try_from(diff).unwrap_or(if diff < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// The difference of one day within the organisation's tolerance: a day with contract time whose
+/// deviation is at most `margin_minutes` away from the contract counts as on time (0); a larger
+/// deviation counts in full, not reduced by the margin. A day without contract time is unaffected.
+/// Only the difference is margined: worked minutes and registered times never change.
+pub fn margined_deviation(worked: u32, contract: u32, margin_minutes: u32) -> i32 {
+    let diff = deviation_minutes(worked, contract);
+    if contract > 0 && diff.unsigned_abs() <= margin_minutes {
+        0
+    } else {
+        diff
+    }
+}
+
+/// A stop that lies outside the margin around the day's contract time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopDeviation {
+    /// The day was stopped this many minutes short of the contract.
+    Early(u32),
+    /// The day was stopped this many minutes over the contract.
+    Late(u32),
+}
+
+impl StopDeviation {
+    /// The deviation of a day difference (already margined); `None` for zero.
+    pub fn from_difference(difference: i32) -> Option<Self> {
+        match difference {
+            0 => None,
+            d if d < 0 => Some(Self::Early(d.unsigned_abs())),
+            d => Some(Self::Late(d.unsigned_abs())),
+        }
+    }
+
+    pub fn minutes(self) -> u32 {
+        match self {
+            Self::Early(m) | Self::Late(m) => m,
+        }
+    }
+}
+
+/// Whether the last of `events` (a day's effective events) is a stop that leaves the day outside
+/// the margin around `contract_minutes`: worked time so far, breaks deducted by `rule`, against
+/// the contract. `None` without contract time, when the day is still open, and when the
+/// difference is within the margin (exactly at the margin is within).
+pub fn stop_deviation(
+    events: &[Event],
+    rule: &BreakRule,
+    contract_minutes: u32,
+    margin_minutes: u32,
+) -> Option<StopDeviation> {
+    if contract_minutes == 0 {
+        return None;
+    }
+    let last = events
+        .iter()
+        .max_by_key(|e| (e.at, e.kind == EventKind::Stop))?;
+    if last.kind != EventKind::Stop {
+        return None;
+    }
+    let summary = summarize_day(events, rule, last.at, false);
+    if summary.open {
+        return None;
+    }
+    StopDeviation::from_difference(margined_deviation(
+        summary.net_minutes,
+        contract_minutes,
+        margin_minutes,
+    ))
 }
 
 /// Contract minutes of `date`; `schedule` is Monday first.
@@ -481,6 +551,23 @@ mod tests {
     }
 
     #[test]
+    fn the_margin_zeroes_a_small_difference_and_never_reduces_a_large_one() {
+        // Margin 0 changes nothing.
+        assert_eq!(margined_deviation(479, 480, 0), -1);
+        assert_eq!(margined_deviation(480, 480, 0), 0);
+        // Within the margin, either side, and exactly at it.
+        assert_eq!(margined_deviation(479, 480, 5), 0);
+        assert_eq!(margined_deviation(485, 480, 5), 0);
+        assert_eq!(margined_deviation(475, 480, 5), 0);
+        // One over the margin: the full difference.
+        assert_eq!(margined_deviation(474, 480, 5), -6);
+        assert_eq!(margined_deviation(486, 480, 5), 6);
+        // No contract: unaffected.
+        assert_eq!(margined_deviation(3, 0, 5), 3);
+        assert_eq!(margined_deviation(0, 0, 5), 0);
+    }
+
+    #[test]
     fn deviation_is_signed() {
         assert_eq!(deviation_minutes(480, 456), 24);
         assert_eq!(deviation_minutes(400, 456), -56);
@@ -500,5 +587,105 @@ mod tests {
         );
         let sunday = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
         assert_eq!(contract_minutes_on(&schedule, sunday), 0);
+    }
+
+    fn day_events(start_h: u32, start_m: u32, stop_h: u32, stop_m: u32) -> Vec<Event> {
+        vec![
+            Event {
+                kind: EventKind::Start,
+                at: t(start_h, start_m),
+            },
+            Event {
+                kind: EventKind::Stop,
+                at: t(stop_h, stop_m),
+            },
+        ]
+    }
+
+    const NO_BREAK: BreakRule = BreakRule {
+        minutes: 0,
+        applies_after_minutes: 0,
+    };
+
+    #[test]
+    fn a_stop_outside_the_margin_is_early_or_late() {
+        // 8 hours contract, worked 7 h 35 and 8 h 40.
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 15, 35), &NO_BREAK, 480, 5),
+            Some(StopDeviation::Early(25))
+        );
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 16, 40), &NO_BREAK, 480, 5),
+            Some(StopDeviation::Late(40))
+        );
+    }
+
+    #[test]
+    fn exactly_at_the_margin_is_no_signal_and_one_over_is() {
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 15, 55), &NO_BREAK, 480, 5),
+            None
+        );
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 16, 5), &NO_BREAK, 480, 5),
+            None
+        );
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 15, 54), &NO_BREAK, 480, 5),
+            Some(StopDeviation::Early(6))
+        );
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 16, 6), &NO_BREAK, 480, 5),
+            Some(StopDeviation::Late(6))
+        );
+        // Without a margin any minute counts.
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 15, 59), &NO_BREAK, 480, 0),
+            Some(StopDeviation::Early(1))
+        );
+    }
+
+    #[test]
+    fn no_contract_or_an_open_day_gives_no_signal() {
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 12, 0), &NO_BREAK, 0, 0),
+            None
+        );
+        let open = [Event {
+            kind: EventKind::Start,
+            at: t(8, 0),
+        }];
+        assert_eq!(stop_deviation(&open, &NO_BREAK, 480, 0), None);
+        assert_eq!(stop_deviation(&[], &NO_BREAK, 480, 0), None);
+    }
+
+    #[test]
+    fn breaks_are_deducted_before_comparing() {
+        let rule = BreakRule {
+            minutes: 30,
+            applies_after_minutes: 360,
+        };
+        // 08:00-16:30 is 8 h 30 gross, 8 h net: on contract.
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 16, 30), &rule, 480, 0),
+            None
+        );
+        assert_eq!(
+            stop_deviation(&day_events(8, 0, 16, 0), &rule, 480, 0),
+            Some(StopDeviation::Early(30))
+        );
+    }
+
+    #[test]
+    fn a_deviation_knows_its_minutes() {
+        assert_eq!(StopDeviation::from_difference(0), None);
+        assert_eq!(
+            StopDeviation::from_difference(-7).map(StopDeviation::minutes),
+            Some(7)
+        );
+        assert_eq!(
+            StopDeviation::from_difference(9),
+            Some(StopDeviation::Late(9))
+        );
     }
 }

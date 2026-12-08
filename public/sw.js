@@ -1,5 +1,5 @@
 /* Tijdsregistratie service worker. Bump CACHE_VERSION to invalidate all caches. */
-const CACHE_VERSION = "v3";
+const CACHE_VERSION = "v5";
 const CACHE = `tijdsregistratie-${CACHE_VERSION}`;
 const SHELL = [
   "/",
@@ -114,4 +114,46 @@ self.addEventListener("fetch", (event) => {
   } else if (isStaticAsset(url)) {
     event.respondWith(networkFirstAsset(request));
   }
+});
+
+// Web Push: the server sends {title, body, url, tag} (encrypted by the push service protocol). A
+// notification is shown for every push, as the browser requires of a "userVisibleOnly" subscription.
+self.addEventListener("push", (event) => {
+  let notice = {};
+  try {
+    notice = event.data ? event.data.json() : {};
+  } catch (err) {
+    notice = {};
+  }
+  const title = typeof notice.title === "string" && notice.title ? notice.title : "Tijdsregistratie";
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body: typeof notice.body === "string" ? notice.body : "",
+      tag: typeof notice.tag === "string" ? notice.tag : undefined,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+      data: { url: typeof notice.url === "string" ? notice.url : "/" },
+    }),
+  );
+});
+
+// A tap opens the app: an open window is focused and taken to the url, otherwise a new one opens. Only paths of this
+// app are followed, whatever the payload says.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const requested = event.notification.data && event.notification.data.url;
+  const target = new URL(typeof requested === "string" ? requested : "/", self.location.origin);
+  const url = target.origin === self.location.origin ? target.href : self.location.origin + "/";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
+      for (const client of windows) {
+        if (new URL(client.url).origin === self.location.origin && "focus" in client) {
+          return client
+            .focus()
+            .then((focused) => (focused && "navigate" in focused ? focused.navigate(url) : focused));
+        }
+      }
+      return self.clients.openWindow(url);
+    }),
+  );
 });

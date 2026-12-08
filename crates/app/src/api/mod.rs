@@ -3,12 +3,17 @@
 
 pub mod auth;
 pub mod clock;
+pub mod days_off;
+pub mod email;
 pub mod export;
+pub mod follow_up;
 pub mod geocode;
 pub mod hours;
+pub mod impersonation;
 pub mod integrations;
 pub mod messages;
 pub mod my_hours;
+pub mod push;
 pub mod setup;
 pub mod staff;
 

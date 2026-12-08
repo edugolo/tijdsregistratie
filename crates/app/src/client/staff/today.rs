@@ -4,12 +4,15 @@ use dioxus::prelude::*;
 use uuid::Uuid;
 
 use super::free_text::{FreeText, note_label};
+use super::hours_fmt::stop_chip;
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::map::started_at;
 use super::timing::today_label;
-use crate::api::staff::{TodayOverviewDto, TodayRowDto, TodayStatusDto, today_overview};
+use crate::api::staff::{
+    TodayOverviewDto, TodayRowDto, TodayStatusDto, today_overview, today_overview_group,
+};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -23,6 +26,11 @@ fn status_chip(status: &TodayStatusDto) -> (&'static str, IconKind, String) {
             "st-chip-neutral",
             IconKind::Circle,
             fl!(LANGUAGE_LOADER, "chip-not-started"),
+        ),
+        TodayStatusDto::DayOff => (
+            "st-chip-neutral",
+            IconKind::Circle,
+            fl!(LANGUAGE_LOADER, "chip-day-off"),
         ),
         TodayStatusDto::Started(time) => (
             "st-chip-ok",
@@ -56,12 +64,58 @@ fn status_chip(status: &TodayStatusDto) -> (&'static str, IconKind, String) {
     }
 }
 
+/// What the school filter is set to: everything in scope, one school or a group of schools.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SiteFilter {
+    #[default]
+    All,
+    Site(Uuid),
+    Group(Uuid),
+}
+
+impl SiteFilter {
+    const SITE: &'static str = "site:";
+    const GROUP: &'static str = "group:";
+
+    /// The `value` of the option in the select.
+    fn value(self) -> String {
+        match self {
+            Self::All => String::new(),
+            Self::Site(id) => format!("{}{id}", Self::SITE),
+            Self::Group(id) => format!("{}{id}", Self::GROUP),
+        }
+    }
+
+    /// The filter of a select value; anything unknown means everything.
+    fn parse(value: &str) -> Self {
+        let id = |prefix: &str| {
+            value
+                .strip_prefix(prefix)
+                .and_then(|v| Uuid::parse_str(v).ok())
+        };
+        match (id(Self::SITE), id(Self::GROUP)) {
+            (Some(id), _) => Self::Site(id),
+            (None, Some(id)) => Self::Group(id),
+            (None, None) => Self::All,
+        }
+    }
+}
+
 /// `/beheer`: today's overview for one school or all schools in scope.
 #[component]
 pub fn StaffTodayPage() -> Element {
     let ctx = use_staff_context();
-    let mut selected = use_signal(|| None::<Uuid>);
-    let overview = use_loaded(move || today_overview(selected()));
+    let mut selected = use_signal(SiteFilter::default);
+    let overview = use_loaded(move || {
+        let filter = selected();
+        async move {
+            match filter {
+                SiteFilter::All => today_overview(None).await,
+                SiteFilter::Site(id) => today_overview(Some(id)).await,
+                SiteFilter::Group(id) => today_overview_group(id).await,
+            }
+        }
+    });
     let mut date = use_signal(String::new);
     use_effect(move || date.set(today_label()));
     rsx! {
@@ -76,14 +130,26 @@ pub fn StaffTodayPage() -> Element {
                         span { class: "st-visually-hidden", {fl!(LANGUAGE_LOADER, "today-site")} }
                         select {
                             class: "st-input",
-                            onchange: move |e| selected.set(Uuid::parse_str(&e.value()).ok()),
-                            option { value: "", selected: selected().is_none(), {fl!(LANGUAGE_LOADER, "today-all-sites")} }
+                            onchange: move |e| selected.set(SiteFilter::parse(&e.value())),
+                            option { value: "", selected: selected() == SiteFilter::All, {fl!(LANGUAGE_LOADER, "today-all-sites")} }
                             for site in ctx.sites.iter() {
                                 option {
                                     key: "{site.id}",
-                                    value: "{site.id}",
-                                    selected: selected() == Some(site.id),
+                                    value: SiteFilter::Site(site.id).value(),
+                                    selected: selected() == SiteFilter::Site(site.id),
                                     "{site.name}"
+                                }
+                            }
+                            if !ctx.groups.is_empty() {
+                                optgroup { label: fl!(LANGUAGE_LOADER, "group-filter-label"),
+                                    for group in ctx.groups.iter() {
+                                        option {
+                                            key: "{group.id}",
+                                            value: SiteFilter::Group(group.id).value(),
+                                            selected: selected() == SiteFilter::Group(group.id),
+                                            "{group.name}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -167,7 +233,10 @@ fn Stat(value: u32, label: String, tone: &'static str) -> Element {
 
 #[component]
 fn TodayRow(row: TodayRowDto, attention: bool) -> Element {
-    let (class, icon, mut label) = status_chip(&row.today);
+    let (class, icon, mut label) = match row.stop_deviation {
+        Some(deviation) => stop_chip(deviation),
+        None => status_chip(&row.today),
+    };
     let since = started_at(&row.today).map(|time| fl!(LANGUAGE_LOADER, "today-since", time = time));
     if since.is_some() {
         // The time is already in "sinds 07:42" below the name.
@@ -204,10 +273,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_filter_round_trips_through_the_select_value() {
+        let id = Uuid::from_u128(7);
+        for filter in [SiteFilter::All, SiteFilter::Site(id), SiteFilter::Group(id)] {
+            assert_eq!(SiteFilter::parse(&filter.value()), filter);
+        }
+        assert_eq!(SiteFilter::parse("site:nonsense"), SiteFilter::All);
+        assert_eq!(SiteFilter::parse("x"), SiteFilter::All);
+        assert_ne!(SiteFilter::Site(id).value(), SiteFilter::Group(id).value());
+    }
+
+    #[test]
     fn chips_carry_text_and_a_tone() {
         let (class, _, label) = status_chip(&TodayStatusDto::OutOfZone("07:58".into()));
         assert_eq!(class, "st-chip-warn");
-        assert_eq!(label, "Niet op school om 07:58");
+        assert_eq!(label, "Niet op de vestiging om 07:58");
         let (class, _, label) = status_chip(&TodayStatusDto::MissingStop {
             since: "ma 17:02".into(),
         });
@@ -216,6 +296,9 @@ mod tests {
         let (class, _, label) = status_chip(&TodayStatusDto::NotStarted);
         assert_eq!(class, "st-chip-neutral");
         assert_eq!(label, "Nog niet gestart");
+        let (class, _, label) = status_chip(&TodayStatusDto::DayOff);
+        assert_eq!(class, "st-chip-neutral");
+        assert_eq!(label, "Vrije dag");
         let (class, _, label) = status_chip(&TodayStatusDto::MissingStart {
             since: "10:00".into(),
         });

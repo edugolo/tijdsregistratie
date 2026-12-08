@@ -21,6 +21,25 @@ pub fn day_label(date: NaiveDate) -> String {
     format!("{weekday} {} {month}", date.day())
 }
 
+/// The full month name of `date`, `november`.
+pub fn month_name(date: NaiveDate) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "januari",
+        "februari",
+        "maart",
+        "april",
+        "mei",
+        "juni",
+        "juli",
+        "augustus",
+        "september",
+        "oktober",
+        "november",
+        "december",
+    ];
+    MONTHS[date.month0() as usize]
+}
+
 /// `7 u 18`.
 pub fn format_duration(minutes: u32) -> String {
     format!("{} u {:02}", minutes / 60, minutes % 60)
@@ -65,6 +84,13 @@ mod tests {
         assert_eq!(day_label(d(2026, 11, 24)), "di 24 nov");
         assert_eq!(day_label(d(2026, 3, 1)), "zo 1 mrt");
         assert_eq!(day_label(d(2026, 5, 4)), "ma 4 mei");
+    }
+
+    #[test]
+    fn months_are_named_in_full() {
+        assert_eq!(month_name(d(2026, 11, 1)), "november");
+        assert_eq!(month_name(d(2027, 1, 31)), "januari");
+        assert_eq!(month_name(d(2026, 3, 15)), "maart");
     }
 
     #[test]

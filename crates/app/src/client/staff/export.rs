@@ -10,19 +10,21 @@ use uuid::Uuid;
 use super::download::save_file;
 use super::export_fmt::{
     DownloadHint, PreviewState, ProblemView, Refusal, basis_choice, blocked_problems,
-    download_gate, export_range_valid, problem_views, refusal, safe_filename, short_checksum,
+    download_gate, export_range_valid, history_profile_name, problem_views, profile_name, refusal,
+    safe_filename, short_checksum,
 };
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
+use super::free_text::FreeText;
 use super::hours_fmt::{Preset, parse_date, preset_range};
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
-use super::map::toggle_site;
+use super::map::{group_selected, toggle_group, toggle_site};
 use super::timing::{date_label, time_label, today_date};
 use crate::api::export::{
-    ExportBatchDto, ExportPreviewDto, ExportProblemsDto, export_file, export_history,
-    export_preview, export_profiles, export_verify,
+    ExportBatchDto, ExportPreviewDto, ExportProblemsDto, SupersededDto, export_file,
+    export_history, export_preview, export_profiles, export_verify,
 };
 use crate::client::Route;
 use crate::client::fmt::day_label;
@@ -265,7 +267,7 @@ pub fn ExportTab(
                                     key: "{option.key}",
                                     value: "{option.key}",
                                     selected: chosen.as_deref() == Some(option.key.as_str()),
-                                    "{option.name}"
+                                    {profile_name(option)}
                                 }
                             }
                         }
@@ -336,6 +338,20 @@ pub fn ExportTab(
                                         move |_| {
                                             let on = !sites.read().contains(&id);
                                             let next = toggle_site(&sites.read(), id, on);
+                                            sites.set(next);
+                                        }
+                                    },
+                                }
+                            }
+                            for group in ctx.groups.iter() {
+                                Chip {
+                                    key: "{group.id}",
+                                    label: fl!(LANGUAGE_LOADER, "group-filter-entry", name = group.name.as_str()),
+                                    active: group_selected(&sites.read(), &group.site_ids),
+                                    on_click: {
+                                        let members = group.site_ids.clone();
+                                        move |_| {
+                                            let next = toggle_group(&sites.read(), &members);
                                             sites.set(next);
                                         }
                                     },
@@ -579,6 +595,27 @@ fn Problems(
     }
 }
 
+/// "Heropend door ... op ... om ...:", the text in front of the reason of a superseded export.
+fn superseded_label(sup: &SupersededDto) -> String {
+    let date = date_label(sup.at_ms);
+    let time = time_label(sup.at_ms);
+    match &sup.by_name {
+        Some(name) => fl!(
+            LANGUAGE_LOADER,
+            "export-history-superseded-by",
+            name = name.as_str(),
+            date = date,
+            time = time
+        ),
+        None => fl!(
+            LANGUAGE_LOADER,
+            "export-history-superseded-anon",
+            date = date,
+            time = time
+        ),
+    }
+}
+
 #[component]
 fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element {
     let mut verified = use_signal(HashMap::<Uuid, bool>::new);
@@ -625,9 +662,29 @@ fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element
                                                         date = date_label(batch.created_at_ms),
                                                         time = time_label(batch.created_at_ms)
                                                     )}
+                                                    if let Some(sup) = batch.superseded.clone() {
+                                                        div { class: "st-sub st-superseded",
+                                                            span { class: "st-chip st-chip-warn",
+                                                                Icon { kind: IconKind::Alert, size: 14 }
+                                                                {fl!(LANGUAGE_LOADER, "export-history-superseded")}
+                                                            }
+                                                            match sup.reason.clone() {
+                                                                Some(reason) => rsx! {
+                                                                    FreeText {
+                                                                        class: "st-reason",
+                                                                        label: Some(superseded_label(&sup)),
+                                                                        text: reason,
+                                                                    }
+                                                                },
+                                                                None => rsx! {
+                                                                    span { class: "st-reason", {superseded_label(&sup).trim_end_matches(':').to_string()} }
+                                                                },
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 td { "data-label": fl!(LANGUAGE_LOADER, "export-history-col-profile"),
-                                                    {batch.profile_name.clone().unwrap_or_else(|| fl!(LANGUAGE_LOADER, "export-history-profile-gone"))}
+                                                    {history_profile_name(&batch.profile_key, batch.profile_name.as_deref()).unwrap_or_else(|| fl!(LANGUAGE_LOADER, "export-history-profile-gone"))}
                                                 }
                                                 td { "data-label": fl!(LANGUAGE_LOADER, "export-history-col-period"),
                                                     {fl!(

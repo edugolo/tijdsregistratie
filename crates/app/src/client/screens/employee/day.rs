@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
-use domain::{FREE_TEXT_MAX_CHARS, FreeTextError, check_free_text};
+use domain::{FREE_TEXT_MAX_CHARS, FreeTextError, StopDeviation, check_free_text};
 use uuid::Uuid;
 
 use super::MyHoursLink;
@@ -12,6 +12,7 @@ use crate::client::components::{
 };
 use crate::client::employee::InstallHint;
 use crate::client::i18n::{LANGUAGE_LOADER, break_rule_note, format_duration};
+use crate::client::impersonation::use_view_only;
 use i18n_embed_fl::fl;
 
 /// An unread message on a day screen. `at` is "Els, di 10 mrt om 08:00" in the organisation
@@ -129,7 +130,8 @@ fn Feedback(notice: Option<String>, failed: bool, on_retry: EventHandler<()>) ->
     }
 }
 
-/// E4: greeting, site chip, START, optional install hint, then the unread messages.
+/// E4: greeting, site chip, START, optional install hint, the notifications card, then the unread
+/// messages.
 #[component]
 pub fn Home(
     org_name: String,
@@ -142,8 +144,13 @@ pub fn Home(
     #[props(default)] install_hint: Option<InstallHint>,
     #[props(default)] on_install: EventHandler<()>,
     #[props(default)] on_install_later: EventHandler<()>,
+    /// The "Meldingen" card, when this browser can offer notifications.
+    #[props(default)]
+    notifications: Option<Element>,
     on_start: EventHandler<()>,
 ) -> Element {
+    // While an admin looks along, only the looking-along text sits under the button.
+    let view_only = use_view_only();
     rsx! {
         Screen { org_name, person_name: Some(person_name),
             h1 { {fl!(LANGUAGE_LOADER, "home-greeting")} }
@@ -151,10 +158,15 @@ pub fn Home(
                 StatusChip { tone: Tone::Ok, icon: "map-pin", label: site_name }
             }
             MainActionButton { kind: ActionKind::Start, busy, onclick: move |_| on_start.call(()) }
-            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
+            if !view_only {
+                p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
+            }
             Feedback { notice, failed, on_retry: on_start }
             if let Some(hint) = install_hint {
                 InstallHintCard { hint, on_install, on_install_later }
+            }
+            if let Some(notifications) = notifications {
+                {notifications}
             }
             div { class: "spacer" }
             {messages}
@@ -178,6 +190,7 @@ pub fn Working(
     busy: bool,
     on_stop: EventHandler<()>,
 ) -> Element {
+    let view_only = use_view_only();
     let chip = fl!(
         LANGUAGE_LOADER,
         "chip-started-at",
@@ -192,7 +205,9 @@ pub fn Working(
                 b { class: "text-strong", {format_duration(elapsed_minutes)} }
             }
             MainActionButton { kind: ActionKind::Stop, busy, onclick: move |_| on_stop.call(()) }
-            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "working-stop-hint")} }
+            if !view_only {
+                p { class: "text-sub", {fl!(LANGUAGE_LOADER, "working-stop-hint")} }
+            }
             Feedback { notice, failed, on_retry: on_stop }
             div { class: "spacer" }
             {messages}
@@ -213,8 +228,72 @@ pub enum NoteState {
     Failed,
 }
 
+/// The optional free-text field of the warning screens with its save button: a note on the
+/// registration (E6) or the reason of an early or late stop. Nothing typed is not a mistake: the
+/// text is optional and "OK" on the screen always skips it.
+#[component]
+fn NoteField(
+    note: NoteState,
+    label: String,
+    placeholder: String,
+    save_label: String,
+    saved: String,
+    on_note: EventHandler<String>,
+) -> Element {
+    let mut text = use_signal(String::new);
+    let checked = check_free_text(&text.read()).map(|_| ());
+    let can_save = note != NoteState::Saving && checked.is_ok();
+    let hint = checked
+        .err()
+        .filter(|_| !text.read().trim().is_empty())
+        .map(free_text_hint);
+    let invalid = hint.is_some();
+    rsx! {
+        if note == NoteState::Saved {
+            NoticeCard { icon: "check", {saved} }
+        } else {
+            div { class: "note-field",
+                label { r#for: "clock-note", {label} }
+                textarea {
+                    id: "clock-note",
+                    class: "note-input",
+                    rows: "2",
+                    maxlength: "{FREE_TEXT_MAX_CHARS}",
+                    placeholder,
+                    disabled: note == NoteState::Saving,
+                    value: "{text}",
+                    aria_invalid: invalid,
+                    aria_describedby: invalid.then_some("clock-note-hint"),
+                    oninput: move |e| text.set(e.value()),
+                }
+                if let Some(hint) = hint {
+                    p { id: "clock-note-hint", class: "text-sub text-small", role: "status", {hint} }
+                }
+            }
+            if note == NoteState::Failed {
+                NoticeCard { icon: "alert-triangle", {fl!(LANGUAGE_LOADER, "clock-note-failed")} }
+            }
+            SecondaryButton {
+                label: save_label,
+                disabled: !can_save,
+                onclick: move |_| on_note.call(text.read().trim().to_string()),
+            }
+        }
+    }
+}
+
+/// "25 min vroeger dan je contract" for a stop outside the margin.
+fn deviation_line(deviation: StopDeviation) -> String {
+    let duration = format_duration(deviation.minutes());
+    match deviation {
+        StopDeviation::Early(_) => fl!(LANGUAGE_LOADER, "stop-dev-early-line", duration = duration),
+        StopDeviation::Late(_) => fl!(LANGUAGE_LOADER, "stop-dev-late-line", duration = duration),
+    }
+}
+
 /// E6: out-of-zone or no-location warning. Never blocks; the registration is kept. With
-/// `on_note`, the employee may add one short explanation; "OK" always skips it.
+/// `on_note`, the employee may add one short explanation; "OK" always skips it. A stop that was
+/// also early or late (`deviation`) says so on the same screen: one explanation covers both.
 #[component]
 pub fn OutOfZone(
     org_name: String,
@@ -222,11 +301,11 @@ pub fn OutOfZone(
     saved_time: String,
     #[props(default)] no_location: bool,
     #[props(default)] stopped: bool,
+    #[props(default)] deviation: Option<StopDeviation>,
     #[props(default)] note: NoteState,
     #[props(default)] on_note: Option<EventHandler<String>>,
     on_ok: EventHandler<()>,
 ) -> Element {
-    let mut text = use_signal(String::new);
     let title = if no_location {
         fl!(LANGUAGE_LOADER, "zone-no-location-title")
     } else {
@@ -241,50 +320,64 @@ pub fn OutOfZone(
     } else {
         fl!(LANGUAGE_LOADER, "zone-saved-at", time = saved_time.as_str())
     };
-    let checked = check_free_text(&text.read()).map(|_| ());
-    let can_save = note != NoteState::Saving && checked.is_ok();
-    // Nothing typed yet is not a mistake: the note is optional.
-    let hint = checked
-        .err()
-        .filter(|_| !text.read().trim().is_empty())
-        .map(free_text_hint);
-    let invalid = hint.is_some();
     rsx! {
         Screen { org_name, person_name: Some(person_name),
             div { class: "icon-tile warn", Icon { name: "alert-triangle", size: 36 } }
             h1 { {title} }
             p { class: "text-sub", {saved} }
+            if let Some(deviation) = deviation {
+                p { class: "text-sub", {deviation_line(deviation)} }
+            }
             p { class: "text-sub", {fl!(LANGUAGE_LOADER, "zone-manager")} }
             if let Some(on_note) = on_note {
-                if note == NoteState::Saved {
-                    NoticeCard { icon: "check", {fl!(LANGUAGE_LOADER, "clock-note-saved")} }
-                } else {
-                    div { class: "note-field",
-                        label { r#for: "clock-note", {fl!(LANGUAGE_LOADER, "clock-note-label")} }
-                        textarea {
-                            id: "clock-note",
-                            class: "note-input",
-                            rows: "2",
-                            maxlength: "{FREE_TEXT_MAX_CHARS}",
-                            placeholder: fl!(LANGUAGE_LOADER, "clock-note-placeholder"),
-                            disabled: note == NoteState::Saving,
-                            value: "{text}",
-                            aria_invalid: invalid,
-                            aria_describedby: invalid.then_some("clock-note-hint"),
-                            oninput: move |e| text.set(e.value()),
-                        }
-                        if let Some(hint) = hint {
-                            p { id: "clock-note-hint", class: "text-sub text-small", role: "status", {hint} }
-                        }
-                    }
-                    if note == NoteState::Failed {
-                        NoticeCard { icon: "alert-triangle", {fl!(LANGUAGE_LOADER, "clock-note-failed")} }
-                    }
-                    SecondaryButton {
-                        label: fl!(LANGUAGE_LOADER, "clock-note-save"),
-                        disabled: !can_save,
-                        onclick: move |_| on_note.call(text.read().trim().to_string()),
-                    }
+                NoteField {
+                    note,
+                    label: fl!(LANGUAGE_LOADER, "clock-note-label"),
+                    placeholder: fl!(LANGUAGE_LOADER, "clock-note-placeholder"),
+                    save_label: fl!(LANGUAGE_LOADER, "clock-note-save"),
+                    saved: fl!(LANGUAGE_LOADER, "clock-note-saved"),
+                    on_note,
+                }
+            }
+            div { class: "spacer" }
+            div { class: "actions",
+                PrimaryButton { label: fl!(LANGUAGE_LOADER, "action-ok"), onclick: move |_| on_ok.call(()) }
+            }
+        }
+    }
+}
+
+/// E6 variant: a stop in the zone that was early or late against the contract. The stop is kept;
+/// the employee may say why, "OK" skips it.
+#[component]
+pub fn EarlyLateStop(
+    org_name: String,
+    person_name: String,
+    deviation: StopDeviation,
+    #[props(default)] note: NoteState,
+    #[props(default)] on_note: Option<EventHandler<String>>,
+    on_ok: EventHandler<()>,
+) -> Element {
+    let duration = format_duration(deviation.minutes());
+    let title = match deviation {
+        StopDeviation::Early(_) => {
+            fl!(LANGUAGE_LOADER, "stop-dev-early-title", duration = duration)
+        }
+        StopDeviation::Late(_) => fl!(LANGUAGE_LOADER, "stop-dev-late-title", duration = duration),
+    };
+    rsx! {
+        Screen { org_name, person_name: Some(person_name),
+            div { class: "icon-tile warn", Icon { name: "alert-triangle", size: 36 } }
+            h1 { {title} }
+            p { class: "text-sub", {fl!(LANGUAGE_LOADER, "stop-dev-manager")} }
+            if let Some(on_note) = on_note {
+                NoteField {
+                    note,
+                    label: fl!(LANGUAGE_LOADER, "stop-dev-reason-label"),
+                    placeholder: fl!(LANGUAGE_LOADER, "stop-dev-reason-placeholder"),
+                    save_label: fl!(LANGUAGE_LOADER, "stop-dev-reason-save"),
+                    saved: fl!(LANGUAGE_LOADER, "stop-dev-reason-saved"),
+                    on_note,
                 }
             }
             div { class: "spacer" }

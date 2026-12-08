@@ -7,9 +7,10 @@ use uuid::Uuid;
 use super::role::{self, Role};
 use super::role::{ScopeKind, StaffScope, scope_allows_sites, scope_from_roles};
 use super::site::{self, SiteInput, ZonePolicy};
+use super::site_group::{self, DeleteOutcome};
 use super::{audit, person, settings};
 use chrono::NaiveTime;
-use domain::{SignalOverrides, SignalSettings};
+use domain::{FollowUpPeriod, SignalOverrides, SignalSettings};
 
 fn keys() -> (DataKeys, BlindIndexKey) {
     (
@@ -298,6 +299,36 @@ async fn only_employee_and_manager_are_swapped_at_a_site(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_school_may_set_its_own_follow_up_period(pool: PgPool) {
+    let (k, _) = keys();
+    let s = site::create_site(&pool, &k, &site_input("School A"))
+        .await
+        .unwrap();
+    assert_eq!(s.follow_up_period, None);
+    site::set_follow_up_period(&pool, s.id, Some(FollowUpPeriod::TwoWeeks))
+        .await
+        .unwrap();
+    let own = site::get_site(&pool, &k, s.id).await.unwrap().unwrap();
+    assert_eq!(own.follow_up_period, Some(FollowUpPeriod::TwoWeeks));
+    site::set_follow_up_period(&pool, s.id, None).await.unwrap();
+    let cleared = site::get_site(&pool, &k, s.id).await.unwrap().unwrap();
+    assert_eq!(cleared.follow_up_period, None);
+    assert!(matches!(
+        site::set_follow_up_period(&pool, Uuid::new_v4(), None)
+            .await
+            .unwrap_err(),
+        super::RepoError::NotFound
+    ));
+    // The database refuses a value outside the three periods.
+    assert!(
+        sqlx::query("UPDATE site SET follow_up_period = 'daily'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPool) {
     let (k, b) = keys();
     let own_time = NaiveTime::from_hms_opt(9, 15, 0);
@@ -312,6 +343,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
             missing_start_off: false,
             missing_start_after: own_time,
             missing_stop_after_minutes: Some(600),
+            difference_margin_minutes: Some(5),
         },
     )
     .await
@@ -319,6 +351,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
     let own = site::get_site(&pool, &k, plain.id).await.unwrap().unwrap();
     assert_eq!(own.missing_start_after, own_time);
     assert_eq!(own.missing_stop_after_minutes, Some(600));
+    assert_eq!(own.difference_margin_minutes, Some(5));
     assert_eq!(
         site::signal_overrides(&pool).await.unwrap()[&plain.id],
         own.overrides()
@@ -379,6 +412,18 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         .await
         .is_err()
     );
+    assert!(
+        site::set_signals(
+            &pool,
+            plain.id,
+            SignalOverrides {
+                difference_margin_minutes: Some(61),
+                ..SignalOverrides::default()
+            },
+        )
+        .await
+        .is_err()
+    );
     // Clearing both overrides returns to the organisation's values.
     site::set_signals(&pool, plain.id, SignalOverrides::default())
         .await
@@ -417,6 +462,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         &SignalSettings {
             missing_start_after: None,
             missing_stop_after_minutes: 90,
+            difference_margin_minutes: 0,
         },
     )
     .await
@@ -427,6 +473,7 @@ async fn site_signal_overrides_are_stored_and_read_without_decryption(pool: PgPo
         SignalSettings {
             missing_start_after: None,
             missing_stop_after_minutes: 90,
+            difference_margin_minutes: 0,
         }
     );
 }
@@ -652,4 +699,222 @@ fn scope_allows_sites_cases() {
     assert!(!scope_allows_sites(&mgr, &[]));
     assert!(scope_allows_sites(&admin, &[]));
     assert!(scope_allows_sites(&hr, &[]));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn days_off_are_listed_by_range_and_site_and_can_be_deleted(pool: PgPool) {
+    use super::day_off;
+    use chrono::NaiveDate;
+
+    let (k, b) = keys();
+    let by = person::create_person(&pool, &k, &b, "Ada Admin", None)
+        .await
+        .unwrap()
+        .id;
+    let site_a = site::create_site(&pool, &k, &site_input("School A"))
+        .await
+        .unwrap()
+        .id;
+    let site_b = site::create_site(&pool, &k, &site_input("School B"))
+        .await
+        .unwrap()
+        .id;
+    let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+    let all = day_off::create(
+        &pool,
+        None,
+        day(12, 24),
+        NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+        "Kerstvakantie",
+        by,
+    )
+    .await
+    .unwrap();
+    let only_a = day_off::create(
+        &pool,
+        Some(site_a),
+        day(12, 28),
+        day(12, 28),
+        "Studiedag",
+        by,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all.site_id, None);
+
+    let in_week = day_off::between(&pool, day(12, 28), day(12, 30))
+        .await
+        .unwrap();
+    assert_eq!(in_week.len(), 2);
+    let for_b = day_off::for_site(&pool, site_b, day(12, 28), day(12, 28))
+        .await
+        .unwrap();
+    assert_eq!(for_b.iter().map(|r| r.id).collect::<Vec<_>>(), vec![all.id]);
+    let for_a = day_off::for_site(&pool, site_a, day(12, 28), day(12, 28))
+        .await
+        .unwrap();
+    assert_eq!(for_a.len(), 2);
+    assert!(
+        day_off::between(&pool, day(3, 1), day(3, 5))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        day_off::list_since(&pool, day(12, 29)).await.unwrap().len(),
+        1
+    );
+
+    assert!(day_off::delete(&pool, only_a.id).await.unwrap());
+    assert!(!day_off::delete(&pool, only_a.id).await.unwrap());
+    assert_eq!(
+        day_off::list_since(&pool, day(1, 1)).await.unwrap().len(),
+        1
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_database_refuses_a_day_off_that_is_backwards_too_long_or_unnamed(pool: PgPool) {
+    use super::day_off;
+    use chrono::NaiveDate;
+
+    let (k, b) = keys();
+    let by = person::create_person(&pool, &k, &b, "Ada Admin", None)
+        .await
+        .unwrap()
+        .id;
+    let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+    assert!(
+        day_off::create(&pool, None, day(5, 2), day(5, 1), "Achterstevoren", by)
+            .await
+            .is_err()
+    );
+    assert!(
+        day_off::create(&pool, None, day(1, 1), day(1, 1), "x", by)
+            .await
+            .is_err()
+    );
+    assert!(
+        day_off::create(&pool, None, day(1, 1), day(1, 1), &"x".repeat(81), by)
+            .await
+            .is_err()
+    );
+    // A whole year is allowed; one day more is not.
+    assert!(
+        day_off::create(&pool, None, day(1, 1), day(12, 31), "Heel het jaar", by)
+            .await
+            .is_ok()
+    );
+    assert!(
+        day_off::create(
+            &pool,
+            None,
+            day(1, 1),
+            NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+            "Te lang",
+            by
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn site_groups_hold_sites_and_refuse_a_taken_name(pool: PgPool) {
+    let (k, _) = keys();
+    let a = site::create_site(&pool, &k, &site_input("Campus Noord"))
+        .await
+        .unwrap();
+    let b = site::create_site(&pool, &k, &site_input("Campus Zuid"))
+        .await
+        .unwrap();
+    let group = site_group::create(&pool, "Scholengroep Voorbeeld", Some("KP-9"))
+        .await
+        .unwrap();
+    assert_eq!(group.cost_centre.as_deref(), Some("KP-9"));
+    assert!(matches!(
+        site_group::create(&pool, "scholengroep voorbeeld", None).await,
+        Err(super::RepoError::Taken("name"))
+    ));
+
+    site_group::set_site_group(&pool, a.id, Some(group.id))
+        .await
+        .unwrap();
+    site_group::set_site_group(&pool, b.id, Some(group.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        site_group::site_ids(&pool, group.id, true)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    site::update_site(
+        &pool,
+        &k,
+        b.id,
+        &SiteInput {
+            active: false,
+            ..site_input("Campus Zuid")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        site_group::site_ids(&pool, group.id, true).await.unwrap(),
+        vec![a.id]
+    );
+    let by_site = site_group::groups_by_site(&pool).await.unwrap();
+    assert_eq!(by_site[&a.id].name, "Scholengroep Voorbeeld");
+    assert!(
+        site_group::memberships(&pool, false)
+            .await
+            .unwrap()
+            .contains(&(group.id, b.id))
+    );
+    assert!(
+        !site_group::memberships(&pool, true)
+            .await
+            .unwrap()
+            .contains(&(group.id, b.id))
+    );
+
+    let renamed = site_group::update(&pool, group.id, "Scholengroep Noord", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (renamed.name.as_str(), renamed.cost_centre),
+        ("Scholengroep Noord", None)
+    );
+    assert!(matches!(
+        site_group::update(&pool, Uuid::new_v4(), "Iets", None).await,
+        Err(super::RepoError::NotFound)
+    ));
+
+    // Not while it has sites.
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        site_group::delete(&mut conn, group.id).await.unwrap(),
+        DeleteOutcome::NotEmpty
+    );
+    drop(conn);
+    for id in [a.id, b.id] {
+        site_group::set_site_group(&pool, id, None).await.unwrap();
+    }
+    assert!(matches!(
+        site_group::set_site_group(&pool, a.id, Some(Uuid::new_v4())).await,
+        Err(super::RepoError::NotFound)
+    ));
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        site_group::delete(&mut conn, group.id).await.unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert_eq!(
+        site_group::delete(&mut conn, group.id).await.unwrap(),
+        DeleteOutcome::NotFound
+    );
+    drop(conn);
+    assert!(site_group::get(&pool, group.id).await.unwrap().is_none());
 }

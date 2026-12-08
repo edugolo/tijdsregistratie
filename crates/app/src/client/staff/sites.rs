@@ -1,12 +1,14 @@
 //! A1 "Scholen": list of sites and an edit form with plain, client-side validated inputs.
 
 use dioxus::prelude::*;
+use domain::FollowUpPeriod;
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::icons::{Icon, IconKind};
 use super::signals::{
-    INHERIT, OFF, OWN, SchoolSignals, SignalField, StartTimeInput, StopAfterInput, validate_school,
+    FollowUpSelect, INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput,
+    StopAfterInput, validate_school,
 };
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
@@ -20,7 +22,7 @@ const DEFAULT_RADIUS_M: &str = "150";
 const DEFAULT_BREAK_MINUTES: &str = "30";
 const DEFAULT_BREAK_AFTER_MINUTES: &str = "360";
 const MAX_ADDRESS_CHARS: usize = 200;
-const MAX_COST_CENTRE_CHARS: usize = 50;
+pub(super) const MAX_COST_CENTRE_CHARS: usize = 50;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct SiteRow {
@@ -35,11 +37,16 @@ pub struct SiteRow {
     pub active: bool,
     /// Empty when there is none.
     pub cost_centre: String,
+    /// The group the site belongs to; the settings page fills it in from the groups.
+    pub group_id: Option<Uuid>,
     /// The school switches the start signal off.
     pub missing_start_off: bool,
     /// Signal overrides: `missing_start_after` as `HH:MM`; `None` means "as the organisation".
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    pub difference_margin_minutes: Option<u32>,
+    /// The school's own follow-up period; `None` means "as the organisation".
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 /// Validated form output. `id` is `None` for a new site.
@@ -55,11 +62,15 @@ pub struct SiteForm {
     pub break_after_minutes: u32,
     /// `None` clears it.
     pub cost_centre: Option<String>,
+    /// `None`: no group.
+    pub group_id: Option<Uuid>,
     /// Signal overrides; the school switches the start signal off, or sets its own values;
     /// `None` means "as the organisation".
     pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    pub difference_margin_minutes: Option<u32>,
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 /// Raw text of the form fields, as typed.
@@ -74,7 +85,9 @@ pub struct RawSiteForm {
     pub break_minutes: String,
     pub break_after_minutes: String,
     pub cost_centre: String,
+    pub group_id: Option<Uuid>,
     pub signals: SchoolSignals,
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 impl RawSiteForm {
@@ -111,11 +124,14 @@ impl RawSiteForm {
             break_minutes: row.break_minutes.to_string(),
             break_after_minutes: row.break_after_minutes.to_string(),
             cost_centre: row.cost_centre.clone(),
+            group_id: row.group_id,
             signals: SchoolSignals::of(
                 row.missing_start_off,
                 row.missing_start_after.as_deref(),
                 row.missing_stop_after_minutes,
+                row.difference_margin_minutes,
             ),
+            follow_up_period: row.follow_up_period,
         }
     }
 }
@@ -133,6 +149,8 @@ pub enum SiteField {
     SignalStart,
     /// The school's own stop time of the signal is not 1 minute to 24 hours.
     SignalStop,
+    /// The school's own margin on the difference is not 0 to 60 minutes.
+    SignalMargin,
 }
 
 impl SiteField {
@@ -147,6 +165,7 @@ impl SiteField {
             Self::CostCentre => fl!(LANGUAGE_LOADER, "sites-err-cost-centre"),
             Self::SignalStart => fl!(LANGUAGE_LOADER, "signal-err-start-time"),
             Self::SignalStop => fl!(LANGUAGE_LOADER, "signal-err-stop-after"),
+            Self::SignalMargin => fl!(LANGUAGE_LOADER, "signal-err-margin"),
         }
     }
 }
@@ -155,6 +174,7 @@ fn site_field(field: SignalField) -> SiteField {
     match field {
         SignalField::StartTime => SiteField::SignalStart,
         SignalField::StopAfter => SiteField::SignalStop,
+        SignalField::Margin => SiteField::SignalMargin,
     }
 }
 
@@ -224,9 +244,12 @@ pub fn validate_site_form(raw: &RawSiteForm) -> Result<SiteForm, Vec<SiteField>>
             break_minutes,
             break_after_minutes,
             cost_centre: (!cost_centre.is_empty()).then(|| cost_centre.to_string()),
+            group_id: raw.group_id,
             missing_start_off: signals.missing_start_off,
             missing_start_after: signals.missing_start_after,
             missing_stop_after_minutes: signals.missing_stop_after_minutes,
+            difference_margin_minutes: signals.difference_margin_minutes,
+            follow_up_period: raw.follow_up_period,
         }),
         _ => Err(errors),
     }
@@ -379,6 +402,8 @@ pub struct SaveRequest {
 #[component]
 pub fn SitesPage(
     sites: Vec<SiteRow>,
+    /// The groups a site can be put in: id and name.
+    groups: Vec<(Uuid, String)>,
     on_save: EventHandler<SaveRequest>,
     on_toggle_active: EventHandler<Uuid>,
 ) -> Element {
@@ -412,15 +437,19 @@ pub fn SitesPage(
             }
             div { class: if open_target.is_some() { "st-split st-split-open" } else { "st-split" },
                 div { class: "st-split-main",
-                    div { class: "st-card",
-                        ul { class: "st-list",
-                            for site in sites {
-                                SiteListRow {
-                                    key: "{site.id}",
-                                    editing: open_target == Some(Target::Edit(site.id)),
-                                    site,
-                                    on_edit: move |id| request.call(Target::Edit(id)),
-                                    on_toggle_active,
+                    if sites.is_empty() {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "sites-empty")} }
+                    } else {
+                        div { class: "st-card",
+                            ul { class: "st-list",
+                                for site in sites {
+                                    SiteListRow {
+                                        key: "{site.id}",
+                                        editing: open_target == Some(Target::Edit(site.id)),
+                                        site,
+                                        on_edit: move |id| request.call(Target::Edit(id)),
+                                        on_toggle_active,
+                                    }
                                 }
                             }
                         }
@@ -430,6 +459,7 @@ pub fn SitesPage(
                     SiteEditorPanel {
                         key: "{target:?}",
                         editor,
+                        groups: groups.clone(),
                         saving: saving(),
                         on_switch: move |_| editor.write().confirm_switch(&switch_list),
                         on_submit: move |form| {
@@ -504,6 +534,7 @@ fn SiteListRow(
 #[component]
 fn SiteEditorPanel(
     mut editor: Signal<SiteEditor>,
+    groups: Vec<(Uuid, String)>,
     saving: bool,
     on_switch: EventHandler<()>,
     on_submit: EventHandler<SiteForm>,
@@ -828,6 +859,53 @@ fn SiteEditorPanel(
                             }
                         }
                     }
+                    Field {
+                        control_id: "site-signal-margin",
+                        label: fl!(LANGUAGE_LOADER, "signal-margin"),
+                        error: has_error(SiteField::SignalMargin).then(|| SiteField::SignalMargin.error()),
+                        error_control: Some("site-signal-margin-minutes".to_string()),
+                        div { class: "st-signal-row",
+                            select {
+                                id: "site-signal-margin",
+                                class: "st-input",
+                                value: raw.signals.margin.clone(),
+                                onchange: move |e| {
+                                    if let Some(form) = editor.write().form_mut() {
+                                        form.signals.margin = e.value();
+                                    }
+                                },
+                                option { value: INHERIT, {fl!(LANGUAGE_LOADER, "signal-inherit")} }
+                                option { value: OWN, {fl!(LANGUAGE_LOADER, "signal-own")} }
+                            }
+                            if raw.signals.margin == OWN {
+                                MarginInput {
+                                    id: "site-signal-margin-minutes",
+                                    value: raw.signals.margin_minutes.clone(),
+                                    invalid: has_error(SiteField::SignalMargin),
+                                    aria_label: Some(fl!(LANGUAGE_LOADER, "signal-margin-name")),
+                                    on_input: move |text: String| {
+                                        if let Some(form) = editor.write().form_mut() {
+                                            form.signals.margin_minutes = text;
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    Field {
+                        control_id: "site-follow-up",
+                        label: fl!(LANGUAGE_LOADER, "follow-up-setting"),
+                        FollowUpSelect {
+                            id: "site-follow-up",
+                            value: raw.follow_up_period,
+                            inherit: true,
+                            on_change: move |period| {
+                                if let Some(form) = editor.write().form_mut() {
+                                    form.follow_up_period = period;
+                                }
+                            },
+                        }
+                    }
                     if raw.signals.follows_partly() {
                         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "signal-site-hint")} }
                     }
@@ -850,6 +928,32 @@ fn SiteEditorPanel(
                             }
                         },
                         onblur: move |_| editor.write().touch(SiteField::CostCentre),
+                    }
+                }
+                Field {
+                    control_id: "site-group",
+                    label: fl!(LANGUAGE_LOADER, "sites-form-group"),
+                    select {
+                        id: "site-group",
+                        class: "st-input",
+                        onchange: move |e| {
+                            if let Some(form) = editor.write().form_mut() {
+                                form.group_id = Uuid::parse_str(&e.value()).ok();
+                            }
+                        },
+                        option {
+                            value: "",
+                            selected: raw.group_id.is_none(),
+                            {fl!(LANGUAGE_LOADER, "sites-form-no-group")}
+                        }
+                        for (id, name) in groups.iter() {
+                            option {
+                                key: "{id}",
+                                value: "{id}",
+                                selected: raw.group_id == Some(*id),
+                                "{name}"
+                            }
+                        }
                     }
                 }
                 div { class: "st-inline",
@@ -886,7 +990,9 @@ mod tests {
             break_minutes: "30".into(),
             break_after_minutes: "240".into(),
             cost_centre: String::new(),
+            group_id: None,
             signals: SchoolSignals::default(),
+            follow_up_period: None,
         }
     }
 
@@ -906,6 +1012,8 @@ mod tests {
             start_time: "08:30".into(),
             stop: OWN.to_string(),
             stop_after: "11:00".into(),
+            margin: OWN.to_string(),
+            margin_minutes: "5".into(),
         };
         let form = validate_site_form(&raw).unwrap();
         assert_eq!(
@@ -916,6 +1024,10 @@ mod tests {
             ),
             (false, Some("08:30".to_string()), Some(660))
         );
+        assert_eq!(form.difference_margin_minutes, Some(5));
+        raw.signals.margin_minutes = "61".into();
+        assert_eq!(validate_site_form(&raw), Err(vec![SiteField::SignalMargin]));
+        raw.signals.margin_minutes = "5".into();
         raw.signals.start = OFF.to_string();
         let form = validate_site_form(&raw).unwrap();
         assert!(form.missing_start_off && form.missing_start_after.is_none());
@@ -1011,9 +1123,12 @@ mod tests {
                 break_after_minutes: 300,
                 active: true,
                 cost_centre: String::new(),
+                group_id: None,
                 missing_start_off: false,
                 missing_start_after: None,
                 missing_stop_after_minutes: None,
+                difference_margin_minutes: None,
+                follow_up_period: None,
             })
             .collect()
     }

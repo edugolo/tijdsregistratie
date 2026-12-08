@@ -2,6 +2,7 @@
 
 use chrono::NaiveDate;
 use dioxus::prelude::*;
+use domain::StopDeviation;
 use uuid::Uuid;
 
 use super::components::{StatusChip, Tone};
@@ -9,8 +10,8 @@ use super::employee::InstallHint;
 use super::fmt::monday_of;
 use super::screens::employee::my_hours_fmt::{week_rows, week_totals};
 use super::screens::employee::{
-    CreateKey, Home, IosInstall, LocationExplain, Login, Message, MessageList, MyHours, OutOfZone,
-    Stopped, Welcome, Working,
+    CreateKey, EarlyLateStop, Home, IosInstall, LocationExplain, Login, Message, MessageList,
+    MyHours, OutOfZone, Stopped, Welcome, Working,
 };
 use crate::api::my_hours::{MyDayDto, MyHoursDto, MyWeekDto};
 use crate::client::i18n::{LANGUAGE_LOADER, format_time};
@@ -33,7 +34,7 @@ fn person() -> String {
 }
 
 /// Screen ids accepted by `/preview/:screen`.
-const SCREENS: [&str; 14] = [
+const SCREENS: [&str; 15] = [
     "e1",
     "e1b",
     "e2",
@@ -44,6 +45,7 @@ const SCREENS: [&str; 14] = [
     "e4messages",
     "e5",
     "e6",
+    "e6stop",
     "e7",
     "e7install",
     "e8",
@@ -123,6 +125,8 @@ fn hours_preview() -> MyHoursDto {
             break_minutes: 30,
             worked_minutes: worked,
             contract_minutes: 456,
+            day_off: None,
+            deviation_minutes: i32::try_from(worked).unwrap_or(i32::MAX) - 456,
             corrected,
             missing_stop: false,
             out_of_zone,
@@ -204,6 +208,9 @@ fn screen(id: &str) -> Element {
         }
         "e6" => {
             rsx! { OutOfZone { org_name: org(), person_name: person(), saved_time: started, on_note: Some(EventHandler::new(|_: String| {})), on_ok: noop() } }
+        }
+        "e6stop" => {
+            rsx! { EarlyLateStop { org_name: org(), person_name: person(), deviation: StopDeviation::Early(25), on_note: Some(EventHandler::new(|_: String| {})), on_ok: noop() } }
         }
         "e7" | "e7install" => rsx! {
             Stopped {

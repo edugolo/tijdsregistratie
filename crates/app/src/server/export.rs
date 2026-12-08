@@ -17,14 +17,17 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, NaiveDate, NaiveTime, Timelike, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
-use export::{ExportKind, ExportOutput, ExportPeriod, ExportRow, Profile, SourceMode, TimeBasis};
+use export::{
+    ExportKind, ExportOutput, ExportPeriod, ExportRow, Profile, ProfileProblem, SourceMode,
+    TimeBasis,
+};
 use sqlx::PgPool;
 use store::repo::contract_type;
 use store::repo::export_batch::{self, Batch, NewBatch};
 use store::repo::export_profile::{self, StoredProfile};
 use store::repo::role::StaffScope;
 use store::repo::site::{self, Site};
-use store::repo::{RepoError, audit, person, settings, time_event, validation};
+use store::repo::{RepoError, audit, person, settings, site_group, time_event, validation};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -32,7 +35,7 @@ use super::hours::{HoursError, MAX_PERIOD_DAYS, check_period, day_bounds, hours_
 use super::staff::StaffEnv;
 use crate::api::export::{
     ExportBatchDto, ExportFileDto, ExportPreviewDto, ExportProblemsDto, ExportProfileDto,
-    MissingPayrollDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
+    MissingPayrollDto, SupersededDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
 };
 
 /// Rows of a preview.
@@ -91,9 +94,9 @@ pub enum ExportError {
     /// All export slots are taken: try again in a moment.
     #[error("busy")]
     Busy,
-    /// The profile cannot be loaded or applied; the messages say what to fix.
+    /// The profile cannot be loaded or applied; the problems say what to fix.
     #[error("invalid profile")]
-    ProfileInvalid(Vec<String>),
+    ProfileInvalid(Vec<ProfileProblem>),
     #[error("internal error")]
     Internal,
 }
@@ -126,9 +129,10 @@ impl From<HoursError> for ExportError {
             HoursError::NotFound => Self::NotFound,
             HoursError::Invalid(what) => Self::Invalid(what),
             HoursError::SameTime => Self::Invalid("time"),
-            HoursError::PeriodValidated | HoursError::Conflict(_) | HoursError::Internal => {
-                Self::Internal
-            }
+            HoursError::PeriodValidated
+            | HoursError::Conflict(_)
+            | HoursError::Exported { .. }
+            | HoursError::Internal => Self::Internal,
         }
     }
 }
@@ -142,8 +146,9 @@ impl From<ExportError> for ServerFnError {
             ExportError::Blocked(problems) => {
                 (409, "export blocked", serde_json::to_value(problems).ok())
             }
-            ExportError::ProfileInvalid(messages) => {
-                (400, "invalid profile", serde_json::to_value(messages).ok())
+            // The details are `ProfileProblemDto`s: the wire format of `ProfileProblem`.
+            ExportError::ProfileInvalid(problems) => {
+                (400, "invalid profile", serde_json::to_value(problems).ok())
             }
             ExportError::TooLarge => (413, "export too large", None),
             ExportError::Busy => (429, "busy", None),
@@ -216,16 +221,20 @@ pub struct ResolvedProfile {
 }
 
 impl ResolvedProfile {
+    /// `csv` or `xlsx`.
+    pub fn format_name(&self) -> &'static str {
+        match self.profile.format {
+            export::Format::Csv => "csv",
+            export::Format::Xlsx => "xlsx",
+        }
+    }
+
     pub fn dto(&self) -> ExportProfileDto {
         ExportProfileDto {
             key: self.key.clone(),
             name: self.name.clone(),
             description: self.profile.description.clone(),
-            format: match self.profile.format {
-                export::Format::Csv => "csv",
-                export::Format::Xlsx => "xlsx",
-            }
-            .to_string(),
+            format: self.format_name().to_string(),
             shipped: self.shipped,
             active: self.active,
             toml: self.toml.clone(),
@@ -233,18 +242,29 @@ impl ResolvedProfile {
     }
 }
 
-/// Every validation problem as a message; a parse error is one message.
+/// Every validation problem; a parse error is one problem.
 fn parse_profile(toml: &str) -> Result<Profile> {
     Profile::from_toml(toml).map_err(render_error)
 }
 
 fn render_error(e: export::ExportError) -> ExportError {
     use export::ExportError as E;
-    match e {
-        E::ProfileInvalid(messages) => ExportError::ProfileInvalid(messages),
-        E::ProfileParse(_) | E::MissingCode { .. } | E::Unencodable { .. } | E::Format(_) => {
-            ExportError::ProfileInvalid(vec![e.to_string()])
+    match &e {
+        E::ProfileInvalid(problems) => ExportError::ProfileInvalid(problems.clone()),
+        E::ProfileParse(detail) => ExportError::ProfileInvalid(vec![ProfileProblem::Parse {
+            detail: detail.clone(),
+        }]),
+        E::MissingCode { kind } => {
+            ExportError::ProfileInvalid(vec![ProfileProblem::MissingCode { kind: kind.clone() }])
         }
+        E::Unencodable { encoding } => {
+            ExportError::ProfileInvalid(vec![ProfileProblem::Unencodable {
+                encoding: (*encoding).to_owned(),
+            }])
+        }
+        E::Format(detail) => ExportError::ProfileInvalid(vec![ProfileProblem::Format {
+            detail: detail.clone(),
+        }]),
         // The rows were checked for payroll numbers before rendering; `render_failure` turns
         // unencodable values into problems.
         E::MissingPersonKey { .. } | E::UnencodablePersons { .. } | E::Csv(_) | E::Xlsx(_) => {
@@ -278,7 +298,7 @@ fn shipped(id: &str, toml: &str) -> Result<ResolvedProfile> {
     })
 }
 
-fn custom(stored: StoredProfile) -> Result<ResolvedProfile> {
+pub fn custom(stored: StoredProfile) -> Result<ResolvedProfile> {
     let profile = parse_profile(&stored.toml)?;
     Ok(ResolvedProfile {
         key: stored.id.to_string(),
@@ -308,33 +328,38 @@ pub async fn resolve_profile(
     custom(stored)
 }
 
-pub async fn list_profiles(pool: &PgPool, scope: &StaffScope) -> Result<Vec<ExportProfileDto>> {
-    require_org_wide(scope)?;
+/// Shipped profiles, then custom ones (inactive ones only with `include_inactive`). A stored
+/// profile that no longer parses is logged and skipped.
+pub async fn resolved_profiles(
+    pool: &PgPool,
+    include_inactive: bool,
+) -> Result<Vec<ResolvedProfile>> {
     let mut out = Vec::new();
     for (id, toml) in export::SHIPPED_PROFILES {
-        out.push(shipped(id, toml)?.dto());
+        out.push(shipped(id, toml)?);
     }
     for stored in export_profile::list(pool).await? {
-        if !stored.active && !scope.can_manage_settings() {
+        if !stored.active && !include_inactive {
             continue;
         }
         let id = stored.id;
         match custom(stored) {
-            Ok(profile) => out.push(profile.dto()),
+            Ok(profile) => out.push(profile),
             Err(_) => tracing::error!(profile = %id, "stored export profile no longer parses"),
         }
     }
     Ok(out)
 }
 
-pub async fn save_profile(
-    pool: &PgPool,
-    scope: &StaffScope,
-    id: Option<Uuid>,
-    name: &str,
-    toml: &str,
-) -> Result<ExportProfileDto> {
-    require_admin(scope)?;
+pub async fn list_profiles(pool: &PgPool, scope: &StaffScope) -> Result<Vec<ExportProfileDto>> {
+    require_org_wide(scope)?;
+    let profiles = resolved_profiles(pool, scope.can_manage_settings()).await?;
+    Ok(profiles.iter().map(ResolvedProfile::dto).collect())
+}
+
+/// The trimmed name of a profile after the checks both the staff app and the API apply: name and
+/// TOML within their limits and the TOML a valid profile (`ProfileInvalid` lists the problems).
+pub fn check_profile_input<'a>(name: &'a str, toml: &str) -> Result<&'a str> {
     let name = name.trim();
     let name_chars = name.chars().count();
     if name_chars == 0 || name_chars > PROFILE_NAME_MAX_CHARS || name.chars().any(char::is_control)
@@ -345,10 +370,22 @@ pub async fn save_profile(
         return Err(ExportError::Invalid("toml"));
     }
     parse_profile(toml)?;
-    let mut tx = pool.begin().await?;
+    Ok(name)
+}
+
+/// Creates (`id` `None`) or replaces a custom profile and audits it, inside the caller's
+/// transaction. `actor` is the staff member, `None` for an API key. The input must have passed
+/// [`check_profile_input`].
+pub async fn write_profile(
+    tx: &mut sqlx::PgConnection,
+    actor: Option<Uuid>,
+    id: Option<Uuid>,
+    name: &str,
+    toml: &str,
+) -> Result<StoredProfile> {
     let (stored, action) = match id {
         None => (
-            export_profile::create(&mut *tx, name, toml, Some(scope.person_id)).await?,
+            export_profile::create(&mut *tx, name, toml, actor).await?,
             "export_profile.created",
         ),
         Some(id) => {
@@ -363,13 +400,27 @@ pub async fn save_profile(
     };
     audit::record(
         &mut *tx,
-        Some(scope.person_id),
+        actor,
         action,
         "export_profile",
         Some(stored.id),
         &["name", "toml"],
     )
     .await?;
+    Ok(stored)
+}
+
+pub async fn save_profile(
+    pool: &PgPool,
+    scope: &StaffScope,
+    id: Option<Uuid>,
+    name: &str,
+    toml: &str,
+) -> Result<ExportProfileDto> {
+    require_admin(scope)?;
+    let name = check_profile_input(name, toml)?;
+    let mut tx = pool.begin().await?;
+    let stored = write_profile(&mut tx, Some(scope.person_id), id, name, toml).await?;
     tx.commit().await?;
     Ok(custom(stored)?.dto())
 }
@@ -479,6 +530,8 @@ pub struct Prepared {
     pub rows: Vec<ExportRow>,
     pub problems: ExportProblemsDto,
     pub people: Vec<KeyedPerson>,
+    /// The selected sites and the sites outside them whose validation the rows needed, sorted.
+    pub validated_sites: Vec<Uuid>,
 }
 
 /// Refuses a selection that would look at too many person-days before any row exists.
@@ -584,6 +637,7 @@ pub async fn export_rows(
         }
     }
 
+    let groups = site_group::groups_by_site(env.pool).await?;
     let source_mode = match basis {
         TimeBasis::Registered => SourceMode::Registered,
         TimeBasis::Contract => SourceMode::Contract,
@@ -617,6 +671,7 @@ pub async fn export_rows(
                 .first()
                 .or_else(|| fallback_site.get(&p.person_id))
                 .and_then(|id| all_sites.get(id));
+            let group = site.and_then(|s| groups.get(&s.id));
             rows.push(ExportRow {
                 person_key: key.cloned().unwrap_or_default(),
                 person_name: p.name.clone(),
@@ -626,6 +681,8 @@ pub async fn export_rows(
                     .cloned()
                     .unwrap_or_default(),
                 site_code: site.and_then(|s| s.cost_centre.clone()),
+                group_name: group.map(|g| g.name.clone()),
+                group_cost_centre: group.and_then(|g| g.cost_centre.clone()),
                 date: day.date,
                 start: day.start.and_then(|ms| local_time(tz, ms)),
                 stop: day.stop.and_then(|ms| local_time(tz, ms)),
@@ -682,10 +739,12 @@ pub async fn export_rows(
             });
         }
     }
+    let validated_sites: BTreeSet<Uuid> = checked.iter().copied().collect();
     Ok(Prepared {
         rows,
         problems,
         people: keyed,
+        validated_sites: validated_sites.into_iter().collect(),
     })
 }
 
@@ -781,7 +840,7 @@ pub async fn render_output(
     profile: &ResolvedProfile,
     sel: &Selection<'_>,
     now: DateTime<Utc>,
-) -> Result<(ExportOutput, TimeBasis)> {
+) -> Result<(ExportOutput, TimeBasis, Vec<Uuid>)> {
     let (run, basis) = with_basis(&profile.profile, sel.basis.map(TimeBasis::from));
     let prepared = export_rows(env, sel.site_ids, sel.from, sel.to, basis, now).await?;
     if !prepared.problems.is_empty() {
@@ -790,7 +849,7 @@ pub async fn render_output(
     let period = export_period(env, sel.from, sel.to).await?;
     let output =
         export::render(&run, &prepared.rows, &period).map_err(|e| render_failure(e, &prepared))?;
-    Ok((output, basis))
+    Ok((output, basis, prepared.validated_sites))
 }
 
 pub struct Produced {
@@ -835,13 +894,20 @@ pub async fn produce(
         return Err(ExportError::Invalid("future"));
     }
     let sel = &past.sel;
-    let (output, basis) = render_output(env, profile, sel, now).await?;
+    // The site locks of a reopen come first, and all of them: the sites outside the selection
+    // where someone worked are only known after the events are read, and their validations count
+    // too. A reopen that commits before this is seen by the render below; one that comes later
+    // waits and then sees the batch (and refuses, or supersedes it). One global order, so two
+    // exports never wait for each other. Validation, reopen and corrections of any site wait
+    // while this export renders.
+    let mut tx = env.pool.begin().await?;
+    validation::lock_all_sites(&mut tx).await?;
+    let (output, basis, validated_sites) = render_output(env, profile, sel, now).await?;
     let (created_by, api_key_id) = match actor {
         Actor::Person(id) => (Some(id), None),
         Actor::ApiKey(id) => (None, Some(id)),
     };
     let profile_sha256 = export::sha256_hex(profile.toml.as_bytes());
-    let mut tx = env.pool.begin().await?;
     let batch = export_batch::insert(
         &mut *tx,
         &NewBatch {
@@ -850,6 +916,7 @@ pub async fn produce(
             period_from: sel.from,
             period_to: sel.to,
             site_ids: sel.site_ids,
+            validated_site_ids: &validated_sites,
             time_basis: basis_str(basis),
             row_count: i32::try_from(output.row_count).map_err(|_| ExportError::Internal)?,
             sha256: &output.sha256,
@@ -982,21 +1049,28 @@ pub async fn history(
     for stored in export_profile::list(env.pool).await? {
         profile_names.insert(stored.id.to_string(), stored.name);
     }
+    let batch_ids: Vec<Uuid> = batches.iter().map(|b| b.id).collect();
+    // Reasons are decrypted here, for HR and admins only (see `require_org_wide` above).
+    let mut marks: HashMap<Uuid, export_batch::Supersession> =
+        export_batch::supersessions(env.pool, env.keys, &batch_ids)
+            .await?
+            .into_iter()
+            .map(|s| (s.batch_id, s))
+            .collect();
     let mut people: HashMap<Uuid, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(batches.len());
     for b in batches {
         let created_by_name = match b.created_by {
             None => None,
-            Some(id) => match people.get(&id) {
-                Some(name) => name.clone(),
-                None => {
-                    let name = person::get_person(env.pool, env.keys, id)
-                        .await?
-                        .map(|p| p.display_name);
-                    people.insert(id, name.clone());
-                    name
-                }
-            },
+            Some(id) => person_name(env, &mut people, id).await?,
+        };
+        let superseded = match marks.remove(&b.id) {
+            None => None,
+            Some(s) => Some(SupersededDto {
+                at_ms: s.superseded_at.timestamp_millis(),
+                by_name: person_name(env, &mut people, s.superseded_by).await?,
+                reason: s.reason,
+            }),
         };
         out.push(ExportBatchDto {
             id: b.id,
@@ -1011,9 +1085,26 @@ pub async fn history(
             created_by_name,
             via_api: b.api_key_id.is_some(),
             created_at_ms: b.created_at.timestamp_millis(),
+            superseded,
         });
     }
     Ok(out)
+}
+
+/// The display name of a person, looked up once per history listing.
+async fn person_name(
+    env: &StaffEnv<'_>,
+    cache: &mut HashMap<Uuid, Option<String>>,
+    id: Uuid,
+) -> Result<Option<String>> {
+    if let Some(name) = cache.get(&id) {
+        return Ok(name.clone());
+    }
+    let name = person::get_person(env.pool, env.keys, id)
+        .await?
+        .map(|p| p.display_name);
+    cache.insert(id, name.clone());
+    Ok(name)
 }
 
 /// Regenerates a recorded export from its inputs and compares the checksum. False when the
@@ -1039,7 +1130,7 @@ pub async fn verify(
         basis: Some(basis_dto(&batch.time_basis)),
     };
     match render_output(env, &profile, &sel, now).await {
-        Ok((output, _)) => Ok(output.sha256 == batch.sha256),
+        Ok((output, _, _)) => Ok(output.sha256 == batch.sha256),
         // Blocked, or a period that is no longer exportable: not reproducible.
         Err(ExportError::Blocked(_) | ExportError::Invalid(_)) => Ok(false),
         Err(e) => Err(e),
@@ -1345,6 +1436,80 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_off_has_no_scheduled_minutes_in_the_export(pool: PgPool) {
+        use crate::server::days_off;
+
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        let eva = |p: &Prepared| -> Vec<(NaiveDate, u32, u32)> {
+            p.rows
+                .iter()
+                .filter(|r| r.person_key == "P001")
+                .map(|r| (r.date, r.worked_minutes, r.contract_minutes))
+                .collect()
+        };
+        async fn rows(e: &StaffEnv<'_>, sites: &[Uuid]) -> Prepared {
+            export_rows(e, sites, d(1), d(7), TimeBasis::Contract, now())
+                .await
+                .unwrap()
+        }
+        // Five contract days: the clocked Monday and Tuesday to Friday.
+        let all = eva(&rows(&e, &sites).await);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0], (d(2), 480, 456));
+
+        // A day off of her school on Tuesday and Wednesday: those contract days are no rows.
+        days_off::create(&e, &s.admin, Some(s.site_a), d(3), d(4), "Studiedag")
+            .await
+            .unwrap();
+        let dates: Vec<NaiveDate> = eva(&rows(&e, &sites).await).iter().map(|r| r.0).collect();
+        assert_eq!(dates, [d(2), d(5), d(6)]);
+
+        // A day off of the organisation on the Monday she worked: her hours stay exact, the
+        // scheduled minutes are 0.
+        days_off::create(&e, &s.admin, None, d(2), d(2), "Feestdag")
+            .await
+            .unwrap();
+        assert_eq!(eva(&rows(&e, &sites).await)[0], (d(2), 480, 0));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_difference_margin_never_changes_the_exported_minutes(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        let minutes = |p: &Prepared| -> Vec<(String, u32, u32)> {
+            p.rows
+                .iter()
+                .map(|r| (r.person_key.clone(), r.worked_minutes, r.contract_minutes))
+                .collect()
+        };
+        let exact = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
+            .await
+            .unwrap();
+        // Eva worked 480 against 456: within a margin of 60 her difference counts as 0.
+        settings::update_signals(
+            &pool,
+            &domain::SignalSettings {
+                difference_margin_minutes: 60,
+                ..domain::SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+        let margined = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
+            .await
+            .unwrap();
+        assert!(minutes(&exact).contains(&("P001".to_string(), 480, 456)));
+        assert_eq!(minutes(&exact), minutes(&margined));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn rows_carry_the_contract_type_code(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
@@ -1484,8 +1649,13 @@ mod tests {
         }
 
         assert!(verify(&e, &s.hr, first.batch_id, now()).await.unwrap());
-        // Reopening the period makes the export unreproducible.
-        hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7))
+        // A plain reopen is refused now the period was exported; an admin reopen with a reason
+        // makes the export unreproducible.
+        assert!(matches!(
+            hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7)).await,
+            Err(hours::HoursError::Exported { .. })
+        ));
+        hours::reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), "Correctie na de export")
             .await
             .unwrap();
         assert!(!verify(&e, &s.hr, first.batch_id, now()).await.unwrap());
@@ -1494,6 +1664,7 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].profile_name.as_deref(), Some("Generic CSV"));
         assert!(history.iter().all(|b| !b.via_api));
+        assert!(history.iter().all(|b| b.superseded.is_some()));
         assert!(
             history
                 .iter()
@@ -1619,6 +1790,87 @@ mod tests {
         assert!(all.problems.is_empty() && all.row_count > 0);
     }
 
+    #[test]
+    fn profile_problems_reach_the_client_in_its_own_type() {
+        use crate::api::export::ProfileProblemDto;
+        let s = |v: &str| v.to_string();
+        let problems = vec![
+            ProfileProblem::UnsupportedVersion {
+                found: 2,
+                expected: 1,
+            },
+            ProfileProblem::EmptyName,
+            ProfileProblem::NoColumns,
+            ProfileProblem::BadSeparator { found: s("ab") },
+            ProfileProblem::BadDecimalSeparator { found: s(";") },
+            ProfileProblem::SeparatorsEqual,
+            ProfileProblem::EncodingOnlyCsv,
+            ProfileProblem::BomOnlyUtf8,
+            ProfileProblem::BadSheetName { found: s("a/b") },
+            ProfileProblem::FieldNotPerPeriod {
+                column: 2,
+                header: s("Dag"),
+                field: s("date"),
+            },
+            ProfileProblem::BadDatePattern {
+                field: s("date"),
+                pattern: s("%Q"),
+            },
+            ProfileProblem::BadTimePattern {
+                field: s("start"),
+                pattern: s("%Q"),
+            },
+            ProfileProblem::BadDurationFormat {
+                field: s("worked"),
+                format: s("hours"),
+            },
+            ProfileProblem::FormatNotAllowed {
+                field: s("person_key"),
+                format: s("%Y"),
+            },
+            ProfileProblem::CodeColumnNeedsWorked,
+            ProfileProblem::EmptyCodeMapping,
+            ProfileProblem::Parse {
+                detail: s("line 1"),
+            },
+            ProfileProblem::MissingCode { kind: s("sick") },
+            ProfileProblem::Unencodable {
+                encoding: s("windows-1252"),
+            },
+            ProfileProblem::Format { detail: s("x") },
+        ];
+        // No wildcard: a new variant fails to compile here until it is added to the list above
+        // and to `ProfileProblemDto`.
+        for problem in &problems {
+            match problem {
+                ProfileProblem::UnsupportedVersion { .. }
+                | ProfileProblem::EmptyName
+                | ProfileProblem::NoColumns
+                | ProfileProblem::BadSeparator { .. }
+                | ProfileProblem::BadDecimalSeparator { .. }
+                | ProfileProblem::SeparatorsEqual
+                | ProfileProblem::EncodingOnlyCsv
+                | ProfileProblem::BomOnlyUtf8
+                | ProfileProblem::BadSheetName { .. }
+                | ProfileProblem::FieldNotPerPeriod { .. }
+                | ProfileProblem::BadDatePattern { .. }
+                | ProfileProblem::BadTimePattern { .. }
+                | ProfileProblem::BadDurationFormat { .. }
+                | ProfileProblem::FormatNotAllowed { .. }
+                | ProfileProblem::CodeColumnNeedsWorked
+                | ProfileProblem::EmptyCodeMapping
+                | ProfileProblem::Parse { .. }
+                | ProfileProblem::MissingCode { .. }
+                | ProfileProblem::Unencodable { .. }
+                | ProfileProblem::Format { .. } => {}
+            }
+        }
+        let sent = serde_json::to_value(&problems).unwrap();
+        let received: Vec<ProfileProblemDto> = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(received.len(), problems.len());
+        assert_eq!(serde_json::to_value(&received).unwrap(), sent);
+    }
+
     const COPY: &str = include_str!("../../../../config/export-profiles/generic-csv.toml");
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1640,11 +1892,18 @@ mod tests {
         let err = save_profile(&pool, &s.admin, None, "Mijn profiel", &bad)
             .await
             .unwrap_err();
-        assert!(matches!(err, ExportError::ProfileInvalid(ref m) if !m.is_empty()));
+        assert!(matches!(
+            err,
+            ExportError::ProfileInvalid(ref m)
+                if m == &[ProfileProblem::BadSeparator { found: "ab".into() }]
+        ));
         let err = save_profile(&pool, &s.admin, None, "Mijn profiel", "not toml = = =")
             .await
             .unwrap_err();
-        assert!(matches!(err, ExportError::ProfileInvalid(_)));
+        assert!(matches!(
+            err,
+            ExportError::ProfileInvalid(ref m) if matches!(m.as_slice(), [ProfileProblem::Parse { .. }])
+        ));
         assert_eq!(
             save_profile(&pool, &s.admin, None, "  ", COPY)
                 .await
@@ -1969,5 +2228,85 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_export_waits_for_the_lock_of_any_site(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let a_only = [s.site_a];
+        // Another request holds the lock of site B, which the export does not even select: the
+        // export still waits, because a site outside the selection may turn out to be needed.
+        let mut other = pool.begin().await.unwrap();
+        validation::lock_site(&mut other, s.site_b).await.unwrap();
+        let selection = sel(&a_only);
+        let exporting = file(&e, &s.hr, "generic-csv", &selection, now());
+        let releasing = async {
+            for _ in 0..1000 {
+                let waiting: i64 = sqlx::query_scalar(
+                    concat!(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted ",
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    ),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    assert_eq!(
+                        batch_count(&pool).await,
+                        0,
+                        "no batch while the lock is held"
+                    );
+                    other.commit().await.unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the export never waited for the site lock");
+        };
+        let (out, ()) = tokio::join!(exporting, releasing);
+        out.unwrap();
+        assert_eq!(batch_count(&pool).await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_site_outside_the_selection_is_locked_by_the_export_too(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Eva (employee of A) works Thursday 5 March at school B, which the export of A does not
+        // select; the day needs B's validation.
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Start, at(5, 7, 0)).await;
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Stop, at(5, 15, 30)).await;
+        hours::set_site_cost_centre(&e, &s.admin, s.site_b, Some("B-200"))
+            .await
+            .unwrap();
+        validate_both(&pool, &k, &s).await;
+        let a_only = [s.site_a];
+        let out = file(&e, &s.hr, "generic-csv", &sel(&a_only), now())
+            .await
+            .unwrap();
+        let batch = export_batch::get(&pool, out.batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut both = vec![s.site_a, s.site_b];
+        both.sort();
+        assert_eq!(batch.site_ids, a_only);
+        assert_eq!(batch.validated_site_ids, Some(both));
+
+        // HR cannot reopen the outside school for that day; an admin can and supersedes the batch.
+        let r = hours::reopen_period(&e, &s.hr, s.site_b, d(5), d(5)).await;
+        assert!(matches!(r, Err(HoursError::Exported { .. })));
+        hours::reopen_exported_period(&e, &s.admin, s.site_b, d(5), d(5), "reden van de test")
+            .await
+            .unwrap();
+        let marks = export_batch::supersessions(&pool, &k.0, &[batch.id])
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].reason.as_deref(), Some("reden van de test"));
     }
 }

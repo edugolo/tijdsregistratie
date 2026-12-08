@@ -6,7 +6,7 @@ use axum::extract::{Extension, Query};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use store::repo::api_key::{ApiKey, ApiScope};
-use store::repo::{person, settings, site, validation};
+use store::repo::{person, settings, site, site_group, validation};
 use uuid::Uuid;
 
 use super::auth::{ApiAuth, ApiState};
@@ -177,6 +177,10 @@ pub struct SitePeriodsDto {
     pub site_name: String,
     /// The site's cost centre (`site_code` in exports).
     pub cost_centre: Option<String>,
+    /// The group the site belongs to (`group_name` in exports); `null` without one.
+    pub group_name: Option<String>,
+    /// The cost centre of that group (`group_cost_centre` in exports).
+    pub group_cost_centre: Option<String>,
     pub validated: Vec<ValidatedPeriodDto>,
     /// Stretches of the requested range without a validation: not exportable yet.
     pub unvalidated: Vec<DateRangeDto>,
@@ -230,6 +234,7 @@ pub async fn periods(
         (None, None) => all,
     };
     chosen.sort_by_cached_key(|s| (s.name.to_lowercase(), s.id));
+    let groups = site_group::groups_by_site(&state.pool).await?;
     let ids: Vec<Uuid> = chosen.iter().map(|s| s.id).collect();
     let validations = validation::active_between(&state.pool, &ids, query.from, query.to).await?;
     Ok(chosen
@@ -241,10 +246,13 @@ pub async fn periods(
                 .into_iter()
                 .map(|(from, to)| DateRangeDto { from, to })
                 .collect();
+            let group = groups.get(&s.id);
             SitePeriodsDto {
                 site_id: s.id,
                 site_name: s.name,
                 cost_centre: s.cost_centre,
+                group_name: group.map(|g| g.name.clone()),
+                group_cost_centre: group.and_then(|g| g.cost_centre.clone()),
                 validated: own
                     .iter()
                     .map(|v| ValidatedPeriodDto {

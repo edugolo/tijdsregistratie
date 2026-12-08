@@ -1,5 +1,5 @@
 //! Operator CLI: bootstrap the first admin, seed sites, purge coordinates and clock notes, rotate
-//! the data key.
+//! the data key, generate keys.
 //!
 //! Errors never include key material or personal data.
 
@@ -39,6 +39,9 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..))]
         version: u8,
     },
+    /// Print a new Web Push (VAPID) key line `vapid:<base64url>` (redirect to a file with mode
+    /// 0600); the public key goes to stderr
+    GenerateVapidKey,
     /// Create the first admin and print an enrollment link and QR code
     BootstrapAdmin {
         /// Display name of the admin
@@ -129,6 +132,12 @@ async fn run(command: Command) -> Result<()> {
         Command::GenerateKey { version } => {
             println!("{}", crypto::generate_key_line(version));
         }
+        Command::GenerateVapidKey => {
+            let key = push::VapidKey::generate();
+            println!("{}", key.to_line());
+            // Not secret, and not part of the file: the server derives it from the private key.
+            eprintln!("Public key: {}", key.public_key());
+        }
         Command::BootstrapAdmin { name, force } => {
             let name = name.trim();
             if name.is_empty() {
@@ -178,11 +187,13 @@ async fn run(command: Command) -> Result<()> {
             println!("  person display names: {}", r.person_display_name);
             println!("  person e-mail addresses: {}", r.person_email);
             println!("  site addresses: {}", r.site_address);
+            println!("  push subscriptions: {}", r.push_subscription);
+            println!("  e-mail server credentials: {}", r.smtp_secrets);
             println!(
                 "Not rotated (append-only): time_event locations, clock notes, correction \
-                 reasons and message bodies. Keep older key versions in the key file until \
+                 reasons, export supersession reasons and message bodies. Keep older key versions in the key file until \
                  every location, clock note and message written with them has been purged, \
-                 and as long as the correction reasons written with them are needed."
+                 and as long as the correction and supersession reasons written with them are needed."
             );
         }
         Command::SetupCode => {

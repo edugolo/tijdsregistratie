@@ -103,8 +103,10 @@ pub fn ContractTypesSection() -> Element {
                 key: "{current.id:?}",
                 draft: current,
                 on_saved: move |_| {
-                    editing.set(None);
-                    types.reload();
+                    spawn(async move {
+                        types.refresh(contract_types()).await;
+                        editing.set(None);
+                    });
                 },
                 on_cancel: move |_| editing.set(None),
             }
@@ -121,55 +123,56 @@ pub fn ContractTypesSection() -> Element {
         }
         if list.is_empty() {
             p { class: "st-sub", {fl!(LANGUAGE_LOADER, "contract-type-empty")} }
-        }
-        ul { class: "st-list st-card",
-            for t in list {
-                {
-                    let (id, active) = (t.id, t.active);
-                    let source = t.clone();
-                    let label = t.label.clone();
-                    rsx! {
-                        li {
-                            key: "{t.id}",
-                            class: if active { "st-row" } else { "st-row st-row-inactive" },
-                            div { class: "st-row-name",
-                                "{t.label}"
-                                span { class: "st-sub st-mono", "{t.code}" }
-                            }
-                            div { class: "st-row-chips",
-                                if active {
-                                    span { class: "st-chip st-chip-ok", {fl!(LANGUAGE_LOADER, "contract-type-active")} }
-                                } else {
-                                    span { class: "st-chip st-chip-warn", {fl!(LANGUAGE_LOADER, "contract-type-inactive")} }
+        } else {
+            ul { class: "st-list st-card",
+                for t in list {
+                    {
+                        let (id, active) = (t.id, t.active);
+                        let source = t.clone();
+                        let label = t.label.clone();
+                        rsx! {
+                            li {
+                                key: "{t.id}",
+                                class: if active { "st-row" } else { "st-row st-row-inactive" },
+                                div { class: "st-row-name",
+                                    "{t.label}"
+                                    span { class: "st-sub st-mono", "{t.code}" }
                                 }
-                            }
-                            div { class: "st-row-actions",
-                                button {
-                                    class: "st-btn st-btn-tonal",
-                                    r#type: "button",
-                                    aria_label: format!("{}: {label}", fl!(LANGUAGE_LOADER, "contract-type-edit")),
-                                    onclick: move |_| {
-                                        editing.set(Some(Draft {
-                                            id: Some(source.id),
-                                            code: source.code.clone(),
-                                            label: source.label.clone(),
-                                        }));
-                                    },
-                                    {fl!(LANGUAGE_LOADER, "contract-type-edit")}
-                                }
-                                if active {
-                                    button {
-                                        class: "st-btn st-btn-ghost",
-                                        r#type: "button",
-                                        onclick: move |_| toggle(types, message, id, false),
-                                        {fl!(LANGUAGE_LOADER, "contract-type-deactivate")}
+                                div { class: "st-row-chips",
+                                    if active {
+                                        span { class: "st-chip st-chip-ok", {fl!(LANGUAGE_LOADER, "contract-type-active")} }
+                                    } else {
+                                        span { class: "st-chip st-chip-warn", {fl!(LANGUAGE_LOADER, "contract-type-inactive")} }
                                     }
-                                } else {
+                                }
+                                div { class: "st-row-actions",
                                     button {
                                         class: "st-btn st-btn-tonal",
                                         r#type: "button",
-                                        onclick: move |_| toggle(types, message, id, true),
-                                        {fl!(LANGUAGE_LOADER, "contract-type-activate")}
+                                        aria_label: format!("{}: {label}", fl!(LANGUAGE_LOADER, "contract-type-edit")),
+                                        onclick: move |_| {
+                                            editing.set(Some(Draft {
+                                                id: Some(source.id),
+                                                code: source.code.clone(),
+                                                label: source.label.clone(),
+                                            }));
+                                        },
+                                        {fl!(LANGUAGE_LOADER, "contract-type-edit")}
+                                    }
+                                    if active {
+                                        button {
+                                            class: "st-btn st-btn-ghost",
+                                            r#type: "button",
+                                            onclick: move |_| toggle(types, message, id, false),
+                                            {fl!(LANGUAGE_LOADER, "contract-type-deactivate")}
+                                        }
+                                    } else {
+                                        button {
+                                            class: "st-btn st-btn-tonal",
+                                            r#type: "button",
+                                            onclick: move |_| toggle(types, message, id, true),
+                                            {fl!(LANGUAGE_LOADER, "contract-type-activate")}
+                                        }
                                     }
                                 }
                             }

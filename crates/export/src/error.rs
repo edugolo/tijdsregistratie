@@ -1,12 +1,17 @@
 use thiserror::Error;
 
+use crate::profile::ProfileProblem;
+
 /// Everything that can go wrong while loading a profile or rendering an export.
 #[derive(Debug, Error)]
 pub enum ExportError {
     #[error("profile is not valid TOML or has unknown/missing keys: {0}")]
     ProfileParse(String),
-    #[error("profile is invalid: {}", .0.join("; "))]
-    ProfileInvalid(Vec<String>),
+    #[error(
+        "profile is invalid: {}",
+        .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+    )]
+    ProfileInvalid(Vec<ProfileProblem>),
     #[error("{} person(s) have no payroll number: {}", .persons.len(), .persons.join(", "))]
     MissingPersonKey { persons: Vec<String> },
     #[error("the profile has no code mapping for `{kind}`")]

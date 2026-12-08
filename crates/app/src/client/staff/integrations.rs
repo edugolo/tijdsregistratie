@@ -23,7 +23,13 @@ use i18n_embed_fl::fl;
 const DOCS_URL: &str = "/api/v1/docs";
 const OPENAPI_URL: &str = "/api/v1/openapi.json";
 /// Scope names as the API knows them, in the order they are offered.
-const SCOPES: [&str; 4] = ["people:read", "people:write", "hours:read", "export:read"];
+const SCOPES: [&str; 5] = [
+    "people:read",
+    "people:write",
+    "hours:read",
+    "export:read",
+    "export-profiles:write",
+];
 
 fn scope_label(scope: &str) -> String {
     match scope {
@@ -31,6 +37,7 @@ fn scope_label(scope: &str) -> String {
         "people:write" => fl!(LANGUAGE_LOADER, "integrations-scope-people-write"),
         "hours:read" => fl!(LANGUAGE_LOADER, "integrations-scope-hours-read"),
         "export:read" => fl!(LANGUAGE_LOADER, "integrations-scope-export-read"),
+        "export-profiles:write" => fl!(LANGUAGE_LOADER, "integrations-scope-export-profiles-write"),
         other => other.to_string(),
     }
 }
@@ -41,6 +48,12 @@ fn scope_help(scope: &str) -> String {
         "people:write" => fl!(LANGUAGE_LOADER, "integrations-scope-people-write-help"),
         "hours:read" => fl!(LANGUAGE_LOADER, "integrations-scope-hours-read-help"),
         "export:read" => fl!(LANGUAGE_LOADER, "integrations-scope-export-read-help"),
+        "export-profiles:write" => {
+            fl!(
+                LANGUAGE_LOADER,
+                "integrations-scope-export-profiles-write-help"
+            )
+        }
         _ => String::new(),
     }
 }
@@ -183,18 +196,26 @@ fn KeyRow(
                 "{info.name}"
                 span { class: "st-sub st-mono", {fl!(LANGUAGE_LOADER, "integrations-prefix", prefix = info.prefix.as_str())} }
                 span { class: "st-sub",
-                    {fl!(LANGUAGE_LOADER, "integrations-created-on", date = date_label(info.created_at_ms))}
-                    " · "
-                    if let Some(at) = info.last_used_at_ms {
-                        {fl!(LANGUAGE_LOADER, "integrations-last-used", date = date_label(at))}
-                    } else {
-                        {fl!(LANGUAGE_LOADER, "integrations-never-used")}
+                    span { class: "st-nowrap",
+                        {fl!(LANGUAGE_LOADER, "integrations-created-on", date = date_label(info.created_at_ms))}
+                        " ·"
                     }
-                    " · "
-                    if let Some(at) = info.expires_at_ms {
-                        {fl!(LANGUAGE_LOADER, "integrations-expires", date = date_label(at))}
-                    } else {
-                        {fl!(LANGUAGE_LOADER, "integrations-never-expires")}
+                    " "
+                    span { class: "st-nowrap",
+                        if let Some(at) = info.last_used_at_ms {
+                            {fl!(LANGUAGE_LOADER, "integrations-last-used", date = date_label(at))}
+                        } else {
+                            {fl!(LANGUAGE_LOADER, "integrations-never-used")}
+                        }
+                        " ·"
+                    }
+                    " "
+                    span { class: "st-nowrap",
+                        if let Some(at) = info.expires_at_ms {
+                            {fl!(LANGUAGE_LOADER, "integrations-expires", date = date_label(at))}
+                        } else {
+                            {fl!(LANGUAGE_LOADER, "integrations-never-expires")}
+                        }
                     }
                 }
             }

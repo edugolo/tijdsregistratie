@@ -1,6 +1,6 @@
 # Tijdsregistratie — plan (v0.4)
 
-Open-source time registration for schools and school groups with multiple sites. Built for the Belgian
+Open-source time registration for organisations with multiple sites (built for schools and school groups, usable by any organisation; the UI says "vestiging"). Built for the Belgian
 obligation of objective, reliable and accessible working-time registration (expected from
 1 January 2027, transition until 1 April 2027). Designs: `docs/design/`.
 
@@ -9,7 +9,7 @@ obligation of objective, reliable and accessible working-time registration (expe
 - **Super simple for the employee.** Start or stop in at most 2–3 taps, under 10 seconds. Big
   buttons, very simple language, no technical words. Many users have low digital skills or another
   home language.
-- **Self-hosted, one deployment per organisation.** Data stays with the school; each deployment has
+- **Self-hosted, one deployment per organisation.** Data stays with the organisation; each deployment has
   its own domain. Shipped as a container image plus a compose file (app + PostgreSQL).
 - **Everything organisation-specific is configuration**: name, logo, colours, sites, break rules,
   retention periods, zone policy. No organisation names or ids in code.
@@ -54,11 +54,11 @@ When the database has no active admin, the app is in **setup mode**: every route
   stranger who reaches the URL first cannot claim the installation.
 - **Steps** (one question per screen, can go back):
   1. S1 Welkom + setup code.
-  2. S2 Organisatie: name (e.g. scholengroep or school), short name for the app header, brand colour
+  2. S2 Organisatie: name (e.g. a group or a single organisation), short name for the app header, brand colour
      (preset swatches + custom), optional logo upload (PNG/SVG, max 512 KB), time zone
      (default Europe/Brussels).
-  3. S3 Eerste school (site): name, address, location by "Gebruik mijn huidige locatie" (stand at the
-     school) or entering coordinates, radius (default 150 m), fixed break (default 30 min after 6 h).
+  3. S3 Eerste vestiging (site): name, address, location by "Gebruik mijn huidige locatie" (stand at the
+     vestiging) or entering coordinates, radius (default 150 m), fixed break (default 30 min after 6 h).
      More sites later in A1.
   4. S4 Jij: your name. You become admin (and optionally manager of the first site).
   5. S5 Maak je sleutel aan: passkey registration on this device; the setup code is consumed in the
@@ -122,6 +122,9 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
 - `role_assignment(person_id, role, site_id)`: `employee` at a site, `manager` of a site,
   `hr` (personeelsdienst) and `admin` of the organisation (site null).
 - A person can have several roles (a manager who also clocks their own time).
+- There is no regional-manager role (decided 2026-12-07): a site can have several managers and a
+  manager can manage several sites. The scope is rebuilt from `role_assignment` on every request,
+  so removing a site takes effect at once.
 - Employee: own events only. Manager: people and events of their own sites only. Admin: everything.
 - HR (personeelsdienst), decided 2026-11-24: sees Vandaag and Mensen for all sites, and (when built)
   views, corrects and exports hours for all sites; adds people and links devices for employees and
@@ -213,11 +216,17 @@ Encrypted columns marked 🔒.
 - `organisation_settings` — single row: display name, short name, brand colour, logo (bytea, nullable),
   time zone, retention days (`location_retention_days` for coordinates and clock notes,
   `message_retention_days` for message bodies), zone defaults, setup_completed_at, signal settings
-  (`missing_start_after` time of day, NULL = off; `missing_stop_after_minutes`)
+  (`missing_start_after` time of day, NULL = off; `missing_stop_after_minutes`), and
+  `difference_margin_minutes` (0 to 60, default 0), and `follow_up_period` (`week` default,
+  `two_weeks`, `month`)
 - `setup_code` — code_hash, created_at, used_at (only while in setup mode)
 - `site` — id, name, address 🔒, lat, lng, radius_m, break_minutes, zone_policy, active, cost_centre (plain text),
-  optional signal overrides `missing_start_after` and `missing_stop_after_minutes` (NULL = as the organisation)
-  *(site location is not personal data and is needed in plaintext for the zone check)*
+  optional signal overrides `missing_start_after` and `missing_stop_after_minutes`, and an optional
+  `difference_margin_minutes` (0 to 60) and `follow_up_period`; NULL = as the organisation
+  *(site location is not personal data and is needed in plaintext for the zone check)*;
+  `group_id` (nullable, references `site_group`, `ON DELETE RESTRICT`): a site is in at most one group
+- `site_group` — id, name (unique without regard to case), cost_centre (plain text, optional),
+  created_at. Organisation configuration, plaintext like a site name; see "Groups of sites".
 - `person` — id, webauthn_user_handle, display_name 🔒, email 🔒, payroll_number 🔒 (+ blind index
   `payroll_number_index`, unique when present, for API lookups), contract_type_id (an id, plain), active,
   created_by, created_at
@@ -240,6 +249,10 @@ Encrypted columns marked 🔒.
   person_id); append-only.
 - `audit_log` — id, actor_id, action, entity, entity_id, changed_fields, at (no plaintext personal data)
 - `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday
+- `day_off` — id, site_id (NULL = the whole organisation), first_day, last_day (inclusive local dates,
+  last >= first, at most 366 days), label (2 to 80 characters, plaintext configuration like a site
+  name), created_at, created_by; index on (first_day, last_day). Deletable (configuration, not a time
+  event); creation and deletion are audited with ids and field names only. See "Days off" below.
 - `correction` — id, time_event_id | target_correction_id | neither, person_id, kind, corrected_ts,
   reason 🔒, created_by, created_at, voids_event — **append-only**. A correction replaces the time of an
   event, voids it, or (no target) adds a missing event; an addition can itself be replaced or voided
@@ -275,7 +288,16 @@ Encrypted columns marked 🔒.
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
   API (`GET /people`).
-- Reserved for next steps: `export_batch`.
+- `export_batch_supersession` — id, batch_id (unique, references `export_batch`), superseded_at,
+  superseded_by, reason_enc 🔒 (`Encrypted<String>`, associated data `export_batch_supersession ||
+  reason || id`); **append-only**, no `TRUNCATE`. A period that was exported is locked: HR's reopen
+  answers `409 period exported`; only an admin reopens it (`reopen_exported_period`, mandatory
+  reason 3 to 500 characters), and in the same transaction every overlapping export (same site in
+  `site_ids`, overlapping dates, not yet superseded) gets a row here. Audit: `period.reopened` and
+  `export_batch.superseded` (ids and field names, never the reason). The reason is decrypted only
+  for the export history (HR and admins). Exports and reopens of a site serialise on the site's
+  validation advisory lock. A superseded export no longer blocks a later reopen; a new export of
+  the re-validated period locks it again.
 
 ## 10. Repository layout
 
@@ -284,6 +306,7 @@ Cargo.toml            workspace
 crates/domain/        pure logic: zone calc, day totals, break deduction (no IO)
 crates/crypto/        field encryption, Encrypted<T>, key loading and rotation
 crates/theme/         Material 3 colour roles and CSS from a seed colour (no IO)
+crates/push/          Web Push: VAPID key, subscription validation, delivery (no database)
 crates/app/           Dioxus fullstack app (features: web, server)
   src/client/         screens, components, PWA glue, geolocation, WebAuthn glue
   src/server/         server functions, passkey auth, sessions, roles, repository (sqlx), audit
@@ -373,7 +396,7 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
 - **Export batches** are recorded (who, when, period, profile, checksum); only validated periods export.
 - **Public REST API v1** under `/api/v1`, separate from the browser server functions:
   - API keys managed in Instellingen › Integraties: name, scopes (`people:read`, `people:write`,
-    `hours:read`, `export:read`), optional site restriction, expiry; shown once, stored hashed,
+    `hours:read`, `export:read`, `export-profiles:write`), optional site restriction, expiry; shown once, stored hashed,
     last-used, revocable; `Authorization: Bearer`; per-key rate limit; every call audited; optional IP
     allowlist. Keys grant access to decrypted personal data and are treated accordingly.
   - `people:write` only creates and changes **employees** (never manager, HR or admin), only
@@ -383,7 +406,9 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
     Mutating calls write their `api.call` audit row in the same transaction; failed
     authentications are audited with a keyed client hash under a per-client rate limit.
   - Endpoints: `GET /people`, `PUT /people/{external_id}` (HR sync upsert), `GET /hours`,
-    `GET /exports/{profile}`, `GET /periods`. Webhooks later (e.g. period validated).
+    `GET /exports/{profile}`, `GET /periods`, `GET /export-profiles`, `POST /export-profiles` and
+    `PUT /export-profiles/{id}` (custom payroll profiles; scope `export-profiles:write`, unrestricted
+    keys only, same validation and audit as the admin screen). Webhooks later (e.g. period validated).
   - **OpenAPI** generated from code with `utoipa` (+ `utoipa-axum`), served at `/api/v1/openapi.json`;
     interactive docs with **Scalar** via `utoipa-scalar` at `/api/v1/docs` (owner's choice over
     RapiDoc). The Scalar script is vendored in `crates/app/vendor/scalar/` and embedded in the binary (no CDN) so the strict CSP stays intact; the
@@ -392,7 +417,7 @@ minutes, payroll number, site cost centre; schema in §9); the screens and the e
 - **Outbound connectors**: "send directly" next to "download" (e.g. a payroll provider's REST API if
   access is granted); connector credentials stored encrypted with the data key.
 
-- **Built (screens)**: Uren › Export (HR/admin: profile, period up to 366 days, schools, basis, preview with
+- **Built (screens)**: Uren › Export (HR/admin: profile, period up to 366 days, vestigingen, basis, preview with
   plain-language problems, download from base64 via Blob, history with verify), Instellingen › Export
   (admin: copy shipped profile, TOML editor with server-side validation, deactivate) and
   Instellingen › Integraties (admin: API keys shown once, revoke, links to `/api/v1/docs`). Staff
@@ -410,6 +435,20 @@ Logs hold only the counts and the cutoff. A failed run is logged and retried at 
 Admins see the last run on the organisation settings screen. `admin purge-locations` stays for manual
 use and runs the same function (with an optional `--before` cutoff for coordinates and clock notes;
 message texts always follow `message_retention_days`).
+
+## v0.0.1: where a flagged registration happened
+
+In the Uren day detail, a registration flagged `out_of_zone` or `uncertain` whose coordinates still
+exist shows distance and direction relative to a site ("340 m ten noorden van Basisschool
+Voorbeeld (straal 150 m, nauwkeurigheid 25 m)") with a small inline SVG (zone circle, dot, accuracy
+halo, north marker). The site is the one recorded at clock time (`time_event.site_id`), else the
+nearest linked site. Privacy reasoning: this is the least revealing option. The server decrypts the
+coordinates, computes the rounded distance (10 m below 1 km, 0.1 km above) and an eight-point
+compass direction (`domain::bearing_and_distance`) and sends only that (`LocationHintDto`): no raw
+coordinates reach the browser, no third party is contacted and the CSP stays `img-src 'self'`.
+Scope is the existing check of `day_detail` (a manager sees only their own sites). After the purge
+the day detail says "De locatie is na N dagen gewist." (N is the configured retention). Employees do not see this for
+themselves. Map tiles or a link to an external map remain possible later (see `ROADMAP.md`).
 
 ## v0.0.1: clock note
 
@@ -539,7 +578,7 @@ is one-way (staff to employees); replies, push and e-mail are later roadmap item
   after the day state and never delay a registration, again after every registration and
   whenever the app returns to the foreground (`visibilitychange`).
   On Mensen, a second view `?view=berichten` holds the compose card (Eén persoon via the name
-  search, Een school, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
+  search, Eén vestiging, Iedereen for HR and admins only; 1 to 1000 characters with a live counter
   and the server's rule checked client-side; submitting shows every problem at once, and
   "Verstuurd." is a status region that is always in the page) and the sent list (audience, author,
   date and time, "x van y gelezen", the text or "Deze tekst is niet meer bewaard.", "Ingetrokken
@@ -552,7 +591,7 @@ Employees consult their own history (lastenboek 6.5) on `/mijn-uren`: a quiet te
 bottom of E4 and E7 opens a screen with this week and the three weeks before it, one week at a
 time ("Week ervoor" / "Week erna", no date pickers). One row per day with events or contract
 time (`ma 24 nov · 07:42 – 15:30 · 7 u 18`) with the marks "aangepast", "geen start", "niet
-gestopt", "bezig" (today, started and not stopped) and "buiten de school", and the totals of the
+gestopt", "bezig" (today, started and not stopped) and "buiten de vestiging", and the totals of the
 week (worked, contract, difference; the current week says "(tot vandaag)").
 
 - **Server**: `POST /api/hours/my` (`my_hours(from, to)`) is for any signed-in person and reads
@@ -564,7 +603,7 @@ week (worked, contract, difference; the current week says "(tot vandaag)").
   today is refused. The answer names that today and
   holds no coordinates, no correction reasons or authors (only that a day was corrected) and
   nothing of other people; start and stop are `HH:MM` on the wall clock of the organisation time
-  zone. "Buiten de school" is only for a registration strictly outside the zone; an inaccurate
+  zone. "Buiten de vestiging" is only for a registration strictly outside the zone; an inaccurate
   location reading is not flagged here (the staff overview keeps counting it). Reading writes no
   audit row.
 - **Days and weeks**: a day is listed when it has events or corrections, or (up to and including
@@ -572,6 +611,218 @@ week (worked, contract, difference; the current week says "(tot vandaag)").
   totals of the running week, and a start on a past day without a stop counts minutes until now
   (marked "niet gestopt") until a manager corrects it. Every week (Monday to Sunday) of the period
   has its totals. The weeks on screen follow the organisation's today, not the date of the device.
+
+## Margin on the daily difference
+
+Is 08:01-17:00 one minute short, or on time? The organisation sets a tolerance in minutes
+(`organisation_settings.difference_margin_minutes`, 0 to 60, default 0); a school may override it
+(`site.difference_margin_minutes`, NULL = as the organisation). Both live next to the signal
+settings (Instellingen › Organisatie and › Vestigingen) and are audited like them (field names only).
+
+- **Semantics** (`domain::margined_deviation`, pure): the margin applies to the difference of one day
+  only. A day with contract minutes whose |worked - contract| is at most the margin counts as 0;
+  one minute over, the full difference counts (the margin is not subtracted). A day without
+  contract minutes is unaffected. The person, week and period totals of "Verschil" are the sums of
+  the days' margined differences (Uren and Mijn uren).
+- **Never margined**: worked minutes ("Gewerkt"), registered start and stop times, and the payroll
+  export, which keeps exact minutes.
+- **Which margin**: resolved with the signal settings (`domain::settings_at`, `most_lenient`): the
+  school of the day's first recorded effective event; without a recorded event, the largest margin
+  of the person's employee schools; without schools, the organisation's.
+
+## Groups of sites
+
+A group ("Groep") collects sites: the campuses of one school, or a region (table `site_group`,
+`site.group_id`; migration `site_group`). A site is in at most one group; the clock check is
+unchanged (a group has no coordinates). The UI word for a site stays "vestiging".
+
+- **Admins only** (server side, `server::site_groups`): Instellingen › Vestigingen has a section
+  "Groepen" with every group and its sites, "Nieuwe groep" (name, "Kostenplaats (optioneel)"),
+  rename and change of the cost centre, and "Verwijderen" only for an empty group (409, "Maak de
+  groep eerst leeg."; the foreign key is `RESTRICT` as a second guard). A site gets its group in its
+  own editor (select "Groep", "Geen groep"; `set_site_group`). Every mutation writes an `audit_log`
+  row with ids only: `site_group.created`, `site_group.updated` (fields `name`, `cost_centre`),
+  `site_group.deleted`, `site.group_changed` (field `group_id`).
+- **Filter rule** (`site_groups::sites_in_scope`, the one place a group becomes sites): the active
+  sites of the group intersected with the caller's scope. Admins and HR get all of them, a manager
+  only the sites they manage, so a group never shows a site outside the scope; a manager who has no
+  site in a group does not see the group in the filters at all (`site_groups::options`, sent as
+  `StaffContext.groups` with only the caller's sites). An unknown group is a 404.
+- **Screens**: Vandaag (the school select gets an optgroup "Groepen", entries "Groep: {naam}",
+  `/api/staff/today/group`) and Uren, Overzicht (a chip "Groep: {naam}" after the school chips,
+  `/api/hours/overview/group`). Opvolging keeps the school chips only: it follows one period per
+  school. Export (HR and admins) has a chip "Groep: {naam}" that selects or clears all sites of the
+  group in the selection (the sites come from `StaffContext.groups`; the export itself still checks
+  the chosen sites on the server).
+- **Export**: `ExportRow` has `group_name` and `group_cost_centre` of the site where the day was
+  worked (empty without a group). Profile fields `group_name` and `group_cost_centre` (per day only);
+  the shipped profiles `generic-csv` and `generic-xlsx` end with these two columns. API v1
+  `GET /periods` returns them per site next to `cost_centre`.
+
+## Days off
+
+School holidays, public holidays and closed days (table `day_off`, Instellingen › Vrije dagen, admins
+only). On a day off the contract minutes of that day count as 0, so a person gets no "Geen start", no
+negative difference and no early or late stop; worked minutes stay exact and still show, and work on a
+day off simply counts as a positive difference.
+
+- **One rule** (`server::days_off::DaysOff::{covering, contract_minutes}`): an entry for the whole
+  organisation always applies. An entry for a school applies when that school decides the day: the
+  school of the day's first effective event (the same rule as the margin and the signal settings,
+  `signals::day_site`). Without an event the day is off only when it is off for ALL of the person's
+  employee schools, so somebody who works at two schools, one of them open, still gets the signals.
+  A person without schools only has the organisation-wide entries.
+- **Callers** (all contract minutes of a day go through it): the Uren overview and Mijn uren
+  (`compute_day`, `day_facts`), the stop screen, the Uren day detail and Vandaag (through
+  `stop_deviation_of` and `day_statuses`). A day off without events is not listed in Uren.
+- **Export**: rows come from the same overview, so a day off has 0 scheduled minutes; with the
+  contract time basis the hours of such a day are 0 and a day off without work has no row.
+- **Staff views**: `DayHoursDto.day_off` and `MyDayDto.day_off` carry the label (Uren chip "Vrije
+  dag" with the label as title, contract "-"; Mijn uren mark "vrije dag"); `TodayStatusDto::DayOff`
+  keeps the person out of "Aandacht nodig" and the counters.
+
+## Periodic follow-up
+
+An overview for managers, HR and admins of too many and too few hours per person over the last
+closed period: tab "Opvolging" in Uren. Notifying managers and HR through Web Push is described under "Web Push for managers".
+
+- **Frequency**: `organisation_settings.follow_up_period` (`week` default, `two_weeks`, `month`) and a
+  nullable override `site.follow_up_period` (NULL = as the organisation), set in the Signals card and
+  the school form, audited by field name. With a school selected that school's effective frequency
+  applies; with "Alle vestigingen" the organisation's frequency applies to everyone in scope (a
+  school's own frequency shows only in the view of that school).
+- **Periods** (`domain::follow_up`, pure): `period_containing` and `previous_period`. Weeks run Monday to
+  Sunday; a month is a calendar month; two-week periods are two ISO weeks counted from the anchor
+  Monday 2024-01-01 (also before it), so they never shift.
+- **Server** (`server::follow_up::follow_up(site, back)`, `api::follow_up`): `back` 0 is the last
+  closed period (the one before the period that contains today), 1 the one before it, up to 520.
+  The totals are those of the Uren overview itself (`hours::hours`: day totals, days off as 0 contract,
+  the margin per day), so nothing is computed twice. Only people with a contract whose difference is
+  not 0 are listed, split into "Te veel" and "Te weinig", largest absolute difference first. Scope as
+  Uren: managers their own sites (another school is forbidden), HR and admins everyone.
+
+## Web Push channel and "forgot to stop"
+
+The first use of Web Push: a generic channel (subscriptions, sender, scheduler) and one notice on
+it. Later notices (manager notice for early or late stops, a follow-up period that closed) reuse
+the channel: build a `push::Notice`, call `server::push::Sender::send`.
+
+- **Crate `push`** (no database, no personal data of its own): `VapidKey` (load, generate, public
+  key), `validate_subscription`, `Notice`, the `Transport` trait and `WebPush`, its real
+  implementation. Built on `web-push-native` (RFC 8030 with VAPID RFC 8292, `aes128gcm` payload
+  encryption RFC 8291; pure Rust, no OpenSSL) and the `reqwest` (rustls) client the app already
+  has. `Transport` is a trait so tests record instead of connecting.
+- **Configuration**: `VAPID_KEY_FILE` (0600 file `vapid:<base64url private key>`, like the other key
+  files) and `VAPID_SUBJECT` (`mailto:` or https URL), both or neither. Without them the channel
+  is off: `push_config` says `available: false`, the UI hides the opt-in, and the schedulers only
+  have something to do when the e-mail channel is on (see "E-mail channel"); the startup log says
+  `notice schedulers started` with `web_push=false`. `admin generate-vapid-key` makes the key. The public key reaches
+  the browser through `push_config`; key material is never logged.
+- **Data** (migration `web_push`): `push_subscription` (id, person_id, `endpoint_enc` and `keys_enc`
+  encrypted with associated data `push_subscription || endpoint | keys || id`, `endpoint_hash` =
+  HMAC with the blind-index key, unique, created_at, last_success_at, failed_count). Re-subscribing
+  the same browser updates the row (also when another person signs in on that browser: it moves);
+  at most 10 per person, the oldest dropped. Deleted on 404/410, on opt-out, on deactivating the
+  person (`person::set_active`), and after 10 failed sends in a row. `push_notice_sent`
+  (person_id, kind, day; primary key on all three, sent_at) lets each notice go at most once per
+  person per day, also with several instances; purged after 90 days with the retention purge.
+- **Server functions** (`api::push`, the signed-in person only, any role): `push_config`,
+  `subscribe_push(endpoint, p256dh, auth)`, `unsubscribe_push(endpoint)` (only the own one),
+  `push_status`. No audit (self-service, no manager action). Subscribing validates: https only on
+  the default port, no credentials, at most 2048 characters, no local name (`localhost`, `.local`,
+  `.internal` ...), no IP literal that is not public (loopback, private, link-local, CGNAT,
+  unique local, mapped IPv4 ...), `p256dh` a valid uncompressed P-256 point, `auth` 16 bytes. The
+  sender's HTTP client also refuses to connect to a non-public address (custom resolver) and never
+  follows redirects, so a name that resolves to the internal network leads nowhere.
+- **Sender** (`server::push::Sender`): loads the person's subscriptions, sends the payload
+  `{title, body, url, tag}` (built from i18n on the server) with TTL 4 hours and urgency normal, 10
+  seconds timeout, at most 8 deliveries at the same time. 404/410 deletes the subscription, other
+  failures count in `failed_count`; logs carry subscription ids only. Sending never happens in a
+  request path.
+- **Scheduler** (`server::forgot_stop`): every 5 minutes, when the channel is on, over the active
+  people who have a subscription. The decision is `domain::forgot_stop_since` (pure, unit tested):
+  for a day that is open (last effective event a start) it returns the start when the worked time so
+  far (breaks deducted) reaches the contract minutes of the day plus the difference margin plus a
+  30 minutes grace, or when `domain::missing_signal` says "Niet gestopt" (`missing_stop_after`
+  minutes after the start), whichever comes first. The inputs are the ones of Vandaag
+  (`staff::day_statuses` fills `DayStatus::forgot_stop`): effective events with corrections, days
+  off (contract 0, so only the second rule), the margin and signal settings of the school of the
+  day and its break rule. Only today's open day counts (an earlier forgotten day is already
+  "Niet gestopt" on Vandaag). The notice is claimed in `push_notice_sent` first and sent only by
+  whoever inserted the row. Notice: "Nog aan het werk?" / "Je bent om {start} gestart en nog
+  niet gestopt. Vergeten te stoppen?", url `/`, tag `forgot-stop`.
+- **Client**: `public/sw.js` shows the notification (`push`) and focuses or opens the app
+  (`notificationclick`, same-origin paths only). The "Meldingen" card on E4 (see DESIGN.md) asks
+  for the permission only after the tap, subscribes through the service worker and hands endpoint
+  and keys to `subscribe_push`. The browser glue is `client/glue/push.rs` (wasm-bindgen, no
+  inline script, so the CSP stays as it is).
+- **Tests**: unit (domain decision, validation, VAPID file, config), sqlx (repository, validation
+  through the server logic, encrypted storage in the dump check, cap, idempotency, scheduler with a
+  recording transport, a 410 deleting the subscription), e2e (the card renders, the blocked path,
+  and subscribing when the browser allows it; delivery itself is never tested).
+
+## Web Push for managers
+
+Two more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
+to `forgot_stop`; shared loop `push::spawn_scheduler` and delivery `push::Deliveries`). Never in a
+request: clocking does not wait for push.
+
+- **Early or late stop.** For managers with a subscription, the employees of their schools are
+  taken through `staff::day_statuses` (`DayStatus::stop`, `stop_at`, `day_site` are new). A stop
+  at least 10 minutes old (and at most 2 hours; in the first 15 minutes after local midnight also
+  the end of the day before is scanned) goes to the managers of `day_site`, the school that
+  decides the day (first event's school, when the person still works there; otherwise the
+  person's current schools), never to the employee
+  themselves, never to HR or admins for every stop. Claim per (manager, stop event id, kind
+  `stop-deviation`) in the new table `push_event_notice` (ids and `sent_at` only, no foreign key
+  on `event_id` since a correction can add the stop), released when nothing was delivered, purged
+  after 90 days with `push_notice_sent`. Payload: "Vroeger gestopt" / "Later gestopt", body "{name}
+  stopte {duration} vroeger dan het contract." plus " Er is een reden." when a `clock_note`
+  exists, url `/beheer`. The name is decrypted at send time and only travels in the encrypted
+  payload (RFC 8291); the reason text is never read into the payload (only whether a note exists,
+  without decrypting it). A name that cannot be decrypted skips that notice (claim released). A
+  stop made or moved by a correction is not told about (`stop_at` is `None` for it), so a manager
+  is not told about their own correction. Claims are one `INSERT ... unnest ... ON CONFLICT DO
+  NOTHING RETURNING` per run, and only people with a recorded stop in the last 2 hours have their
+  day worked out.
+- **Follow-up period closed.** On the first day of a new period (`closed_on_eve`), from 07:00
+  organisation time, per recipient: HR members (all active schools) and managers (their schools;
+  somebody both is HR), per period kind among the schools' effective periods (a school's own
+  frequency, else the organisation's). The count is the people outside the margin of
+  `follow_up::follow_up` for those schools, merged by person. Claim in `push_notice_sent` with
+  kind `follow-up-{period}` and day = the period's last day, made before the count and kept when
+  the count is 0 (so it is counted once, not every minute); the people of a school are worked out
+  once per run and merged per recipient. Payload "Opvolging klaar", "{n} mensen werkten te veel
+  of te weinig in {period}.", tag `follow-up-{period}-{last day}`, url `/beheer/uren?tab=opvolging` (`?tab=` on
+  `/beheer/uren` opens the tab). Missed when the server is down the whole first day.
+- **Switch**: one per person (the existing subscription); the "Meldingen" card is shown to staff in
+  Instellingen, Mijn toestellen, with the text of what they can get (`StaffContext.notices`):
+  managers (also with HR) the full text, HR only "Krijg een melding wanneer een opvolgingsperiode
+  afloopt.", an admin without manager or HR role no card. No per-kind settings yet.
+- **Delivery limits**: all schedulers share one limit of 4 people at a time (in the `Sender`); a
+  queued delivery is never cancelled when a run ends early, and an error for one person is logged
+  and skipped, never ending the run.
+
+## Reason for an early or late stop
+
+A stop that leaves the day outside the margin (above) gets an optional reason from the employee,
+and the manager sees it in the app. No migration: the reason is a `clock_note` on the stop event.
+
+- **Decision** (`domain::stop_deviation`, pure; `StopDeviation::{Early, Late}(minutes)`): the last
+  effective event of the day is a stop, the person has contract minutes that weekday and the
+  margined difference (`margined_deviation`, same margin as above) is not 0. Worked minutes are
+  those of the day so far with the break rule of the school that applies. Exactly at the margin is
+  no signal. The server decides in one place for all callers (`server::signals::stop_deviation_of`):
+  the stop itself (`clock_for`), the note check (`add_note_for`), "Vandaag" and the Uren day
+  detail, so they cannot drift. Corrections change the staff views, not the employee screen.
+- **Stop response**: `ClockResult.stop_deviation`; the stop is always recorded first. The
+  employee screen is E6b; with an out-of-zone stop one combined E6 with one reason field.
+- **Storage**: `clock_note` as for an out-of-zone event, so it is encrypted (`clock_note || note ||
+  id`), one per event, same day only, refused after validation, same free-text rules, and purged
+  with the coordinates. `add_clock_note` accepts a stop in the zone when it was early or late.
+- **Staff** (existing scope rules): `TodayRowDto.stop_deviation` and `DayDetailDto.stop_deviation`;
+  Vandaag lists the person under "Aandacht nodig" with the chip and the reason, the Uren day detail
+  shows the chip and the reason. Managers also get a Web Push (see "Web Push for managers"); exceptions: ROADMAP.
 
 ## v0.0.1: signals for missing registrations (lastenboek 6.1)
 
@@ -587,7 +838,7 @@ problem is now configurable, and the app draws attention to it.
   recorded effective event; without events, the most lenient of the person's employee schools
   (off as soon as one school is off, else the latest start time, the largest stop time); without
   schools, the organisation. Configuration, not personal data, so plaintext. Admins change them
-  under Instellingen › Organisatie ("Signalen") and › Scholen; the audit rows (`settings.updated`,
+  under Instellingen › Organisatie ("Signalen") and › Vestigingen; the audit rows (`settings.updated`,
   `site.updated`) name the changed fields only, and an unchanged save writes nothing.
 - **Decision** (`domain::missing_signal`, pure): a day with an open start is "niet gestopt" once
   the day is over, or today once `missing_stop_after_minutes` have passed since the open start; a
@@ -611,3 +862,161 @@ problem is now configurable, and the app draws attention to it.
   the person was created (`person.created_at`; moving someone to another school does not change
   that).
 - No push or e-mail (roadmap); the API gets nothing new.
+
+## Impersonation (view-only)
+
+An admin looks along as an employee or manager to help them: the app shows exactly what that
+person sees. Decided 2026-12-07: **view-only**. Time events are legal records, so an admin never
+clocks, notes or changes anything as someone else.
+
+- **Who**: only admins start it. Targets are active people whose roles are only employee and/or
+  manager: never admin or HR, never the admin themselves, never inactive people (checked again on
+  every request, so a target who is deactivated or promoted ends it at once).
+- **Start**: `POST /api/impersonation/start` (person id, reason). Needs the step-up passkey check
+  of the last five minutes (`reauth-required`, 403, like sensitive device changes) and a reason of 5
+  to 500 characters by the free text rules (`domain::check_look_along_reason`), stored encrypted
+  (`impersonation.reason_enc`, associated data `impersonation || reason || id`). It cannot be
+  nested, and it uses up the passkey check (one check, one start).
+- **Session**: the session keeps the admin's own login (`session::current`) and gets an
+  `ImpersonationMark { id, target_id, started_at, expires_at }`. `session::effective` (used by
+  `auth::current_user`, `require_staff`, `require_admin`, `/api/auth/me`) is the target, as a
+  `SessionUser` with `impersonated_by: Some(admin)` and the kind of the target (staff for a
+  manager, employee otherwise). The step-up check, signing out and ending use the real person.
+  Reads therefore run as the target, and the admin is not an admin in there (admin pages answer 403).
+- **Expiry**: 30 minutes hard (`IMPERSONATION_MAX_MINUTES`), checked on the server on every
+  request; it also ends on logout, when the admin stops (`POST /api/impersonation/end`, "Stoppen
+  met meekijken") and when the admin or target stops being eligible. The session then simply is the
+  admin's again (not signed out). The `impersonation` row is the source of truth on every request (open, this admin, this target, not past `expires_at`); a mark in the session without such a row is dropped, so a session saved by a concurrent request cannot bring an ended one back. Losing the admin role or an ineligible target ends it as `revoked`. The banner polls `POST /api/impersonation/status` every 30 seconds
+  and returns to Mensen when it ended. A session that lapses without a logout leaves a row without
+  `ended_at` whose `expires_at` has passed; there is at most one open row per admin (partial unique
+  index) and the admin's next start closes it (`expired` once past its limit, else `replaced`, with an `impersonation.end` row). A deactivated admin's rows stay open
+  but harmless (the session is gone).
+- **The guard** (fail closed, not per function): the session guard in `server/auth.rs`
+  (`HttpGuard::view_only_refusal`) runs on every request. While the session is in impersonation mode
+  only `server::impersonation::VIEW_ONLY_ALLOWED` and pages or assets (GET/HEAD outside `/api/`) pass;
+  everything else, including server functions that do not exist yet, gets `403 view-only`
+  (`api::impersonation::VIEW_ONLY`, shown as "Dit kan niet terwijl je meekijkt."). An unreadable
+  mark, or no database to audit with, refuses too. The public API (`/api/v1/`, API keys) is not
+  touched. A new server function is refused while looking along until it is added to the list;
+  a test checks that every listed name is a declared server function and that known mutations
+  stay refused.
+- **Allowlist** (reads, plus ending and signing out): `/api/health`, `/api/auth/me`,
+  `/api/auth/logout`, `/api/impersonation/end`, `/api/impersonation/status`, `/api/branding`,
+  `/api/setup/required`, `/api/geocode/enabled`, `/api/clock/today`, `/api/hours/my`,
+  `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,
+  `/api/days-off`, `/api/follow-up`, `/api/staff/context`, `/api/staff/today`,
+  `/api/staff/today/group`, `/api/staff/today/signal-count`, `/api/staff/people`,
+  `/api/staff/devices`, `/api/hours/overview`, `/api/hours/overview/group`, `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
+  `/api/hours/period-status`.
+- **Audit**: table `impersonation` (id, admin_id, target_id, reason_enc, started_at, expires_at,
+  ended_at, end_reason `ended|expired|logout|revoked|replaced`); the only allowed update ends a row once (trigger),
+  no deletes. `audit_log` rows (actor = the admin, entity `person` = the target, ids only):
+  `impersonation.start` (field `reason`), `impersonation.end` (field = how it ended),
+  `impersonation.request` for every request to `/api/` made meanwhile and `impersonation.refused`
+  for every refused one, with the function path in `changed_fields` (only declared server function paths, else `/api/<unknown>`; never a payload; the banner's
+  status poll is not recorded). Per-request rows are cheap enough: only an admin looking along
+  writes them.
+- **UI**: Mensen, a person's panel, admins only and only for eligible people: "Meekijken als
+  {voornaam}" opens a form (reason, then "Starten"; the passkey check is asked when needed) and
+  goes to the person's home. A banner on every screen (not dismissable) names who looks along as
+  whom and until when. Buttons that would change something stay visible and show the refusal when
+  used; the START/STOP button is disabled with "Meekijken: je kan niet starten of stoppen.".
+- Key rotation does not rotate `impersonation.reason_enc` (the row is append-mostly), like
+  correction reasons.
+
+## E-mail channel
+
+An optional second channel for the notices of the Web Push channel, for people Web Push does not
+reach. Decided by the owner: optional, configured by an admin in the platform settings. **Not in
+scope: a per-person opt-out or choice of channel**; that comes with the later settings cascade
+(person-level overrides), which will also decide who may get which notice.
+
+- **Settings** (Instellingen > E-mail, admin only; migration `email_channel`, columns on
+  `organisation_settings`): `smtp_enabled` (default off), host, port, security (`starttls`, `tls`,
+  `none`), user name, password, sender address and name. Host, port, security and sender are
+  organisation configuration (plaintext, like site data). The user name and the password are
+  credentials: `smtp_username_enc` and `smtp_password_enc`, encrypted with associated data
+  `organisation_settings || smtp_username | smtp_password || the uuid of row 1` (`...0001`). The
+  password is never returned: `EmailSettingsDto` has `has_password` only, the form shows
+  "Wachtwoord ingesteld" with "Wachtwoord vervangen" and "Wachtwoord verwijderen", and saving
+  without a new password keeps the stored one (`PasswordInput::Keep`). Database configuration
+  only: there are no environment variables for SMTP (a secret in the settings table is encrypted
+  like every other personal field, and one place to configure keeps the screen honest).
+- **Validation** (`domain::mail::check_smtp`, one check for the form and the server, unit tested):
+  host name or IPv4 address, port 1 to 65535, a server and a sender address are required while the
+  channel is on, address with one `@` and a host with a dot, no control characters in any text
+  (no header injection), and security `none` only for `localhost` or `127.0.0.1`.
+- **Server functions** (`api::email`): `email_settings` / `save_email_settings` (`/api/admin/email`),
+  `send_test_mail` (`/api/admin/email/test`) all admin only, checked on the server; `my_email` /
+  `save_my_email` (`/api/email/me`, the signed-in person, any role). All refused while an admin looks
+  along (`KNOWN_REFUSED`: an address is personal data). Saving writes `audit_log` `settings.updated`
+  with the changed field names (`smtp_host`, `smtp_password` ...) and no values, in the same
+  transaction; an unchanged save writes nothing. The test mail writes `settings.email_tested`; it goes
+  to the caller's own address with the saved settings (also while the channel is off, so it can be
+  checked first) and answers sent, not configured, no address or failed.
+- **Addresses**: `person.email_enc` (existing column, now used), encrypted with associated data
+  `person || email || id`. A person sets or removes their own address under "Meldingen" (shown
+  only while the channel is on; for an admin without notices as a card of its own in Mijn toestellen,
+  where the test mail goes). Audit `person.email_updated` (ids only).
+- **Who gets what, and where it is decided**: the recipient queries
+  (`store::repo::push::reachable_people`, `reachable_managers`, `reachable_hr`, one SQL fragment)
+  take `Channels { push, email }` from `Sender::channels`: a person is reachable with a subscription
+  (Web Push configured) or, with the e-mail channel on and usable, with an address. At delivery
+  `Sender::deliver` (`server/push.rs`) sends by Web Push when the person has subscriptions (success
+  or failure is final for that run: no mail on top) and otherwise by e-mail
+  (`server::mail::deliver_notice`). The claim tables are unchanged and reused (`push_notice_sent`,
+  `push_event_notice`): claim, deliver by one channel, release the claim when nothing was delivered,
+  so the next run tries again and a notice goes at most once. Without Web Push configured (no
+  `VAPID_*`) the schedulers still run and every reachable person is mailed.
+- **Mail**: `server::mail`. `Mailer` trait (`SmtpMailer` over `lettre` with tokio and rustls, ring;
+  no native-tls, no OpenSSL; a fake in tests); one connection per mail, 10 seconds per command.
+  A `push::Notice` becomes the mail: the title is the subject, the text and "Open de app: {origin}{url}"
+  the body, plain text only (no HTML, images or tracking). Deliveries share the existing limits
+  (4 people at a time, `Deliveries`). Logs carry person ids and the outcome (`invalid` or `failed`),
+  never an address, text or credential. The stop notice names the employee in the text, as in the
+  push payload; unlike the push payload it travels by SMTP, which is not end-to-end encrypted:
+  what the operator's mail provider can read is the operator's choice.
+- **Verified addresses** (migration `email_verification`): a self-service address is only used once
+  its owner confirmed it, so nobody can have notices (they name employees) mailed to somebody else.
+  Saving stores the address as `person.email_pending_enc` (encrypted, associated data
+  `person || email_pending || id`; the confirmed one is cleared at once) and mails a 6-digit code.
+  The code is stored only as an HMAC with the blind-index key (`email_verification.code_hmac`, bound
+  to the person), expires after 30 minutes, allows 5 tries (counted before the comparison) and at
+  most 3 codes are issued per person per day (a removed address does not reset it). The HMAC is
+  set to NULL when the code is confirmed, locked out or removed, and rows are deleted a day after
+  they expired by the daily location purge job. Saving an address while the channel is off or not
+  filled in changes nothing (`ChannelOff`). Addresses stored before this change are not
+  confirmed: those people enter them again. A right code
+  moves the address to `email_enc` and sets `email_verified_at` (`person.email_verified` audit row).
+  `reachable!`, `person::email_of` and `deliver_notice` use only confirmed addresses; the admin test
+  mail goes to the admin's confirmed address. The card says "Niet ingesteld", "Wacht op bevestiging:
+  vul de code in" or "Bevestigd". `/api/email/me/confirm` is `KNOWN_REFUSED` like the other two.
+  `admin rotate-key` also re-seals `email_pending_enc`.
+- **Sending limits**: only a rejection of the recipient (SMTP 550, 551 or 553, or an address that
+  does not parse) is `MailError::Invalid`: the claim is kept, so it is not tried every run. Lettre
+  does not say which command an answer belongs to, so a 550 for the sender would also count as a
+  recipient rejection; the other permanent answers (535 and 530 login, 534, 554) and TLS errors, a
+  sender that does not parse, a security mismatch and a blocked resolved address are
+  `MailError::Config`; unreachable, slow and 4xx answers are `Failed`. `Failed` and `Config` release
+  the claim and open the breaker.
+  The server name is resolved once, every address is checked and the connection goes to the first
+  one (`builder_dangerous(ip)` with `Tls::Required` for STARTTLS or `Tls::Wrapper` for TLS built from
+  the host name, so SNI and the certificate are still checked against the name): no DNS rebinding. The whole send has a 30 s
+  timeout, mail has its own semaphore of 2 (the `people` permit is given up before a mail is sent, so
+  a slow SMTP server never holds up Web Push), and a per-run circuit breaker skips mail for the rest
+  of the run after the first transient failure (those claims are released). An unreadable SMTP
+  configuration is logged once per process. The admin test mail is limited to one per 30 seconds per
+  admin (counted from `settings.email_tested` audit rows). The host may not be loopback, link-local
+  (169.254.0.0/16, the cloud metadata address), unspecified, multicast or broadcast, as a literal or
+  as any address it resolves to; only `localhost` / `127.0.0.1` with security `none` is allowed.
+  Private ranges stay allowed (an internal relay).
+- **The user name is returned to the admin form on purpose** (`EmailSettingsDto.username`): it is
+  not a secret on its own, the admin needs to see what is stored, and only the password never leaves
+  the server. `Debug` of the password and settings types is redacted by hand.
+- **Tests**: unit (domain checks, form validation, the notice as a mail), sqlx (toggle off: no
+  mail; a person with Web Push: no mail; without a subscription and with an address: one mail and
+  the claim kept; a failing mailer: the claim released and the next run delivers; Web Push off;
+  a manager by e-mail for the stop notice; only admins read, save and test; the password never in the
+  DTO and encrypted in a full dump; audit rows; the test mail to the caller's own address; the own
+  address encrypted), e2e (Instellingen > E-mail, screenshot `51-email-settings`; nothing is sent, there
+  is no SMTP in CI).

@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use chrono::{NaiveDate, NaiveTime};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::error::ExportError;
 
@@ -84,6 +85,10 @@ pub enum Field {
     ContractType,
     #[serde(rename = "site_code")]
     SiteCode,
+    #[serde(rename = "group_name")]
+    GroupName,
+    #[serde(rename = "group_cost_centre")]
+    GroupCostCentre,
     #[serde(rename = "date")]
     Date,
     #[serde(rename = "start")]
@@ -120,6 +125,8 @@ impl Field {
             Field::PersonName => "person_name",
             Field::ContractType => "contract_type",
             Field::SiteCode => "site_code",
+            Field::GroupName => "group_name",
+            Field::GroupCostCentre => "group_cost_centre",
             Field::Date => "date",
             Field::Start => "start",
             Field::Stop => "stop",
@@ -139,7 +146,13 @@ impl Field {
     fn per_day_only(self) -> bool {
         matches!(
             self,
-            Field::SiteCode | Field::Date | Field::Start | Field::Stop | Field::SourceMode
+            Field::SiteCode
+                | Field::GroupName
+                | Field::GroupCostCentre
+                | Field::Date
+                | Field::Start
+                | Field::Stop
+                | Field::SourceMode
         )
     }
 }
@@ -308,7 +321,65 @@ fn parse_duration(s: &str) -> Option<DurationFormat> {
     }
 }
 
-fn resolve_format(field: Field, raw: Option<&str>) -> Result<ColumnFormat, String> {
+/// One thing wrong with a profile or with applying it. The `Display` text is the English
+/// message of the public API; the UI translates from the variant and its values.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ProfileProblem {
+    #[error("profile_version {found} is not supported (expected {expected})")]
+    UnsupportedVersion { found: u32, expected: u32 },
+    #[error("name must not be empty")]
+    EmptyName,
+    #[error("at least one column is required")]
+    NoColumns,
+    #[error("separator must be one ASCII character other than a quote or newline (got `{found}`)")]
+    BadSeparator { found: String },
+    #[error("decimal_separator must be `,` or `.` (got `{found}`)")]
+    BadDecimalSeparator { found: String },
+    #[error("separator and decimal_separator must differ")]
+    SeparatorsEqual,
+    #[error("encoding windows-1252 only applies to csv")]
+    EncodingOnlyCsv,
+    #[error("bom only applies to utf-8")]
+    BomOnlyUtf8,
+    #[error("sheet_name `{found}` is not a valid sheet name")]
+    BadSheetName { found: String },
+    /// `column` counts from 1.
+    #[error(
+        "column {column} `{header}`: field `{field}` is not available with granularity per_period"
+    )]
+    FieldNotPerPeriod {
+        column: usize,
+        header: String,
+        field: String,
+    },
+    #[error("column `{field}`: bad date pattern `{pattern}`")]
+    BadDatePattern { field: String, pattern: String },
+    #[error("column `{field}`: bad time pattern `{pattern}`")]
+    BadTimePattern { field: String, pattern: String },
+    #[error(
+        "column `{field}`: unknown duration format `{format}` \
+         (use minutes, hours_decimal, hours_decimal(0..6) or hh:mm)"
+    )]
+    BadDurationFormat { field: String, format: String },
+    #[error("column `{field}` does not take a format (got `{format}`)")]
+    FormatNotAllowed { field: String, format: String },
+    #[error("a `code` column needs `[codes] worked = \"...\"`")]
+    CodeColumnNeedsWorked,
+    #[error("code mappings must not be empty")]
+    EmptyCodeMapping,
+    /// The text is not TOML, or has unknown or missing keys; `detail` is the parser's message.
+    #[error("profile is not valid TOML or has unknown/missing keys: {detail}")]
+    Parse { detail: String },
+    #[error("the profile has no code mapping for `{kind}`")]
+    MissingCode { kind: String },
+    #[error("value cannot be represented in the profile encoding ({encoding})")]
+    Unencodable { encoding: String },
+    #[error("cannot format a value: {detail}")]
+    Format { detail: String },
+}
+
+fn resolve_format(field: Field, raw: Option<&str>) -> Result<ColumnFormat, ProfileProblem> {
     let name = field.name();
     match field {
         Field::Date | Field::PeriodFrom | Field::PeriodTo => {
@@ -316,7 +387,10 @@ fn resolve_format(field: Field, raw: Option<&str>) -> Result<ColumnFormat, Strin
             if sample_ok(|s| write!(s, "{}", NaiveDate::MIN.format(p))) {
                 Ok(ColumnFormat::Date(p.to_owned()))
             } else {
-                Err(format!("column `{name}`: bad date pattern `{p}`"))
+                Err(ProfileProblem::BadDatePattern {
+                    field: name.to_owned(),
+                    pattern: p.to_owned(),
+                })
             }
         }
         Field::Start | Field::Stop => {
@@ -324,25 +398,27 @@ fn resolve_format(field: Field, raw: Option<&str>) -> Result<ColumnFormat, Strin
             if sample_ok(|s| write!(s, "{}", NaiveTime::MIN.format(p))) {
                 Ok(ColumnFormat::Time(p.to_owned()))
             } else {
-                Err(format!("column `{name}`: bad time pattern `{p}`"))
+                Err(ProfileProblem::BadTimePattern {
+                    field: name.to_owned(),
+                    pattern: p.to_owned(),
+                })
             }
         }
         Field::Break | Field::Worked | Field::Contract | Field::Amount => {
             let f = raw.unwrap_or("hours_decimal");
             parse_duration(f)
                 .map(ColumnFormat::Duration)
-                .ok_or_else(|| {
-                    format!(
-                        "column `{name}`: unknown duration format `{f}` \
-                     (use minutes, hours_decimal, hours_decimal(0..6) or hh:mm)"
-                    )
+                .ok_or_else(|| ProfileProblem::BadDurationFormat {
+                    field: name.to_owned(),
+                    format: f.to_owned(),
                 })
         }
         _ => match raw {
             None => Ok(ColumnFormat::Text),
-            Some(f) => Err(format!(
-                "column `{name}` does not take a format (got `{f}`)"
-            )),
+            Some(f) => Err(ProfileProblem::FormatNotAllowed {
+                field: name.to_owned(),
+                format: f.to_owned(),
+            }),
         },
     }
 }
@@ -355,25 +431,24 @@ impl Profile {
         let mut errors = Vec::new();
 
         if raw.profile_version != SUPPORTED_PROFILE_VERSION {
-            errors.push(format!(
-                "profile_version {} is not supported (expected {SUPPORTED_PROFILE_VERSION})",
-                raw.profile_version
-            ));
+            errors.push(ProfileProblem::UnsupportedVersion {
+                found: raw.profile_version,
+                expected: SUPPORTED_PROFILE_VERSION,
+            });
         }
         if raw.name.trim().is_empty() {
-            errors.push("name must not be empty".into());
+            errors.push(ProfileProblem::EmptyName);
         }
         if raw.columns.is_empty() {
-            errors.push("at least one column is required".into());
+            errors.push(ProfileProblem::NoColumns);
         }
 
         let separator = match raw.separator.as_bytes() {
             [b] if b.is_ascii() && !matches!(b, b'"' | b'\n' | b'\r') => *b,
             _ => {
-                errors.push(format!(
-                    "separator must be one ASCII character other than a quote or newline (got `{}`)",
-                    raw.separator
-                ));
+                errors.push(ProfileProblem::BadSeparator {
+                    found: raw.separator.clone(),
+                });
                 b';'
             }
         };
@@ -381,20 +456,20 @@ impl Profile {
             "," => ',',
             "." => '.',
             other => {
-                errors.push(format!(
-                    "decimal_separator must be `,` or `.` (got `{other}`)"
-                ));
+                errors.push(ProfileProblem::BadDecimalSeparator {
+                    found: other.to_owned(),
+                });
                 ','
             }
         };
         if raw.format == Format::Csv && separator == decimal_separator as u8 {
-            errors.push("separator and decimal_separator must differ".into());
+            errors.push(ProfileProblem::SeparatorsEqual);
         }
         if raw.format == Format::Xlsx && raw.encoding != Encoding::Utf8 {
-            errors.push("encoding windows-1252 only applies to csv".into());
+            errors.push(ProfileProblem::EncodingOnlyCsv);
         }
         if raw.bom && raw.encoding != Encoding::Utf8 {
-            errors.push("bom only applies to utf-8".into());
+            errors.push(ProfileProblem::BomOnlyUtf8);
         }
         if raw.sheet_name.is_empty()
             || raw.sheet_name.chars().count() > 31
@@ -402,21 +477,19 @@ impl Profile {
                 .sheet_name
                 .contains(['[', ']', ':', '*', '?', '/', '\\'])
         {
-            errors.push(format!(
-                "sheet_name `{}` is not a valid sheet name",
-                raw.sheet_name
-            ));
+            errors.push(ProfileProblem::BadSheetName {
+                found: raw.sheet_name.clone(),
+            });
         }
 
         let mut columns = Vec::new();
         for (i, c) in raw.columns.iter().enumerate() {
             if raw.granularity == Granularity::PerPeriod && c.field.per_day_only() {
-                errors.push(format!(
-                    "column {} `{}`: field `{}` is not available with granularity per_period",
-                    i + 1,
-                    c.header,
-                    c.field.name()
-                ));
+                errors.push(ProfileProblem::FieldNotPerPeriod {
+                    column: i + 1,
+                    header: c.header.clone(),
+                    field: c.field.name().to_owned(),
+                });
                 continue;
             }
             match resolve_format(c.field, c.format.as_deref()) {
@@ -429,12 +502,12 @@ impl Profile {
             }
         }
         if raw.columns.iter().any(|c| c.field == Field::Code) && raw.codes.worked.is_none() {
-            errors.push("a `code` column needs `[codes] worked = \"...\"`".into());
+            errors.push(ProfileProblem::CodeColumnNeedsWorked);
         }
         if raw.codes.worked.as_deref().is_some_and(str::is_empty)
             || raw.codes.absence.values().any(String::is_empty)
         {
-            errors.push("code mappings must not be empty".into());
+            errors.push(ProfileProblem::EmptyCodeMapping);
         }
 
         if !errors.is_empty() {

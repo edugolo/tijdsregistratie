@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
-use domain::EventKind;
+use domain::{EventKind, StopDeviation};
 use uuid::Uuid;
 
 use super::logic::{
@@ -12,7 +12,7 @@ use super::logic::{
     card_after_read, destination_for, elapsed_minutes, install_hint, install_offer, local_text,
     message_cards, refusal_needs_message, server_message,
 };
-use super::{InstallState, env, go, use_install_state, use_org_name};
+use super::{InstallState, Notifications, env, go, use_install_state, use_org_name};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
 use crate::api::messages::{InboxMessageDto, mark_messages_read, my_unread_messages};
@@ -21,9 +21,10 @@ use crate::client::components::{
     StaffLinkVisible, install_hint_dismissed_at, store_install_hint_dismissed,
 };
 use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::impersonation::use_view_only;
 use crate::client::screens::employee::{
-    Home, IosInstall, LoadFailed, Loading, Message, MessageList, NoteState, OutOfZone, Stopped,
-    Working, read_button_id,
+    EarlyLateStop, Home, IosInstall, LoadFailed, Loading, Message, MessageList, NoteState,
+    OutOfZone, Stopped, Working, read_button_id,
 };
 use crate::client::staff::timing::{date_label, set_org_timezone, time_label};
 use i18n_embed_fl::fl;
@@ -73,7 +74,8 @@ enum Phase {
         failed: bool,
     },
     Zone {
-        notice: ZoneNotice,
+        notice: Option<ZoneNotice>,
+        deviation: Option<StopDeviation>,
         kind: EventKind,
         at: DateTime<Utc>,
         /// The recorded event, to attach the optional note to.
@@ -101,8 +103,14 @@ impl Phase {
     fn from_aftermath(aftermath: Aftermath, event_id: Option<Uuid>) -> Self {
         match aftermath {
             Aftermath::Ready => Self::idle(),
-            Aftermath::Zone { notice, kind, at } => Self::Zone {
+            Aftermath::Zone {
                 notice,
+                deviation,
+                kind,
+                at,
+            } => Self::Zone {
+                notice,
+                deviation,
                 kind,
                 at,
                 event_id,
@@ -195,7 +203,7 @@ async fn settle(
     if result.accepted {
         env::vibrate(VIBRATE_MS);
         return Phase::from_aftermath(
-            after_accepted(kind, result.zone_status, result.at),
+            after_accepted(kind, result.zone_status, result.stop_deviation, result.at),
             result.event_id,
         );
     }
@@ -230,6 +238,7 @@ fn Clocking(me: Me) -> Element {
     } = use_install_state();
     let ios_safari = use_hook(env::is_ios_safari);
     let mut dismissed_at = use_signal(install_hint_dismissed_at);
+    let view_only = use_view_only();
     let mut ios_steps = use_signal(|| false);
     // Counts the times the hint closed, to move focus after the DOM has changed.
     let mut hint_closed = use_signal(|| 0u32);
@@ -406,34 +415,49 @@ fn Clocking(me: Me) -> Element {
         };
     }
 
+    // Looking along as someone else must not offer to install the app on the admin's device.
     let hint = install_hint(
         standalone(),
         can_prompt(),
         ios_safari,
         dismissed_at(),
         now().timestamp(),
-    );
+    )
+    .filter(|_| !view_only);
 
     match phase() {
         Phase::Loading | Phase::LoadFailed => rsx! { Loading { org_name } },
         Phase::Zone {
             notice,
+            deviation,
             kind,
             at,
             event_id,
             note,
-        } => rsx! {
-            OutOfZone {
-                org_name,
-                person_name,
-                saved_time: local_text(at),
-                no_location: notice == ZoneNotice::NoLocation,
-                stopped: kind == EventKind::Stop,
-                note,
-                on_note: event_id.map(|id| EventHandler::new(move |text: String| save_note(id, text))),
-                on_ok: move |_| phase.set(Phase::from_aftermath(after_zone_ok(kind, at), None)),
+        } => {
+            let on_note =
+                event_id.map(|id| EventHandler::new(move |text: String| save_note(id, text)));
+            let on_ok =
+                move |_: ()| phase.set(Phase::from_aftermath(after_zone_ok(kind, at), None));
+            match (notice, deviation) {
+                (None, Some(deviation)) => rsx! {
+                    EarlyLateStop { org_name, person_name, deviation, note, on_note, on_ok }
+                },
+                (notice, deviation) => rsx! {
+                    OutOfZone {
+                        org_name,
+                        person_name,
+                        saved_time: local_text(at),
+                        no_location: notice == Some(ZoneNotice::NoLocation),
+                        stopped: kind == EventKind::Stop,
+                        deviation,
+                        note,
+                        on_note,
+                        on_ok,
+                    }
+                },
             }
-        },
+        }
         Phase::Summary { stopped } => rsx! {
             Stopped {
                 org_name,
@@ -466,6 +490,7 @@ fn Clocking(me: Me) -> Element {
                     install_hint: hint.filter(|_| !busy),
                     on_install: install,
                     on_install_later: install_later,
+                    notifications: Some(rsx! { Notifications {} }),
                     on_start: move |_| tap(EventKind::Start),
                 }
             },

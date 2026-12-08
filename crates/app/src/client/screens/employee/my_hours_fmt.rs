@@ -111,6 +111,8 @@ pub enum Mark {
     Running,
     /// A start or stop recorded outside the school.
     OutOfZone,
+    /// A day off: the contract does not count.
+    DayOff,
 }
 
 /// One day on screen: `ma 24 nov · 07:42 – 15:30 ·` and then `7 u 18`.
@@ -149,6 +151,9 @@ fn day_row(day: &MyDayDto, today: NaiveDate) -> DayRow {
         ),
     };
     let mut marks = Vec::new();
+    if day.day_off.is_some() {
+        marks.push(Mark::DayOff);
+    }
     if day.corrected {
         marks.push(Mark::Corrected);
     }
@@ -198,14 +203,15 @@ pub fn week_totals(dto: &MyHoursDto, monday: NaiveDate) -> Option<String> {
             week.deviation_minutes,
         ),
         None => {
-            let (worked, contract) = days_of(dto, monday).fold((0, 0), |(w, c), day| {
-                (w + day.worked_minutes, c + day.contract_minutes)
-            });
-            (
-                worked,
-                contract,
-                domain::deviation_minutes(worked, contract),
-            )
+            let (worked, contract, difference) =
+                days_of(dto, monday).fold((0, 0, 0), |(w, c, d), day| {
+                    (
+                        w + day.worked_minutes,
+                        c + day.contract_minutes,
+                        d + day.deviation_minutes,
+                    )
+                });
+            (worked, contract, difference)
         }
     };
     if contract == 0 && days_of(dto, monday).next().is_none() {
@@ -260,6 +266,8 @@ mod tests {
             break_minutes: 30,
             worked_minutes: worked,
             contract_minutes: 456,
+            day_off: None,
+            deviation_minutes: i32::try_from(worked).unwrap() - 456,
             corrected: false,
             missing_stop: false,
             out_of_zone: false,
@@ -476,6 +484,18 @@ mod tests {
             d(2026, 11, 24),
         );
         assert_eq!(later.marks, []);
+    }
+
+    #[test]
+    fn a_day_off_gets_its_mark_first() {
+        let mut off = day(d(2026, 11, 24), None, None, 0);
+        off.day_off = Some("Studiedag".into());
+        assert_eq!(week_row(&off, d(2026, 11, 25)).marks, [Mark::DayOff]);
+        off.corrected = true;
+        assert_eq!(
+            week_row(&off, d(2026, 11, 25)).marks,
+            [Mark::DayOff, Mark::Corrected]
+        );
     }
 
     #[test]

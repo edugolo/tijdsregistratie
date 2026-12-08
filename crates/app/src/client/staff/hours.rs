@@ -9,21 +9,24 @@ use uuid::Uuid;
 use super::export::ExportTab;
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
+use super::follow_up::FollowUpTab;
 use super::free_text::{FreeText, note_label};
 use super::hours_fmt::{
-    Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, is_same_time, open_issues, parse_clock,
-    parse_date, preset_range, range_is_valid, reason_error, validation_range,
+    Coverage, Issues, MAX_RANGE_DAYS, Preset, coverage, exported_batches, is_same_time,
+    join_unique, open_issues, parse_clock, parse_date, preset_range, range_is_valid, reason_error,
+    stop_chip, validation_range,
 };
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
+use super::location_hint::LocationHint;
 use super::map::matches_query;
 use super::people::Confirmable;
 use super::timing::{date_label, local_ms, time_label, today_date};
 use crate::api::hours::{
     CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayHoursDto,
-    EffectiveEventDto, PersonHoursDto, ValidationDto, correct, day_detail, hours, period_status,
-    reopen_period, validate_period,
+    EffectiveEventDto, ExportedBatchDto, PersonHoursDto, ValidationDto, correct, day_detail, hours,
+    hours_group, period_status, reopen_exported_period, reopen_period, validate_period,
 };
 use crate::client::fmt::{Sign, day_label, format_deviation, format_duration, sign_of};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -39,6 +42,21 @@ fn preset_label(preset: Preset) -> String {
     }
 }
 
+/// "Deze periode is al geëxporteerd op ...": a plain reopen is refused after an export.
+fn exported_warning(batches: &[ExportedBatchDto]) -> String {
+    let dates = join_unique(
+        batches
+            .iter()
+            .map(|b| date_label(b.created_at_ms))
+            .collect(),
+    );
+    fl!(
+        LANGUAGE_LOADER,
+        "hours-exported-warning",
+        date = dates.as_str()
+    )
+}
+
 fn date_input(date: NaiveDate) -> String {
     date.format("%Y-%m-%d").to_string()
 }
@@ -46,6 +64,7 @@ fn date_input(date: NaiveDate) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HoursTab {
     Overview,
+    FollowUp,
     Export,
 }
 
@@ -57,34 +76,51 @@ struct Focus {
     to: NaiveDate,
 }
 
-/// `/beheer/uren`: the overview, and for HR and admins the export next to it.
+/// The value of `?tab=` that opens the follow-up tab, as a Web Push notice links to it.
+const FOLLOW_UP_TAB: &str = "opvolging";
+
+/// `/beheer/uren`: the overview, and for HR and admins the export next to it. `?tab=opvolging`
+/// opens the follow-up tab.
 #[component]
-pub fn StaffHoursPage() -> Element {
+pub fn StaffHoursPage(tab: Option<String>) -> Element {
     let ctx = use_staff_context();
     let can_export = ctx.can_view_all_sites();
-    let mut tab = use_signal(|| HoursTab::Overview);
+    let first = if tab.as_deref() == Some(FOLLOW_UP_TAB) {
+        HoursTab::FollowUp
+    } else {
+        HoursTab::Overview
+    };
+    let mut tab = use_signal(move || first);
     let mut focus = use_signal(|| None::<Focus>);
     // The server refuses the export for managers; the tab is not rendered for them either.
-    let current = if can_export {
+    let current = if can_export || tab() != HoursTab::Export {
         tab()
     } else {
         HoursTab::Overview
     };
+    let mut options = vec![
+        (
+            HoursTab::Overview,
+            fl!(LANGUAGE_LOADER, "hours-tab-overview"),
+        ),
+        (
+            HoursTab::FollowUp,
+            fl!(LANGUAGE_LOADER, "hours-tab-follow-up"),
+        ),
+    ];
+    if can_export {
+        options.push((HoursTab::Export, fl!(LANGUAGE_LOADER, "hours-tab-export")));
+    }
     let tabs = rsx! {
-        if can_export {
-            nav { class: "st-subnav", aria_label: fl!(LANGUAGE_LOADER, "hours-tabs-label"),
-                for (option, label) in [
-                    (HoursTab::Overview, fl!(LANGUAGE_LOADER, "hours-tab-overview")),
-                    (HoursTab::Export, fl!(LANGUAGE_LOADER, "hours-tab-export")),
-                ] {
-                    button {
-                        key: "{label}",
-                        r#type: "button",
-                        class: if option == current { "st-filter st-filter-active" } else { "st-filter" },
-                        aria_current: if option == current { "page" } else { "false" },
-                        onclick: move |_| tab.set(option),
-                        "{label}"
-                    }
+        nav { class: "st-subnav", aria_label: fl!(LANGUAGE_LOADER, "hours-tabs-label"),
+            for (option, label) in options {
+                button {
+                    key: "{label}",
+                    r#type: "button",
+                    class: if option == current { "st-filter st-filter-active" } else { "st-filter" },
+                    aria_current: if option == current { "page" } else { "false" },
+                    onclick: move |_| tab.set(option),
+                    "{label}"
                 }
             }
         }
@@ -92,6 +128,9 @@ pub fn StaffHoursPage() -> Element {
     match current {
         HoursTab::Overview => rsx! {
             HoursOverview { key: "{focus():?}", tabs, focus: focus() }
+        },
+        HoursTab::FollowUp => rsx! {
+            FollowUpTab { tabs }
         },
         HoursTab::Export => rsx! {
             ExportTab {
@@ -134,6 +173,8 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             _ => None,
         })
     });
+    // A group of schools instead of one school; the server limits it to the caller's schools.
+    let mut group = use_signal(|| None::<Uuid>);
     // Bumped after every change so an open day panel loads the day again.
     let generation = use_signal(|| 0u32);
     let mut query = use_signal(String::new);
@@ -148,10 +189,12 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
     let loaded = use_loaded(move || {
         let range = range();
         let site = site();
+        let group = group();
         async move {
-            match range {
-                Some((from, to)) => hours(from, to, site, None).await,
-                None => Err(ServerFnError::new("range")),
+            match (range, group) {
+                (Some((from, to)), Some(group_id)) => hours_group(from, to, group_id).await,
+                (Some((from, to)), None) => hours(from, to, site, None).await,
+                (None, _) => Err(ServerFnError::new("range")),
             }
         }
     });
@@ -266,8 +309,11 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                     div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "people-filter"),
                         FilterChip {
                             label: fl!(LANGUAGE_LOADER, "people-all-sites"),
-                            active: site().is_none(),
-                            on_click: move |_| site.set(None),
+                            active: site().is_none() && group().is_none(),
+                            on_click: move |_| {
+                                site.set(None);
+                                group.set(None);
+                            },
                         }
                         for option in ctx.sites.iter() {
                             FilterChip {
@@ -276,7 +322,24 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                                 active: site() == Some(option.id),
                                 on_click: {
                                     let id = option.id;
-                                    move |_| site.set(Some(id))
+                                    move |_| {
+                                        site.set(Some(id));
+                                        group.set(None);
+                                    }
+                                },
+                            }
+                        }
+                        for option in ctx.groups.iter() {
+                            FilterChip {
+                                key: "{option.id}",
+                                label: fl!(LANGUAGE_LOADER, "group-filter-entry", name = option.name.as_str()),
+                                active: group() == Some(option.id),
+                                on_click: {
+                                    let id = option.id;
+                                    move |_| {
+                                        group.set(Some(id));
+                                        site.set(None);
+                                    }
                                 },
                             }
                         }
@@ -285,7 +348,8 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             }
             if let (Some(site_id), Some(site_name), Some((from, to))) = (site(), site_name, range_now) {
                 ValidationBar {
-                    key: "{site_id}",
+                    // A new site or range starts without the warning, the form and the reason.
+                    key: "{site_id}-{from}-{to}",
                     site_id,
                     site_name,
                     from,
@@ -344,7 +408,7 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
 }
 
 #[component]
-fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Element {
+pub(super) fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Element {
     rsx! {
         button {
             class: if active { "st-filter st-filter-active" } else { "st-filter" },
@@ -360,7 +424,7 @@ fn FilterChip(label: String, active: bool, on_click: EventHandler<()>) -> Elemen
 }
 
 /// Class of a time difference: colour by sign, with the sign in the text as well.
-fn deviation_class(minutes: i32) -> &'static str {
+pub(super) fn deviation_class(minutes: i32) -> &'static str {
     match sign_of(minutes) {
         Sign::Plus => "st-chip st-chip-ok",
         Sign::Minus => "st-chip st-chip-warn",
@@ -456,7 +520,7 @@ fn DayRow(
             td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-break"), {format_duration(day.break_minutes)} }
             td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-worked"), {format_duration(day.worked_minutes)} }
             td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-contract"),
-                if has_contract {
+                if has_contract && day.day_off.is_none() {
                     {format_duration(day.contract_minutes)}
                 } else {
                     "-"
@@ -471,6 +535,12 @@ fn DayRow(
             }
             td { class: "st-td-flags", "data-label": fl!(LANGUAGE_LOADER, "hours-col-flags"),
                 span { class: "st-row-chips",
+                    if let Some(label) = &day.day_off {
+                        span { class: "st-chip st-chip-neutral", title: "{label}",
+                            Icon { kind: IconKind::Circle, size: 14 }
+                            {fl!(LANGUAGE_LOADER, "chip-day-off")}
+                        }
+                    }
                     if flags.out_of_zone {
                         span { class: "st-chip st-chip-warn",
                             Icon { kind: IconKind::Alert, size: 14 }
@@ -557,6 +627,13 @@ fn ValidationBar(
     let mut reopening = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let message = use_signal(|| None::<String>);
+    let ctx = use_staff_context();
+    // Set when a reopen was refused because the period was exported; an admin may go on with a
+    // reason.
+    let mut exported = use_signal(|| None::<Vec<ExportedBatchDto>>);
+    let mut forcing = use_signal(|| false);
+    let mut reason = use_signal(String::new);
+    let mut reason_problem = use_signal(|| None::<&'static str>);
     let range = validation_range(from, to, today);
     let spans: Vec<(NaiveDate, NaiveDate)> = validations.iter().map(|v| (v.from, v.to)).collect();
     let state = range.map_or(Coverage::None, |(a, b)| coverage(&spans, a, b));
@@ -613,7 +690,10 @@ fn ValidationBar(
                                     spawn(async move {
                                         match reopen_period(site_id, a, b).await {
                                             Ok(_) => on_changed.call(()),
-                                            Err(e) => report_error(&e, message),
+                                            Err(e) => match exported_batches(&e) {
+                                                Some(batches) => exported.set(Some(batches)),
+                                                None => report_error(&e, message),
+                                            },
                                         }
                                         busy.set(false);
                                     });
@@ -624,6 +704,99 @@ fn ValidationBar(
                 }
             }
             ErrorNotice { message }
+            if let Some(batches) = exported() {
+                div { class: "st-notice st-notice-warn", role: "alert",
+                    Icon { kind: IconKind::Lock, size: 20 }
+                    div { class: "st-form",
+                        p { {exported_warning(&batches)} }
+                        if ctx.is_admin {
+                            if let Some((a, b)) = range {
+                                if forcing() {
+                                    form {
+                                        class: "st-form",
+                                        novalidate: true,
+                                        aria_label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
+                                        onsubmit: move |e| {
+                                            e.prevent_default();
+                                            if let Some(error) = reason_error(&reason.read()) {
+                                                reason_problem.set(Some(match error {
+                                                    FreeTextError::InvalidCharacters => "reason-chars",
+                                                    FreeTextError::TooShort | FreeTextError::TooLong => "reason",
+                                                }));
+                                                return;
+                                            }
+                                            reason_problem.set(None);
+                                            let text = reason.read().trim().to_string();
+                                            busy.set(true);
+                                            spawn(async move {
+                                                match reopen_exported_period(site_id, a, b, text).await {
+                                                    Ok(_) => {
+                                                        exported.set(None);
+                                                        forcing.set(false);
+                                                        reason.set(String::new());
+                                                        on_changed.call(());
+                                                    }
+                                                    Err(e) => report_error(&e, message),
+                                                }
+                                                busy.set(false);
+                                            });
+                                        },
+                                        Field {
+                                            control_id: "reopen-exported-reason",
+                                            label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
+                                            error: reason_problem()
+                                                .map(|p| {
+                                                    if p == "reason-chars" {
+                                                        fl!(LANGUAGE_LOADER, "free-text-invalid")
+                                                    } else {
+                                                        fl!(LANGUAGE_LOADER, "hours-err-reason")
+                                                    }
+                                                }),
+                                            textarea {
+                                                id: "reopen-exported-reason",
+                                                class: "st-input st-textarea",
+                                                rows: "3",
+                                                maxlength: "{FREE_TEXT_MAX_CHARS}",
+                                                aria_invalid: reason_problem().is_some(),
+                                                aria_describedby: reason_problem().map(|_| error_id("reopen-exported-reason")),
+                                                value: "{reason}",
+                                                oninput: move |e| {
+                                                    reason.set(e.value());
+                                                    reason_problem.set(None);
+                                                },
+                                            }
+                                        }
+                                        div { class: "st-inline",
+                                            button {
+                                                class: "st-btn",
+                                                r#type: "submit",
+                                                disabled: busy(),
+                                                {fl!(LANGUAGE_LOADER, "hours-reopen")}
+                                            }
+                                            button {
+                                                class: "st-btn st-btn-ghost",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    forcing.set(false);
+                                                    reason_problem.set(None);
+                                                },
+                                                {fl!(LANGUAGE_LOADER, "hours-cancel")}
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    button {
+                                        class: "st-btn st-btn-tonal",
+                                        r#type: "button",
+                                        onclick: move |_| forcing.set(true),
+                                        {fl!(LANGUAGE_LOADER, "hours-reopen-anyway")}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if confirming() {
                 if let Some((a, b)) = range {
                     div { class: "st-notice st-notice-warn", role: "alertdialog", aria_label: fl!(LANGUAGE_LOADER, "hours-validate-title"),
@@ -810,7 +983,13 @@ fn DayPanel(
                                 spawn(async move {
                                     match reopen_period(site_id, date, date).await {
                                         Ok(_) => refresh(),
-                                        Err(e) => report_error(&e, message),
+                                        Err(e) => match exported_batches(&e) {
+                                            Some(batches) => {
+                                                let mut message = message;
+                                                message.set(Some(exported_warning(&batches)));
+                                            }
+                                            None => report_error(&e, message),
+                                        },
                                     }
                                 });
                             },
@@ -855,6 +1034,28 @@ fn DayBody(
                             on_ask: move |_| on_ask_reopen.call(true),
                             on_cancel: move |_| on_ask_reopen.call(false),
                             on_confirm: move |_| on_reopen.call(()),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(deviation) = day.stop_deviation {
+            {
+                let (tone, icon, label) = stop_chip(deviation);
+                let reason = day
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == EventKind::Stop)
+                    .and_then(|e| e.note.clone());
+                rsx! {
+                    div { class: "st-event",
+                        span { class: "st-chip {tone}",
+                            Icon { kind: icon, size: 14 }
+                            "{label}"
+                        }
+                        if let Some(reason) = reason {
+                            FreeText { class: "st-reason", label: note_label(), text: reason }
                         }
                     }
                 }
@@ -921,6 +1122,11 @@ fn DayBody(
                                         label: note_label(),
                                         text: note.clone(),
                                     }
+                                }
+                                LocationHint {
+                                    location: event.location.clone(),
+                                    purged: event.location_purged,
+                                    days: day.location_retention_days,
                                 }
                             }
                         }

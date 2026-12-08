@@ -44,6 +44,25 @@ impl<T: Clone + 'static> Loaded<T> {
         let mut resource = self.resource;
         resource.restart();
     }
+
+    /// Fetches again and waits for the result, so what is shown is current before the caller
+    /// continues (a [`Self::reload`] only starts fetching). Use it after a save when the next
+    /// step may open the saved item: an editor filled from the old list would show, and could
+    /// save back, the values from before. A failed fetch falls back to a reload.
+    pub async fn refresh<Fut>(&self, fetch: Fut)
+    where
+        Fut: Future<Output = Result<T, ServerFnError>>,
+    {
+        match fetch.await {
+            Ok(value) => {
+                let mut data = self.data;
+                let mut failed = self.failed;
+                data.set(Some(value));
+                failed.set(false);
+            }
+            Err(_) => self.reload(),
+        }
+    }
 }
 
 /// Runs `fetch` on mount and again whenever a signal it reads changes or [`Loaded::reload`] is

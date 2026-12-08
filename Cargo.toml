@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/domain", "crates/crypto", "crates/store", "crates/app", "crates/admin", "crates/theme", "crates/export"]
+members = ["crates/domain", "crates/crypto", "crates/store", "crates/app", "crates/admin", "crates/theme", "crates/export", "crates/push"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -15,6 +15,7 @@ crypto = { path = "crates/crypto" }
 store = { path = "crates/store" }
 theme = { path = "crates/theme" }
 export = { path = "crates/export" }
+push = { path = "crates/push" }
 
 # Dioxus fullstack
 dioxus = { version = "0.7.10", features = ["fullstack", "router"] }
@@ -45,6 +46,13 @@ utoipa = { version = "6.0.0", features = ["uuid", "chrono"] }
 utoipa-axum = "0.3.0"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# E-mail channel: SMTP over rustls (ring, like reqwest and sqlx), no native-tls or OpenSSL
+lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
+
+# Web Push: VAPID, RFC 8291 payload encryption (pure Rust, no OpenSSL); delivery reuses reqwest
+web-push-native = "0.6.0"
+http = "1.6.0"
 
 # Crypto
 chacha20poly1305 = "0.11.0"

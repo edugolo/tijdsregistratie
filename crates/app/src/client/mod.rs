@@ -3,10 +3,11 @@
 mod address_search;
 mod components;
 mod employee;
-mod fmt;
+pub(crate) mod fmt;
 #[cfg(feature = "web")]
 pub mod glue;
 pub mod i18n;
+mod impersonation;
 mod preview;
 mod pwa;
 mod screens;
@@ -44,8 +45,8 @@ enum Route {
                 view: Option<String>,
                 to: Option<String>,
             },
-            #[route("/beheer/uren")]
-            StaffHoursPage {},
+            #[route("/beheer/uren?:tab")]
+            StaffHoursPage { tab: Option<String> },
             #[route("/beheer/instellingen")]
             StaffSettingsPage {},
         #[end_layout]
@@ -76,6 +77,7 @@ pub fn App() -> Element {
     use_hook(employee::init_install_prompt);
     use_hook(employee::init_foreground_listener);
     employee::provide_branding();
+    impersonation::provide_impersonation();
     use_hook(components::apply_stored_appearance);
     rsx! {
         document::Stylesheet { href: THEME_CSS }

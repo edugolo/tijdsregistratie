@@ -1,14 +1,17 @@
 //! Employee wiring: routed pages with data loading and state, on top of `screens::employee`.
 
 mod branding;
+mod email_address;
 mod enroll;
 mod env;
 mod home;
 mod logic;
 mod login;
 mod my_hours;
+mod notifications;
 
 pub use branding::{provide_branding, use_org_name};
+pub use email_address::EmailAddress;
 pub use enroll::{EnrollPage, LegacyCode, LegacyEnrollPage};
 pub use env::init_foreground_listener;
 pub use env::init_install_prompt;
@@ -16,6 +19,7 @@ pub use home::HomePage;
 pub use logic::InstallHint;
 pub use login::LoginPage;
 pub use my_hours::MyHoursPage;
+pub use notifications::Notifications;
 
 use dioxus::prelude::*;
 use dioxus::router::Navigator;

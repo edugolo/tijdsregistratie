@@ -9,6 +9,9 @@ Operator guide for the `admin` CLI. All commands read their configuration from e
 | `BLIND_INDEX_KEY_FILE` | `bootstrap-admin` | file with the single blind-index key |
 | `APP_ORIGIN` | `bootstrap-admin` | public origin, e.g. `https://tijd.example.org` |
 
+The app server also reads `VAPID_KEY_FILE` and `VAPID_SUBJECT` for Web Push (see
+[Web Push notifications](#web-push-notifications)); the CLI does not need them.
+
 Every command except `generate-key` applies pending database migrations first.
 
 ## First setup
@@ -93,20 +96,21 @@ changes while another instance holds the lock.
    ```
 
 3. Restart the app so it encrypts new data with the new key.
-4. Run `admin rotate-key`. It re-encrypts `person.display_name`, `person.email` and `site.address`
-   that are not on the newest key version, in batches inside transactions, and prints the counts.
+4. Run `admin rotate-key`. It re-encrypts `person.display_name`, `person.email`, `site.address`, the push
+   subscriptions and the SMTP user name and password of the e-mail settings that are not on the newest key version, in batches inside transactions, and prints the counts.
    It can be repeated safely.
 
-**`time_event.location_enc`, `clock_note.note_enc`, `message.body_enc` and `correction.reason_enc`
-are not rotated.** These tables are append-only (database triggers only allow purging a location,
+**`time_event.location_enc`, `clock_note.note_enc`, `message.body_enc`, `correction.reason_enc` and
+`export_batch_supersession.reason_enc` are not rotated.** These tables are append-only (database triggers only allow purging a location,
 a note or a message text), and locations, notes and message texts are removed after their retention
 period anyway. Therefore **keep old key versions in the key file until every location, clock note
-and message written with them has been purged and the correction reasons written with them are no
-longer needed**: at least `message_retention_days` after step 3, then run `purge-locations`.
-Correction reasons are never purged, so in practice keep an old version as long as its correction
-reasons must stay readable (the hours history). Removing a version earlier makes that data
-unreadable: locations and reasons fail to load, and an undecryptable clock note or message is
-skipped (logged as a warning with the id only).
+and message written with them has been purged and the correction and export supersession reasons
+written with them are no longer needed**: at least `message_retention_days` after step 3, then run `purge-locations`.
+Correction reasons and supersession reasons (why an admin reopened an exported period) are never
+purged, so in practice keep an old version as long as those reasons must stay readable (the hours
+history and the export history). Removing a version earlier makes that data
+unreadable: locations and reasons fail to load, and an undecryptable clock note, message or
+supersession reason is skipped (logged as a warning with the id only).
 
 The blind-index key is not rotated by this command.
 
@@ -136,6 +140,8 @@ shown with `admin setup-code`).
 
 - `admin list-admins` prints id, state and name of every admin (operator tool; names are decrypted).
 - `admin generate-key [--version N]` prints one key line to stdout; it never touches the database.
+- `admin generate-vapid-key` prints one `vapid:<base64url>` line (the private key of the Web Push
+  sender) to stdout and the public key to stderr; it never touches the database.
 
 ## Database hardening
 
@@ -149,8 +155,15 @@ The migrations make the data hard to alter by accident or by a compromised app:
   purge), `DELETE` and `TRUNCATE`; `message_receipt` is append-only.
 - `period_validation` rejects `UPDATE` (except filling in `reopened_by`/`reopened_at` once),
   `DELETE` and `TRUNCATE`.
-- `audit_log`, `correction`, `export_batch` and `message_receipt` are append-only: `UPDATE`,
+- `audit_log`, `correction`, `export_batch`, `export_batch_supersession` and `message_receipt` are
+  append-only: `UPDATE`,
   `DELETE` and `TRUNCATE` are rejected.
+
+A period that was exported is locked: only an admin reopens it, with a reason, and the exports
+that relied on it are marked superseded (`export_batch_supersession`). To make that safe against a
+concurrent reopen, an export takes the validation lock of **every site** while it renders and
+records its batch: validating, reopening and correcting hours of any site wait for it (seconds, up
+to the export size limit) and the other way round.
 
 These are triggers and a **safety net, not a security boundary**: unless the app connects with a
 role that does not own the tables, anyone with the app's database credentials can disable them.
@@ -171,8 +184,8 @@ ALTER DATABASE tijd OWNER TO tijd_migrate;
 GRANT USAGE ON SCHEMA public TO tijd_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tijd_app;
 REVOKE UPDATE, DELETE, TRUNCATE
-    ON time_event, clock_note, correction, period_validation, export_batch, audit_log,
-       message, message_receipt
+    ON time_event, clock_note, correction, period_validation, export_batch,
+       export_batch_supersession, audit_log, message, message_receipt
     FROM tijd_app;
 GRANT UPDATE (location_enc) ON time_event TO tijd_app;   -- coordinate purge only
 GRANT UPDATE (note_enc) ON clock_note TO tijd_app;       -- clock note purge only
@@ -257,10 +270,129 @@ does leave your server, so tell your data protection officer if you keep this on
 - `/api/geocode` is rate limited to 30 requests per minute and client address, on top of the
   global one request per second upstream.
 
+## Web Push notifications
+
+The app can send notifications to the phones of employees who switch them on ("Meldingen" card on
+the start screen). The first notice is "Nog aan het werk?" for somebody who forgot to stop. Web
+Push is off until both variables below are given.
+
+1. **Generate the sender's key** with mode 0600, like the other key files:
+
+   ```sh
+   (umask 077; admin generate-vapid-key > /etc/tijd/vapid.key)
+   ```
+
+   The file holds one line `vapid:<base64url>` (empty lines and `#` comments are ignored). The
+   public key printed on stderr is not secret and is not needed anywhere: the server derives it
+   from the private key and hands it to the browser. Keep the key: browsers subscribe to the
+   public key of the server, so a new key makes every existing subscription useless until people
+   switch the notifications on again.
+
+2. **Configure the app server** with two variables:
+
+   | Variable | Meaning |
+   | --- | --- |
+   | `VAPID_KEY_FILE` | path of the file above; the app warns at startup when group or others can read it |
+   | `VAPID_SUBJECT` | the operator's contact for the push services: `mailto:ict@example.org` or an `https://` URL |
+
+   Both or neither: one without the other stops the server at startup, naming the variable.
+
+3. **Without them Web Push is disabled**: the server logs `notice schedulers started` with
+   `web_push=false` once at startup and the app shows no push opt-in. The schedulers then only do
+   something when the [e-mail channel](#e-mail-notifications) is on. To disable Web Push again,
+   remove the variables.
+
+What is stored and sent:
+
+- `push_subscription` holds, per browser that opted in, the push service's endpoint URL and the
+  browser's keys, both encrypted like other personal data (associated data
+  `push_subscription || endpoint | keys || row id`), and an HMAC of the endpoint (blind-index key) so
+  subscribing the same browser twice updates one row. A person keeps at most 10 browsers.
+  Subscriptions are deleted when the push service answers 404 or 410, when the person switches the
+  notifications off, when the person is deactivated, and after 10 failed sends in a row. Rotating
+  the data key (`admin rotate-key`) re-encrypts them; one that cannot be decrypted is skipped.
+  When sending, a subscription that fails to decrypt is deleted, except when its key version is
+  missing from the key file: that row is kept and an error is logged, so keep every key version
+  that rows still use until `rotate-key` reports nothing left to re-encrypt.
+- `push_notice_sent` holds person id, kind and local day of each notice, so a notice goes at most
+  once per person per day, also with several instances. Rows older than 90 days are removed by the
+  daily purge.
+- The text of a notice ("Je bent om 07:42 gestart ...") is encrypted for the browser (RFC 8291)
+  and delivered through the browser vendor's push service; it is not stored. Endpoints are never
+  logged, only subscription ids.
+- The server connects to the endpoint a browser reports. To keep that from being used against your
+  own network, an endpoint must be `https` on the default port, without credentials and on a host
+  that is not local; the connection itself only goes to public addresses (a name that resolves to
+  a private address is refused), and redirects are not followed. Proxy environment
+  variables (`HTTP_PROXY`, `ALL_PROXY` ...) are not used for push deliveries.
+- `push_event_notice` holds person id, event id and kind of each notice about one event (an early
+  or late stop), so it goes at most once per manager and stop; ids only, purged after 90 days.
+- Notices to managers (a second scheduler, every minute; both schedulers share one limit of 4
+  people at a time): "Vroeger gestopt" / "Later gestopt" goes about 10 minutes after the stop (not
+  for a stop made by a correction) to the managers of the school that decides that day (not to HR
+  or admins), "Opvolging klaar" goes from 07:00 on the first day of a new follow-up period to the
+  managers (their schools) and HR (all schools) with people outside the margin. The stop notice
+  names the employee ("Jan Peeters stopte 25 min vroeger dan het contract.") and says "Er is een
+  reden." when a reason exists, never the reason. The name is read (decrypted) at send time and
+  only travels in the encrypted payload; it is not stored. The follow-up notice carries a count and
+  the period only. There is one switch per person; staff switch it on under Instellingen, Mijn
+  toestellen.
+- A notice is claimed before it is sent, so it goes at most once: a send still running when the
+  server stops keeps its claim and that notice is not sent afterwards.
+- The scheduler checks every 5 minutes. "Forgot to stop" fires when the open day has worked the
+  contract of that day plus the margin plus 30 minutes, or when "Niet gestopt na" is reached
+  (the moment "Niet gestopt" shows on Vandaag), whichever comes first. On a day off, or without
+  contract time, only the second applies.
+
+## E-mail notifications
+
+Optional and off by default. The notices that go by Web Push (forgot to stop, early or late stop,
+closed follow-up period) can also go by e-mail to people who have no Web Push subscription and an
+e-mail address. It works with or without Web Push configured.
+
+1. **Set it up** as an admin under Instellingen, E-mail: switch on "Meldingen ook per e-mail
+   versturen" and fill in the SMTP server, port, security, user name and password, sender address
+   and sender name.
+
+   | Security | Usual port | Use |
+   | --- | --- | --- |
+   | STARTTLS | 587 | the default, most providers |
+   | TLS | 465 | TLS from the first byte |
+   | Geen | 25 | only for a server on the same machine (`localhost`, `127.0.0.1`); refused otherwise |
+
+   Certificates are checked against the public web roots, so the server needs a certificate from a
+   public authority.
+2. **Check it** with "Testmail sturen": the mail goes to your own address, which you set under
+   Instellingen, Mijn toestellen, "E-mailadres voor meldingen" (shown once the channel is switched on
+   and saved). Save before testing: the test uses the saved settings.
+3. **People** set their own address under "Meldingen" on the start screen (staff: Mijn toestellen).
+   They get a 6-digit code by mail (valid 30 minutes, 5 tries, at most 3 codes a day) and the
+   address only counts after they typed it ("Bevestigd"). There is no per-person opt-out of the
+   channel yet: anybody with a confirmed address and without Web Push gets the notices. Removing the
+   address stops the mails. The test mail needs your own confirmed address and is limited to one per
+   30 seconds. Addresses that were stored before the confirmation existed are not confirmed: those
+   people must enter their address again and confirm it (until then they get no mail). A server name that points to this machine, a link-local or the cloud metadata address
+   is refused.
+
+Notes for the operator:
+
+- The settings are in the database, not in environment variables. The user name and the password are
+  stored encrypted with the data key (like other personal data) and never returned to the browser;
+  the password is shown as "Wachtwoord ingesteld". `admin rotate-key` re-encrypts them with the other personal fields (it reports "e-mail server
+  credentials"). Addresses of
+  people are encrypted in `person.email_enc`.
+- **Deliverability is yours**: set up SPF, DKIM and DMARC for the sender's domain at your mail
+  provider, or the mails land in spam. The app sends short plain-text mails (a subject, two or three
+  lines and a link to the app, built from `APP_ORIGIN`) without images, HTML or tracking.
+- Each notice is claimed before it is sent and goes at most once, by one channel; when the mail
+  cannot be sent the claim is given back and the next run tries again. The SMTP server gets 10
+  seconds per command. The log says only person ids and "invalid" or "failed", never an address.
+- The server connects to the host that an admin fills in; only admins can change it.
+
 ## Key file permissions and blob format
 
-The app logs a warning at startup, and the admin CLI prints one on stderr, when `DATA_KEY_FILE` or
-`BLIND_INDEX_KEY_FILE` is readable or writable by group or others (use `chmod 600`).
+The app logs a warning at startup, and the admin CLI prints one on stderr, when `DATA_KEY_FILE`,
+`BLIND_INDEX_KEY_FILE` or `VAPID_KEY_FILE` is readable or writable by group or others (use `chmod 600`).
 
 - Key files must be readable by the app user only (`chmod 600`). The `crypto` crate provides
   `check_permissions(path)`, which returns a warning when group or others can access the file; the
@@ -268,6 +400,40 @@ The app logs a warning at startup, and the admin CLI prints one on stderr, when 
 - The key version byte of every encrypted blob is part of the AEAD associated data. Blobs written
   before this change cannot be read; there was no production data when it was introduced. A database
   that already holds encrypted data from an older build has to be re-created.
+
+## Export columns after an upgrade
+
+The shipped export profiles `generic-csv` and `generic-xlsx` now end with two extra columns,
+`group` and `group_cost_centre` (Instellingen > Vestigingen > Groepen); they are empty for a site
+without a group. A file layout that a payroll import expects is not affected: custom profiles keep
+the columns they list, and the new fields (`group_name`, `group_cost_centre`) are only added to a
+custom profile when you add them. If you import the generic files with a fixed layout, check that
+the importer ignores the two trailing columns, or use a custom profile.
+
+## Reviewing impersonations
+
+An admin can look along as an employee or manager (view-only, 30 minutes at most). Every session of
+looking along is a row in `impersonation`; the reason is encrypted, so it is only readable through
+the application's key. Review with SQL (ids and times only):
+
+```sql
+-- who looked along as whom, when and how it ended (end_reason: ended, expired, logout, revoked,
+-- replaced; open rows past expires_at: the session lapsed)
+SELECT admin_id, target_id, started_at, expires_at, ended_at, end_reason
+FROM impersonation ORDER BY started_at DESC;
+
+-- what happened meanwhile: every request (and every refused one) with the function path
+SELECT at, action, changed_fields
+FROM audit_log
+WHERE action IN ('impersonation.start', 'impersonation.end', 'impersonation.request',
+                 'impersonation.refused')
+  AND actor_id = '<admin id>' AND entity_id = '<target id>'
+ORDER BY at;
+```
+
+`impersonation.refused` rows are attempts to change something while looking along; the server
+refused them. Rows in `impersonation` cannot be changed or deleted afterwards, except that an open
+row is ended once. The design is in `docs/plan.md`.
 
 ## Deployment
 

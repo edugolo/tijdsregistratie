@@ -14,6 +14,8 @@ use crate::crypto_ext::{open_str, seal_str};
 const TABLE: &str = "person";
 const NAME_COLUMN: &str = "display_name";
 const PAYROLL_COLUMN: &str = "payroll_number";
+const EMAIL_COLUMN: &str = "email";
+const PENDING_EMAIL_COLUMN: &str = "email_pending";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Person {
@@ -155,10 +157,12 @@ pub async fn get_person_by_user_handle<'e>(
 }
 
 /// Returns false if the person does not exist. Takes a pool or a transaction. Deactivating also ends all open sessions of the
-/// person (they stay ended when the person is activated again).
+/// person (they stay ended when the person is activated again) and removes their push
+/// subscriptions (they opt in again after being activated).
 pub async fn set_active<'e>(db: impl PgExecutor<'e>, id: Uuid, active: bool) -> Result<bool> {
     let done = sqlx::query(
-        "UPDATE person SET active = $2, \
+        "WITH dropped AS (DELETE FROM push_subscription WHERE person_id = $1 AND NOT $2) \
+         UPDATE person SET active = $2, \
          sessions_valid_after = CASE WHEN $2 THEN sessions_valid_after ELSE clock_timestamp() END \
          WHERE id = $1",
     )
@@ -250,8 +254,9 @@ pub async fn list_people_for_sites(
     decrypt_sorted(rows, keys)
 }
 
-/// Display names of the given people, by id; people without a row are left out. Meant for a
-/// page's worth of ids (the authors of a list). Never log the result.
+/// Display names of the given people, by id; people without a row are left out, and so is one whose
+/// name cannot be decrypted (logged by id only), so one bad blob cannot break a whole page or run.
+/// Meant for a page's worth of ids (the authors of a list). Never log the result.
 pub async fn display_names<'e>(
     executor: impl PgExecutor<'e>,
     keys: &DataKeys,
@@ -268,12 +273,19 @@ pub async fn display_names<'e>(
     .bind(ids)
     .fetch_all(executor)
     .await?;
-    rows.into_iter()
-        .map(|r| {
-            let p = r.decrypt(keys)?;
-            Ok((p.id, p.display_name))
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let id = r.id;
+            match r.decrypt(keys) {
+                Ok(p) => Some((p.id, p.display_name)),
+                Err(e) => {
+                    tracing::warn!(person_id = %id, error = %e, "person name cannot be decrypted; skipped");
+                    None
+                }
+            }
         })
-        .collect()
+        .collect())
 }
 
 pub async fn list_all_people(pool: &PgPool, keys: &DataKeys) -> Result<Vec<Person>> {
@@ -282,6 +294,93 @@ pub async fn list_all_people(pool: &PgPool, keys: &DataKeys) -> Result<Vec<Perso
             .fetch_all(pool)
             .await?;
     decrypt_sorted(rows, keys)
+}
+
+/// Stores a **confirmed** e-mail address (encrypted, `email_verified_at` filled in) and clears
+/// the pending one; `None` removes both. Only the confirmation of a code (`email_verification`)
+/// should call this. Fails with `NotFound` if the person does not exist. Callers write the audit
+/// row, in the same transaction.
+pub async fn set_email<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    id: Uuid,
+    email: Option<&str>,
+) -> Result<()> {
+    let enc = email
+        .map(|e| seal_str(keys, TABLE, EMAIL_COLUMN, id, e))
+        .transpose()?;
+    let done = sqlx::query(
+        "UPDATE person SET email_enc = $2::bytea, \
+         email_verified_at = CASE WHEN $2::bytea IS NULL THEN NULL ELSE now() END, \
+         email_pending_enc = NULL WHERE id = $1",
+    )
+    .bind(id)
+    .bind(enc)
+    .execute(db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(super::RepoError::NotFound);
+    }
+    Ok(())
+}
+
+/// The decrypted **confirmed** e-mail address of a person, `None` when there is none or it was
+/// never confirmed. Never log it.
+pub async fn email_of<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    id: Uuid,
+) -> Result<Option<String>> {
+    let blob: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT email_enc FROM person WHERE id = $1 AND email_verified_at IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    blob.flatten()
+        .map(|blob| open_str(keys, TABLE, EMAIL_COLUMN, id, &blob))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// Stores the address that waits for its code (encrypted) and clears the confirmed one, so the
+/// old address is not used any more. Fails with `NotFound` if the person does not exist.
+pub async fn set_pending_email<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    id: Uuid,
+    email: &str,
+) -> Result<()> {
+    let enc = seal_str(keys, TABLE, PENDING_EMAIL_COLUMN, id, email)?;
+    let done = sqlx::query(
+        "UPDATE person SET email_pending_enc = $2, email_enc = NULL, email_verified_at = NULL \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(enc)
+    .execute(db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(super::RepoError::NotFound);
+    }
+    Ok(())
+}
+
+/// The decrypted address that waits for its code, `None` when there is none.
+pub async fn pending_email_of<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    id: Uuid,
+) -> Result<Option<String>> {
+    let blob: Option<Option<Vec<u8>>> =
+        sqlx::query_scalar("SELECT email_pending_enc FROM person WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    blob.flatten()
+        .map(|blob| open_str(keys, TABLE, PENDING_EMAIL_COLUMN, id, &blob))
+        .transpose()
+        .map_err(Into::into)
 }
 
 /// Blind index of a payroll number: trimmed and lowercased, with its own prefix so it can never

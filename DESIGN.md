@@ -8,7 +8,7 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 - **Employees**: cleaning, technical, kitchen and supervision staff, often with limited digital skills,
   not always Dutch as home language, usually only a smartphone (sometimes old). They use the app twice
   a day for a few seconds.
-- **Managers**: school principals or site coordinators. Busy, on a laptop or phone, want an overview at
+- **Managers**: site managers (for a school: its principal). Busy, on a laptop or phone, want an overview at
   a glance and no extra admin.
 - **Admins**: HR or IT for the whole organisation. Occasional use.
 
@@ -43,11 +43,11 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 | linked | gekoppeld | geregistreerd |
 | log in | aanmelden | inloggen, sign in |
 | start / stop working | starten / stoppen | in- / uitklokken |
-| site | school (or the configured site label) | vestigingsplaats, locatie-ID |
+| site | vestiging (fixed neutral word) | vestigingsplaats, locatie-ID |
 | manager | verantwoordelijke | manager, admin |
 | HR role | personeelsdienst | HR, admin |
 | admin role | beheerder | admin |
-| out of zone | niet op school | buiten geofence |
+| out of zone | niet op de vestiging | buiten geofence |
 
 ### Standard messages
 
@@ -55,7 +55,7 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 |---|---|
 | Started | Gestart om 07:42 |
 | Stopped | Gestopt om 15:30 |
-| Out of zone | Je bent niet op school. We hebben je start toch bewaard. Je verantwoordelijke ziet dit. |
+| Out of zone | Je bent niet op de vestiging. We hebben je start toch bewaard. Je verantwoordelijke ziet dit. |
 | Location denied | We weten niet waar je bent. We hebben je start toch bewaard. |
 | Offline | Bewaard. We sturen het door zodra je internet hebt. |
 | Enrollment code expired | Deze code werkt niet meer. Vraag een nieuwe aan je verantwoordelijke. |
@@ -110,10 +110,21 @@ flash briefly on load.
   soft shadow. Disabled state with spinner while the location is read (max 10 s).
 - **Primary button**: full width on mobile, 48 px minimum height, brand colour.
 - **Secondary button**: outlined, same size.
-- **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op school).
+- **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op de vestiging).
 - **Notice card**: icon + one or two sentences; used for messages and warnings.
 - **Day summary card**: rows Gestart / Gestopt / Pauze / Gewerkt.
 - **QR panel**: QR code at least 200 px, name of the person next to it, countdown, cancel.
+- **Impersonation banner**: a full-width bar at the top of every screen, in the warning container
+  colour of the theme, while an admin looks along as someone ("{beheerder} kijkt mee als {naam} ·
+  loopt af om 14:30") with the button "Stoppen met meekijken" (48 px minimum height, outlined). It
+  cannot be dismissed; it is the only way back besides the 30 minute limit. Never colour alone: the
+  words say it. While looking along the START/STOP button is disabled and says "Meekijken: je kan
+  niet starten of stoppen." below it; other buttons stay visible and answer "Dit kan niet terwijl
+  je meekijkt." when used.
+- **Look-along form** (Mensen, a person's panel, admins only): the button "Meekijken als {voornaam}"
+  opens a short form in the panel: one sentence of what you will and will not be able to do, a
+  required reason ("Waarom kijk je mee?", placeholder "Bv. hulp bij het aanmelden", 5 to 500
+  characters), the passkey check when the server asks for it, then "Starten" and "Annuleren".
 
 ## 6. Screens
 
@@ -125,9 +136,10 @@ Employee (mobile first):
 | E1b | Zet de app op je iPhone | 3 illustrated steps; shown in Safari when not installed |
 | E2 | Maak je sleutel aan | passkey registration |
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
-| E4 | Startscherm | greeting, site chip, START, optional install hint, unread messages as notice cards with "Gelezen" |
+| E4 | Startscherm | greeting, site chip, START, optional install hint, optional "Meldingen" card, unread messages as notice cards with "Gelezen" |
 | E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
-| E6 | Niet op school | warning after an out-of-zone registration; never blocks |
+| E6 | Niet op de vestiging | warning after an out-of-zone registration; never blocks |
+| E6b | Je stopt … vroeger/later dan je contract | after a stop outside the difference margin; "Je verantwoordelijke ziet dit.", optional "Waarom? Dat hoeft niet." field with "Reden bewaren", "OK"; combined with E6 when the stop was also outside the zone; never blocks |
 | E7 | Gestopt | day summary, unread messages; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
 | E9 | Mijn uren | own hours of this week and the three before, one week at a time; quiet link at the bottom of E4 and E7 |
@@ -137,15 +149,20 @@ Manager (laptop and mobile):
 | Id | Screen | Notes |
 |---|---|---|
 | M1 | Mijn team | per site; status today; "Medewerker toevoegen"; "Koppel toestel" |
+| M3 | Opvolging | third tab of Uren, next to Overzicht (and Export for HR and admins); title of the last closed period ("Week van ma 30 nov tot zo 6 dec", "Twee weken van ...", "Maand november"), "Vorige periode" and "Volgende periode" (disabled at the last closed period), the site filter chips as in Overzicht, lists "Te veel" and "Te weinig" (name, Gewerkt, Contract, Verschil chips, largest difference first, difference after the margin per day); empty: "Iedereen zit binnen de marge." |
+| M4 | Locatie van een registratie | in the Uren day panel under "Registraties", for a start or stop that is outside the zone or has poor accuracy: a 120 px inline SVG (zone circle, dot in the right direction at scaled distance, accuracy halo, "N" north marker; a far point sits on the edge with an arrow; theme colours only, `role="img"` with the text as `aria-label`) and the text "340 m ten noorden van Basisschool Voorbeeld (straal 150 m, nauwkeurigheid 25 m)"; once the coordinates are purged: "De locatie is na N dagen gewist." (N is the configured retention) |
 | M2 | Toestel koppelen | QR panel with countdown; switches to "Gekoppeld" automatically |
 
 Admin:
 
 | Id | Screen | Notes |
 |---|---|---|
-| A1 | Scholen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
+| A1 | Vestigingen | name, address, map pin + radius, break length, active, signal overrides ("Zoals de organisatie" by default) |
 | A2 | Personen en rollen | assign manager to sites, make admin, deactivate |
-| A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count |
+| A4 | Groepen | Instellingen › Vestigingen, below the list of schools: "Groepen" with a short hint, "Nieuwe groep" (Naam, "Kostenplaats (optioneel)", Opslaan, Annuleren), a list of groups (name, cost centre, the sites in it or "Nog geen vestigingen") with "Bewerken" and "Verwijderen" ("Zeker?"); a group with sites says "Maak de groep eerst leeg." instead. In the site editor a select "Groep" ("Geen groep" first). Vandaag, Uren and Export offer "Groep: {naam}" next to the schools |
+| A3 | Vrije dagen | Instellingen, after Vestigingen: list of recent and upcoming days off (date range, omschrijving, "Hele organisatie" or the school), "Vrije dag toevoegen" (Van, Tot en met, Omschrijving, Geldt voor), delete with "Zeker?"; hint that the contract does not count on such a day; Uren shows a neutral chip "Vrije dag" and contract "-", Vandaag lists nobody as "Nog niet gestart" or "Geen start", Mijn uren marks the day "vrije dag" |
+| A5 | E-mail | Instellingen › E-mail (admin only), card "Meldingen per e-mail": a checkbox "Meldingen ook per e-mail versturen" (off by default), "SMTP-server", "Beveiliging" (STARTTLS, TLS, "Geen (alleen voor een server op dit toestel)"), "Poort" (follows the security until changed), "Gebruikersnaam (optioneel)", "Wachtwoord" (once stored: "Wachtwoord ingesteld" with the text buttons "Wachtwoord vervangen" and "Wachtwoord verwijderen"; the stored password is never shown), "Afzenderadres", "Naam van de afzender (optioneel)", a hint about SPF and DKIM, the button "Bewaren" ("Bewaard" status) and the secondary "Testmail sturen" which answers in one line (sent to your own address, not filled in yet, no own address yet, or not arrived). Wrong fields get an inline message under them, all at once |
+| A0 | Organisatie | name, short name, colour, logo, time zone; "Signalen": from when "Geen start" and "Niet gestopt" count, the margin on the difference and "Opvolging" (Elke week, Om de twee weken, Elke maand; a school may override it in Vestigingen, "Zoals de organisatie" by default) |
 
 First-run setup (only when there is no admin yet; laptop first, works on phone):
 
@@ -153,8 +170,8 @@ First-run setup (only when there is no admin yet; laptop first, works on phone):
 |---|---|---|
 | S1 | Welkom | asks the setup code from the server log; explains what follows (5 short steps) |
 | S2 | Je organisatie | name, short name, colour swatches, optional logo, time zone |
-| S3 | Je eerste school | name, address, "Gebruik mijn huidige locatie" or coordinates, radius, break |
-| S4 | Over jou | your name; checkbox "Ik ben ook verantwoordelijke van deze school" |
+| S3 | Je eerste vestiging | name, address, "Gebruik mijn huidige locatie" or coordinates, radius, break |
+| S4 | Over jou | your name; checkbox "Ik ben ook verantwoordelijke van deze vestiging" |
 | S5 | Maak je sleutel aan | passkey on this device |
 | S6 | Klaar | next steps: verantwoordelijken toevoegen, medewerkers toevoegen, toestellen koppelen |
 
@@ -194,4 +211,34 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   only primary action on the screen. The card goes away the moment the app is installed, also while
   the page is open; after "Niet nu" and after "Klaar" on E1b, focus moves to START, or on E7 to the
   heading.
+- Notifications (Web Push) are offered on E4 in a compact card "Meldingen" under the install hint,
+  same look, only when the server has Web Push configured and the browser can do it: "Krijg een
+  melding als je vergeet te stoppen." with the secondary button "Meldingen aanzetten"; after
+  that "Meldingen staan aan" with the text button "Uitzetten". When the browser blocks them: "Je
+  browser blokkeert meldingen. Zet ze aan in de instellingen van je browser." On iPhone and iPad
+  outside the installed app: "Installeer de app eerst op je beginscherm om meldingen te krijgen."
+  The permission prompt only appears after the tap, never on load. The notice itself reads "Nog
+  aan het werk?" / "Je bent om 07:42 gestart en nog niet gestopt. Vergeten te stoppen?" and
+  opens the app.
+- Staff get the same card in Instellingen, "Mijn toestellen", under the device list, left-aligned
+  and as wide as the settings cards, the button at its own width. Managers (also with HR) read
+  "Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een
+  opvolgingsperiode afloopt."; HR only "Krijg een melding wanneer een opvolgingsperiode afloopt.";
+  somebody who is both reads the manager text ending "... afloopt voor alle vestigingen."; an
+  admin without a manager or HR role gets no card (no notices). It is the same subscription
+  whatever the roles, one switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
+  stopte 25 min vroeger dan het contract." (plus "Er is een reden." when there is one) and open
+  Vandaag, and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
+  tot zo 8 mrt." which opens Uren, Opvolging (`/beheer/uren?tab=opvolging`).
+- When the admin switched the e-mail channel on, the "Meldingen" area gets a second compact card
+  "E-mailadres voor meldingen" (same look; on E4 under "Meldingen", for staff in Instellingen, Mijn
+  toestellen; for an admin without notices it is the only card there, because the test mail goes to
+  that address): "Heb je geen meldingen aan in de app, dan krijg je ze per e-mail op dit adres.", a
+  status line ("Niet ingesteld", "Wacht op bevestiging: vul de code in", "Bevestigd"), a field
+  "E-mailadres", "Bewaren" (while waiting: "Code opnieuw sturen"), a field "Code uit de e-mail" with
+  "Bevestigen" while an address waits for its code, and, once an address is stored, the text button
+  "Verwijderen". An
+  invalid address says "Dit is geen geldig e-mailadres." under the field. The card is hidden
+  while the channel is off and while an admin looks along. There is no per-person switch for the
+  channel yet: anybody with an address and without push gets the notices by e-mail.
 - Opening the installed app goes straight to E4/E5 when the session is valid.

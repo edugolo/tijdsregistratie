@@ -5,6 +5,7 @@
 //! milliseconds (the web target has no chrono). The logic lives in `crate::server::staff`.
 
 use dioxus::prelude::*;
+use domain::{FollowUpPeriod, StopDeviation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -14,14 +15,54 @@ pub struct SiteOption {
     pub name: String,
 }
 
+/// A group of sites as a filter offers it: only the active sites the caller may see.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct GroupOption {
+    pub id: Uuid,
+    pub name: String,
+    pub site_ids: Vec<Uuid>,
+}
+
+/// A group of sites in the settings (admins): all its sites, also inactive ones.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SiteGroupDto {
+    pub id: Uuid,
+    pub name: String,
+    pub cost_centre: Option<String>,
+    pub site_ids: Vec<Uuid>,
+}
+
+/// Validated on the server again. `id` is `None` for a new group.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SiteGroupFormDto {
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub cost_centre: Option<String>,
+}
+
+/// Which Web Push notices the signed-in staff member can get, and so which text the
+/// notifications card has: a manager (with or without HR) hears about early and late stops and
+/// closed follow-up periods, HR only about closed periods (of all schools), somebody who is both
+/// about both for all schools, an admin without either role about nothing (no card).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum NoticeAudience {
+    Manager,
+    Hr,
+    ManagerAndHr,
+    None,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct StaffContext {
     pub person_id: Uuid,
+    pub notices: NoticeAudience,
     pub first_name: String,
     pub is_admin: bool,
     /// Personeelsdienst: all sites like an admin, but no settings and no admin or HR changes.
     pub is_hr: bool,
     pub sites: Vec<SiteOption>,
+    /// The groups of sites with at least one of the caller's sites, for the filters.
+    pub groups: Vec<GroupOption>,
     /// IANA name of the organisation time zone: all times on the staff pages are shown in it,
     /// whatever the zone of the browser.
     pub timezone: String,
@@ -31,6 +72,8 @@ pub struct StaffContext {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum TodayStatusDto {
     NotStarted,
+    /// Nobody expects a start: today is a day off for this person.
+    DayOff,
     Started(String),
     Stopped(String),
     OutOfZone(String),
@@ -62,8 +105,10 @@ pub struct TodayRowDto {
     pub id: Uuid,
     pub name: String,
     pub today: TodayStatusDto,
-    /// The employee's own explanation of a start outside the zone.
+    /// The employee's own explanation of a start outside the zone, or of an early or late stop.
     pub note: Option<String>,
+    /// The day was stopped outside the margin around the contract (the stop that `note` explains).
+    pub stop_deviation: Option<StopDeviation>,
 }
 
 /// Counters and lists of the "Vandaag" page.
@@ -75,7 +120,8 @@ pub struct TodayOverviewDto {
     pub not_stopped: u32,
     /// People with a signal (not stopped or no start) in this overview.
     pub signals: u32,
-    /// Not stopped, out of the zone, then not started; each group sorted by name.
+    /// Not stopped, out of the zone, not started, then stopped early or late; each group sorted by
+    /// name.
     pub attention: Vec<TodayRowDto>,
     pub working_rows: Vec<TodayRowDto>,
 }
@@ -140,6 +186,10 @@ pub struct SiteRowDto {
     /// Overrides of the signal settings; `None` means "as the organisation".
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    /// The school's own margin on the daily difference (0 to 60); `None` as the organisation.
+    pub difference_margin_minutes: Option<u32>,
+    /// The school's own follow-up period; `None` as the organisation.
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 /// Validated on the server again. `id` is `None` for a new site.
@@ -158,6 +208,10 @@ pub struct SiteFormDto {
     pub missing_start_off: bool,
     pub missing_start_after: Option<String>,
     pub missing_stop_after_minutes: Option<u32>,
+    /// The school's own margin on the daily difference (0 to 60); `None` as the organisation.
+    pub difference_margin_minutes: Option<u32>,
+    /// The school's own follow-up period; `None` as the organisation.
+    pub follow_up_period: Option<FollowUpPeriod>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -200,6 +254,16 @@ pub async fn today_overview(site_id: Option<Uuid>) -> Result<TodayOverviewDto, S
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
     Ok(staff::today_overview(&env, &scope, site_id, chrono::Utc::now()).await?)
+}
+
+/// Like `today_overview` for the sites of a group, limited to the caller's scope.
+#[post("/api/staff/today/group")]
+pub async fn today_overview_group(group_id: Uuid) -> Result<TodayOverviewDto, ServerFnError> {
+    use crate::server::{app_state, auth, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(staff::today_overview_group(&env, &scope, group_id, chrono::Utc::now()).await?)
 }
 
 /// The number of people with a signal (not stopped, or no start) in the caller's scope, for the
@@ -361,4 +425,41 @@ pub async fn set_site_active(site_id: Uuid, active: bool) -> Result<(), ServerFn
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
     Ok(staff::set_site_active(&env, &scope, site_id, active).await?)
+}
+
+/// Every group with all its sites. Admins only.
+#[post("/api/admin/site-groups")]
+pub async fn list_site_groups() -> Result<Vec<SiteGroupDto>, ServerFnError> {
+    use crate::server::{app_state, auth, site_groups, staff};
+    let scope = auth::require_admin().await?;
+    let state = app_state().await?;
+    Ok(site_groups::list_groups(&staff::StaffEnv::new(&state), &scope).await?)
+}
+
+/// Admins only. 409 when the name is taken (in any case).
+#[post("/api/admin/site-groups/save")]
+pub async fn save_site_group(form: SiteGroupFormDto) -> Result<SiteGroupDto, ServerFnError> {
+    use crate::server::{app_state, auth, site_groups, staff};
+    let scope = auth::require_admin().await?;
+    let state = app_state().await?;
+    Ok(site_groups::save_group(&staff::StaffEnv::new(&state), &scope, form).await?)
+}
+
+/// Admins only. 409 while the group still has sites.
+#[post("/api/admin/site-groups/delete")]
+pub async fn delete_site_group(group_id: Uuid) -> Result<(), ServerFnError> {
+    use crate::server::{app_state, auth, site_groups, staff};
+    let scope = auth::require_admin().await?;
+    let state = app_state().await?;
+    Ok(site_groups::delete_group(&staff::StaffEnv::new(&state), &scope, group_id).await?)
+}
+
+/// Puts a site in a group, or takes it out (`None`). Admins only.
+#[post("/api/admin/sites/group")]
+pub async fn set_site_group(site_id: Uuid, group_id: Option<Uuid>) -> Result<(), ServerFnError> {
+    use crate::server::{app_state, auth, site_groups, staff};
+    let scope = auth::require_admin().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(site_groups::set_site_group(&env, &scope, site_id, group_id).await?)
 }

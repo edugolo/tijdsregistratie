@@ -1,21 +1,27 @@
 //! Clocking logic: start/stop the working day, zone check and event recording.
 //! Takes a person id and the current time so it can be tested without HTTP or a session.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use crypto::DataKeys;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    BreakRule, Event, EventKind, Fix, GeoPoint, ZoneStatus, classify, free_text, next_action,
+    BreakRule, Event, EventKind, Fix, GeoPoint, SignalOverrides, SignalSettings, StopDeviation,
+    ZoneStatus, apply_corrections, classify, contract_minutes_on, free_text, next_action,
     summarize_day,
 };
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use store::repo::RepoError;
 use store::repo::site::{self, Site, ZonePolicy};
 use store::repo::time_event::{self, EventRow, NewEvent};
-use store::repo::{clock_note, role, settings, validation};
+use store::repo::{clock_note, contract, role, settings, validation};
 use uuid::Uuid;
 
+use super::days_off::DaysOff;
+use super::hours::raw_pairs;
+use super::signals::{StopContext, stop_deviation_of};
 use crate::api::clock::{ClockResult, FixDto, TodayDto};
 
 /// A client timestamp further than this from the server time is ignored.
@@ -93,6 +99,7 @@ struct Context {
     sites: Vec<Site>,
     tz: Tz,
     zone: domain::ZoneConfig,
+    signals: SignalSettings,
 }
 
 async fn context(pool: &PgPool, keys: &DataKeys, person_id: Uuid) -> Result<Context, ClockError> {
@@ -110,6 +117,7 @@ async fn context(pool: &PgPool, keys: &DataKeys, person_id: Uuid) -> Result<Cont
         sites,
         tz: org.timezone,
         zone: org.zone,
+        signals: org.signals,
     })
 }
 
@@ -148,6 +156,46 @@ fn blocks(site: &Site) -> bool {
     site.zone_policy == ZonePolicy::Block && site.active && site::to_zone(site).is_some()
 }
 
+/// The early or late stop at the end of `events` (the person's events of one day up to and
+/// including the stop, in time order): worked time so far against that weekday's contract, with
+/// the break rule and margin of the school that applies (the same decision as the staff pages,
+/// see [`stop_deviation_of`]).
+async fn stop_deviation_at(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    person_id: Uuid,
+    events: &[EventRow],
+) -> Result<Option<StopDeviation>, ClockError> {
+    let Some(stop) = events.last().filter(|e| e.kind == EventKind::Stop) else {
+        return Ok(None);
+    };
+    let date = stop.server_ts.with_timezone(&ctx.tz).date_naive();
+    let scheduled = contract::schedules(&mut *conn, &[person_id])
+        .await?
+        .get(&person_id)
+        .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    let days_off = DaysOff::load(&mut *conn, date, date).await?;
+    let rules: HashMap<Uuid, BreakRule> =
+        ctx.sites.iter().map(|s| (s.id, s.break_rule())).collect();
+    let overrides: HashMap<Uuid, SignalOverrides> =
+        ctx.sites.iter().map(|s| (s.id, s.overrides())).collect();
+    let person_sites: Vec<Uuid> = ctx.sites.iter().map(|s| s.id).collect();
+    let effective = apply_corrections(&raw_pairs(events), &[]);
+    Ok(stop_deviation_of(
+        events,
+        &effective,
+        &person_sites,
+        &StopContext {
+            rules: &rules,
+            overrides: &overrides,
+            organisation: &ctx.signals,
+            days_off: &days_off,
+        },
+        date,
+        scheduled,
+    ))
+}
+
 /// Handles a start/stop tap of `person_id` at server time `now`.
 ///
 /// Zone policy: if ANY of the person's active sites with coordinates has the `block` policy, a start is only accepted when
@@ -183,6 +231,7 @@ pub async fn clock_for(
             accepted: false,
             event_id: None,
             code: Some(CODE_DAY_CLOSED.to_string()),
+            stop_deviation: None,
         });
     }
     let expected = next_action(last.map(|e| e.kind));
@@ -195,6 +244,7 @@ pub async fn clock_for(
             site_name: name_of(&ctx.sites, last.and_then(|e| e.site_id)),
             accepted: false,
             event_id: None,
+            stop_deviation: None,
             code: Some(
                 match kind {
                     EventKind::Start => CODE_ALREADY_STARTED,
@@ -236,6 +286,7 @@ pub async fn clock_for(
             accepted: false,
             event_id: None,
             code: Some(message.to_string()),
+            stop_deviation: None,
         });
     }
 
@@ -255,6 +306,13 @@ pub async fn clock_for(
         },
     )
     .await?;
+    let stop_deviation = if kind == EventKind::Stop {
+        let mut day = events;
+        day.push(row.clone());
+        stop_deviation_at(&mut tx, &ctx, person_id, &day).await?
+    } else {
+        None
+    };
     tx.commit().await.map_err(RepoError::from)?;
     Ok(ClockResult {
         kind: row.kind,
@@ -264,13 +322,14 @@ pub async fn clock_for(
         accepted: true,
         event_id: Some(row.id),
         code: None,
+        stop_deviation,
     })
 }
 
 /// Adds the optional note of `person_id` to their own start or stop `event_id` of today (in the
-/// organisation time zone) that was not in the zone. One note per event, never edited. Another
-/// person's event and an event of another day look the same as an unknown one. A validated day
-/// takes no note.
+/// organisation time zone) that was not in the zone, or to their stop that was early or late. One
+/// note per event, never edited. Another person's event and an event of another day look the same
+/// as an unknown one. A validated day takes no note.
 pub async fn add_note_for(
     pool: &PgPool,
     keys: &DataKeys,
@@ -280,13 +339,27 @@ pub async fn add_note_for(
     now: DateTime<Utc>,
 ) -> Result<(), ClockError> {
     let tz = settings::get_settings(pool).await?.timezone;
-    let event = events_today(pool, person_id, tz, now)
-        .await?
-        .into_iter()
+    let events = events_today(pool, person_id, tz, now).await?;
+    let event = events
+        .iter()
         .find(|e| e.id == event_id)
+        .cloned()
         .ok_or(ClockError::NotFound)?;
+    // A note explains what the manager sees: a start or stop outside the zone, or a stop that
+    // was early or late.
     if event.zone_status == ZoneStatus::InZone {
-        return Err(ClockError::NoteInvalid);
+        let ctx = context(pool, keys, person_id).await?;
+        let upto: Vec<EventRow> = events
+            .into_iter()
+            .filter(|e| e.server_ts <= event.server_ts)
+            .collect();
+        let mut conn = pool.acquire().await.map_err(RepoError::from)?;
+        if stop_deviation_at(&mut conn, &ctx, person_id, &upto)
+            .await?
+            .is_none()
+        {
+            return Err(ClockError::NoteInvalid);
+        }
     }
     let note = free_text(text).ok_or(ClockError::NoteInvalid)?;
     // Like a tap, a note must not change a day a manager already validated: neither at the
@@ -314,10 +387,7 @@ pub async fn today_for(
     let ctx = context(pool, keys, person_id).await?;
     let events = events_today(pool, person_id, ctx.tz, now).await?;
     let first_site = ctx.sites.first().ok_or(ClockError::NoSites)?;
-    let rule = BreakRule {
-        minutes: u32::try_from(first_site.break_minutes).unwrap_or(0),
-        applies_after_minutes: u32::try_from(first_site.break_after_minutes).unwrap_or(0),
-    };
+    let rule = first_site.break_rule();
     let day: Vec<Event> = events
         .iter()
         .map(|e| Event {
@@ -1016,6 +1086,231 @@ mod tests {
         assert_eq!(notes, 0);
     }
 
+    async fn give_contract(pool: &PgPool, person: Uuid, minutes: u32) {
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, person, &[minutes; 7])
+            .await
+            .unwrap();
+    }
+
+    async fn set_margin(pool: &PgPool, margin: u32) {
+        settings::update_signals(
+            pool,
+            &SignalSettings {
+                difference_margin_minutes: margin,
+                ..SignalSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Starts at 07:30 UTC on `day` of March 2026 and stops at `stop` (UTC); with the 30 minute
+    /// break after 6 hours the worked time is the elapsed time less 30 minutes.
+    async fn stop_at(
+        pool: &PgPool,
+        k: &DataKeys,
+        p: Uuid,
+        day: u32,
+        stop: (u32, u32),
+    ) -> ClockResult {
+        tap(
+            pool,
+            k,
+            p,
+            EventKind::Start,
+            here(),
+            utc(2026, 3, day, 7, 30),
+        )
+        .await;
+        tap(
+            pool,
+            k,
+            p,
+            EventKind::Stop,
+            here(),
+            utc(2026, 3, day, stop.0, stop.1),
+        )
+        .await
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stop_outside_the_margin_says_how_early_or_late(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        give_contract(&pool, p, 480).await;
+        set_margin(&pool, 5).await;
+        let r = stop_at(&pool, &k, p, 10, (15, 35)).await;
+        assert!(r.accepted, "the stop is recorded first");
+        assert_eq!(r.stop_deviation, Some(StopDeviation::Early(25)));
+        // A start never carries a deviation. Started again, the day's worked time counts all its
+        // stops: 07:30-15:35 and 16:00-16:40 is 525 gross, 495 net, 15 over.
+        let r = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Start,
+            here(),
+            utc(2026, 3, 10, 16, 0),
+        )
+        .await;
+        assert_eq!(r.stop_deviation, None);
+        let r = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Stop,
+            here(),
+            utc(2026, 3, 10, 16, 40),
+        )
+        .await;
+        assert_eq!(r.stop_deviation, Some(StopDeviation::Late(15)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stop_within_the_margin_or_without_contract_gives_no_signal(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        set_margin(&pool, 5).await;
+        // No contract: nothing to compare with.
+        assert_eq!(stop_at(&pool, &k, p, 9, (12, 0)).await.stop_deviation, None);
+        give_contract(&pool, p, 480).await;
+        // Exactly at the margin (5 minutes over) is on time.
+        assert_eq!(
+            stop_at(&pool, &k, p, 10, (16, 5)).await.stop_deviation,
+            None
+        );
+        // Another stop that day makes it 6 over: outside.
+        let r = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Start,
+            here(),
+            utc(2026, 3, 10, 16, 6),
+        )
+        .await;
+        assert!(r.accepted);
+        let r = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Stop,
+            here(),
+            utc(2026, 3, 10, 16, 7),
+        )
+        .await;
+        assert_eq!(r.stop_deviation, Some(StopDeviation::Late(6)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_reason_of_an_early_stop_is_stored_encrypted_and_refused_otherwise(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        give_contract(&pool, p, 480).await;
+        set_margin(&pool, 5).await;
+        let r = stop_at(&pool, &k, p, 10, (15, 35)).await;
+        let stop = r.event_id.unwrap();
+        let later = utc(2026, 3, 10, 16, 0);
+        // The same checks as for any note: length and characters.
+        for text in ["ab", "dok\u{0}ter", "dok\u{202e}ter"] {
+            assert!(matches!(
+                add_note_for(&pool, &k, p, stop, text, later).await,
+                Err(ClockError::NoteInvalid)
+            ));
+        }
+        add_note_for(&pool, &k, p, stop, "dokter", later)
+            .await
+            .unwrap();
+        let raw: Vec<u8> =
+            sqlx::query_scalar("SELECT note_enc FROM clock_note WHERE event_id = $1")
+                .bind(stop)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!raw.windows(6).any(|w| w == b"dokter"));
+        let notes = store::repo::clock_note::notes_for_events(&pool, &k, &[stop])
+            .await
+            .unwrap();
+        assert_eq!(notes[&stop], "dokter");
+        assert!(matches!(
+            add_note_for(&pool, &k, p, stop, "iets anders", later).await,
+            Err(ClockError::NoteExists)
+        ));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stop_within_the_margin_and_a_start_take_no_reason(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        give_contract(&pool, p, 480).await;
+        set_margin(&pool, 5).await;
+        let start = tap(&pool, &k, p, EventKind::Start, here(), T0()).await;
+        let stop = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Stop,
+            here(),
+            utc(2026, 3, 10, 16, 0),
+        )
+        .await;
+        assert_eq!(stop.stop_deviation, None);
+        let later = utc(2026, 3, 10, 17, 0);
+        for id in [start.event_id.unwrap(), stop.event_id.unwrap()] {
+            assert!(matches!(
+                add_note_for(&pool, &k, p, id, NOTE, later).await,
+                Err(ClockError::NoteInvalid)
+            ));
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_reason_of_an_early_stop_is_refused_once_the_day_is_validated(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        give_contract(&pool, p, 480).await;
+        let stop = stop_at(&pool, &k, p, 10, (15, 35)).await.event_id.unwrap();
+        let site_id = role::employee_sites(&pool, p).await.unwrap()[0];
+        let mut conn = pool.acquire().await.unwrap();
+        let day = T0().date_naive();
+        validation::validate(&mut conn, site_id, day, day, p)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            add_note_for(&pool, &k, p, stop, NOTE, utc(2026, 3, 10, 16, 0)).await,
+            Err(ClockError::DayClosed)
+        ));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_early_stop_outside_the_zone_has_both_signals_and_one_note(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        give_contract(&pool, p, 480).await;
+        tap(&pool, &k, p, EventKind::Start, here(), T0()).await;
+        let r = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Stop,
+            far(),
+            utc(2026, 3, 10, 15, 35),
+        )
+        .await;
+        assert_eq!(r.zone_status, ZoneStatus::OutOfZone);
+        assert_eq!(r.stop_deviation, Some(StopDeviation::Early(25)));
+        let stop = r.event_id.unwrap();
+        let later = utc(2026, 3, 10, 16, 0);
+        add_note_for(&pool, &k, p, stop, NOTE, later).await.unwrap();
+        assert!(matches!(
+            add_note_for(&pool, &k, p, stop, NOTE, later).await,
+            Err(ClockError::NoteExists)
+        ));
+    }
+
     /// Every column of every table in the public schema as text, concatenated.
     async fn dump_all_tables(pool: &PgPool) -> String {
         let tables: Vec<String> = sqlx::query_scalar(
@@ -1052,6 +1347,28 @@ mod tests {
         add_note_for(&pool, &k, p, r.event_id.unwrap(), NOTE, T0())
             .await
             .unwrap();
+        // The reason of an early stop is free text too.
+        give_contract(&pool, p, 480).await;
+        let stop = tap(
+            &pool,
+            &k,
+            p,
+            EventKind::Stop,
+            far(),
+            utc(2026, 3, 10, 12, 0),
+        )
+        .await;
+        assert!(stop.stop_deviation.is_some());
+        add_note_for(
+            &pool,
+            &k,
+            p,
+            stop.event_id.unwrap(),
+            "tandarts ouderavond",
+            utc(2026, 3, 10, 12, 5),
+        )
+        .await
+        .unwrap();
         // HR sends a message of every audience: the body is free text too.
         let b = BlindIndexKey::parse(&generate_key_line(1)).unwrap();
         let hr = person::create_person(&pool, &k, &b, "Hanna Hr", None)
@@ -1076,10 +1393,41 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // An admin supersedes an export: the reason is free text too.
+        let batch = store::repo::export_batch::insert(
+            &pool,
+            &store::repo::export_batch::NewBatch {
+                profile: "generic-csv",
+                profile_sha256: &"a".repeat(64),
+                period_from: chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+                period_to: chrono::NaiveDate::from_ymd_opt(2026, 3, 6).unwrap(),
+                site_ids: &[site_id],
+                validated_site_ids: &[site_id],
+                time_basis: "registered",
+                row_count: 1,
+                sha256: &"b".repeat(64),
+                created_by: Some(hr),
+                api_key_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        store::repo::export_batch::supersede(&pool, &k, batch.id, hr, "heropenreden van payroll")
+            .await
+            .unwrap();
         let dump = dump_all_tables(&pool).await.to_lowercase();
         assert!(dump.contains("out_of_zone"), "the dump covers time_event");
+        assert!(dump.contains("generic-csv"), "the dump covers export_batch");
         assert!(dump.contains("message.sent"), "the dump covers audit_log");
-        for needle in ["uitstap", "klas", "peeters", "oudercontacten", "vergeet"] {
+        for needle in [
+            "uitstap",
+            "klas",
+            "ouderavond",
+            "peeters",
+            "oudercontacten",
+            "vergeet",
+            "heropenreden",
+        ] {
             assert!(!dump.contains(needle), "plaintext {needle} in the database");
         }
     }

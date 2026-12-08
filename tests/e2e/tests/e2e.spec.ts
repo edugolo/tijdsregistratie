@@ -1,4 +1,6 @@
 import { expect, test, Browser, Page, Request } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Client } from 'pg';
 import {
   AT_SCHOOL,
@@ -173,8 +175,8 @@ test('1. first-run setup creates the organisation and the admin', async ({ brows
   await shot(page, '01b-setup-org');
   await page.getByRole('button', { name: 'Volgende' }).click();
 
-  await expect(page.getByRole('heading', { name: 'Je eerste school' })).toBeVisible();
-  await page.getByLabel('Naam van de school', { exact: true }).fill('Basisschool Voorbeeld');
+  await expect(page.getByRole('heading', { name: 'Je eerste vestiging' })).toBeVisible();
+  await page.getByLabel('Naam van de vestiging', { exact: true }).fill('Basisschool Voorbeeld');
   await page.getByLabel('Breedtegraad').fill(String(SCHOOL.lat));
   await page.getByLabel('Lengtegraad').fill(String(SCHOOL.lng));
   await page.getByLabel('Straal in meter').fill('150');
@@ -183,7 +185,7 @@ test('1. first-run setup creates the organisation and the admin', async ({ brows
 
   await expect(page.getByRole('heading', { name: 'Over jou' })).toBeVisible();
   await page.getByLabel('Je naam').fill('Beheerder Test');
-  await expect(page.getByLabel('Ik ben ook verantwoordelijke van deze school')).toBeChecked();
+  await expect(page.getByLabel('Ik ben ook verantwoordelijke van deze vestiging')).toBeChecked();
   await page.getByRole('button', { name: 'Volgende' }).click();
 
   await expect(page.getByRole('heading', { name: 'Maak je sleutel aan' })).toBeVisible();
@@ -212,6 +214,9 @@ test('2. admin adds Fatima, links her phone through the enrollment link', async 
 test('3. employee in the zone: one START event, then STOP gives the day summary', async () => {
   const { page } = fatima;
   const before = await countEvents();
+  // Headless Chromium fires no beforeinstallprompt and is not iOS Safari: nothing to offer.
+  await expect(page.getByRole('button', { name: 'Start je dag' })).toBeVisible();
+  await expect(page.getByText('Zet de app op je gsm')).toHaveCount(0);
   // Both clicks of the double click run before dblclick() returns, so every clock request that
   // the app sends for them is already on the wire; the responses settle the count.
   const clockRequests: Promise<unknown>[] = [];
@@ -273,12 +278,12 @@ test('4. employee out of the zone: start is kept and flagged', async ({ browser 
   const jonas = await enrollEmployee(browser, 'Jonas Test', FAR_AWAY);
   early.push(jonas);
   await jonas.page.getByRole('button', { name: 'Start je dag' }).click();
-  await expect(jonas.page.getByRole('heading', { name: 'Je bent niet op school' })).toBeVisible();
+  await expect(jonas.page.getByRole('heading', { name: 'Je bent niet op de vestiging' })).toBeVisible();
   await expect(jonas.page.getByText(/We hebben je start toch bewaard om/)).toBeVisible();
   await shot(jonas.page, '09-employee-out-of-zone');
 
   await openToday(admin.page);
-  await expect(row(admin.page, 'Jonas Test').getByText(/Niet op school/)).toBeVisible();
+  await expect(row(admin.page, 'Jonas Test').getByText(/Niet op de vestiging/)).toBeVisible();
   await shot(admin.page, '10-admin-team-out-of-zone');
 });
 
@@ -327,9 +332,9 @@ test('7. revoking the devices ends the session and the old passkey stops working
 test('7b. admin adds and edits a school in Instellingen', async () => {
   const { page } = admin;
   await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
-  await expect(page.getByRole('heading', { name: 'Nieuwe school' })).toBeVisible();
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
+  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toBeVisible();
 
   // An untouched new form has defaults and shows no errors.
   await expect(page.getByLabel('Straal (meter)')).toHaveValue('150');
@@ -347,7 +352,7 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
   await page.getByLabel('Lengtegraad').fill('4.36');
   await page.getByRole('button', { name: 'Opslaan' }).click();
   await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Nieuwe school' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toHaveCount(0);
   await expect(row(page, 'Tweede School')).toBeVisible();
   await shot(page, '14-admin-sites-desktop');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -356,29 +361,29 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
 
   // Edit opens that school; switching to a new one replaces the form.
   await page.getByRole('button', { name: 'Bewerken: Tweede School' }).click();
-  await expect(page.getByRole('heading', { name: 'School bewerken: Tweede School' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Vestiging bewerken: Tweede School' })).toBeVisible();
   await expect(page.getByLabel('Adres')).toHaveValue('Voorbeeldlaan 2');
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
-  await expect(page.getByRole('heading', { name: 'Nieuwe school' })).toBeVisible();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
+  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toBeVisible();
   await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('');
 
   // Unsaved changes are only discarded after confirmation.
   await page.getByRole('button', { name: 'Bewerken: Tweede School' }).click();
   await page.getByLabel('Naam', { exact: true }).fill('Tweede School bis');
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
   await expect(page.getByRole('button', { name: 'Wijzigingen weggooien' })).toBeVisible();
   await page.getByRole('button', { name: 'Verder bewerken' }).click();
   await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('Tweede School bis');
   await page.getByRole('button', { name: 'Opslaan' }).click();
   await expect(row(page, 'Tweede School bis')).toBeVisible();
-  await expect(page.getByRole('heading', { name: /School bewerken/ })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /Vestiging bewerken/ })).toHaveCount(0);
 });
 
 test('7b2. a school added in Instellingen can be chosen for a new person without reloading', async () => {
   const { page } = admin;
   await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
-  await page.getByRole('button', { name: 'School toevoegen' }).click();
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
   await page.getByLabel('Naam', { exact: true }).fill('Derde School');
   await page.getByLabel('Adres').fill('Voorbeeldlaan 3');
   await page.getByLabel('Breedtegraad').fill('50,87');
@@ -390,7 +395,7 @@ test('7b2. a school added in Instellingen can be chosen for a new person without
   await page.getByRole('link', { name: 'Mensen', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Mensen', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
-  const school = page.getByLabel('School', { exact: true });
+  const school = page.getByLabel('Vestiging', { exact: true });
   await expect(school.locator('option', { hasText: 'Derde School' })).toHaveCount(1);
 
   await page.getByLabel('Naam', { exact: true }).fill('Ruben Derde');
@@ -410,10 +415,10 @@ test('7c. admin adds an HR person (personeelsdienst) without a school', async ()
   await expect(page.getByLabel('Naam', { exact: true })).toHaveAttribute('aria-invalid', 'true');
 
   await page.getByLabel('Naam', { exact: true }).fill('Hanne Personeel');
-  await expect(page.getByLabel('School', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('Vestiging', { exact: true })).toBeVisible();
   await page.locator('label.st-seg', { hasText: 'Personeelsdienst' }).click();
   // HR works for the whole organisation: no school to choose.
-  await expect(page.getByLabel('School', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('Vestiging', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
 
   const hr = row(page, 'Hanne Personeel');
@@ -474,10 +479,10 @@ test('7c2. internal messages: the admin writes to a school and to Fatima, she re
   await expect(page.getByText('Schrijf een bericht.')).toBeVisible();
 
   // To the whole school.
-  await page.locator('label.st-seg', { hasText: 'Een school' }).click();
+  await page.locator('label.st-seg', { hasText: 'Eén vestiging' }).click();
   await page.getByRole('button', { name: 'Versturen', exact: true }).click();
-  await expect(page.getByText('Kies een school.')).toBeVisible();
-  await page.getByLabel('School', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
+  await expect(page.getByText('Kies een vestiging.')).toBeVisible();
+  await page.getByLabel('Vestiging', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
   const body = 'Morgen is de speelpleinwerking om 9 uur.';
   await page.getByLabel('Bericht', { exact: true }).fill(body);
   await expect(page.getByText(`${body.length} / 1000`)).toBeVisible();
@@ -641,11 +646,20 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   const card = (name: string) => page.locator('section.st-hours-person').filter({ hasText: name });
   await expect(card('Fatima Test')).toBeVisible();
   await expect(card('Fatima Test').locator('tbody tr')).toHaveCount(1);
-  await expect(card('Jonas Test').getByText('Niet op school')).toBeVisible();
+  await expect(card('Jonas Test').getByText('Niet op de vestiging')).toBeVisible();
   await shot(page, '18-admin-hours-desktop');
 
+  // Where Jonas's flagged registration happened: distance and direction, drawn as SVG.
+  await card('Jonas Test').locator('button.st-link').click();
+  const where = page.locator('aside.st-panel');
+  const hint = /^(\d+ m|\d+,\d km) ten (noord|zuid|oost|west)\w* van Basisschool Voorbeeld \(straal \d+ m, nauwkeurigheid 10 m\)$/;
+  await expect(where.getByText(hint)).toBeVisible();
+  await expect(where.getByRole('img', { name: hint })).toBeVisible();
+  await shot(page, '50-registration-location');
+  await where.getByRole('button', { name: 'Sluiten' }).click();
+
   // The validation bar belongs to one school.
-  await expect(page.getByText('Kies een school om de periode te valideren.')).toBeVisible();
+  await expect(page.getByText('Kies een vestiging om de periode te valideren.')).toBeVisible();
   await page.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true }).click();
   const bar = page.getByRole('group', { name: /Validatie van/ });
   await expect(bar).toContainText('Niet gevalideerd');
@@ -707,7 +721,7 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
   await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
-  await expect(bar.getByText('1 dag niet op school')).toBeVisible();
+  await expect(bar.getByText('1 dag niet op de vestiging')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
   await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
   await expect(card('Amira Test').getByText('Gevalideerd', { exact: true })).toBeVisible();
@@ -782,7 +796,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
 
   // Cost centre of a school.
   await page.goto('/beheer/instellingen');
-  await page.getByRole('button', { name: 'Scholen', exact: true }).click();
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
   await page.getByRole('button', { name: 'Bewerken: Basisschool Voorbeeld' }).click();
   await page.getByLabel('Kostenplaats').fill('KP-1');
   await page.getByRole('button', { name: 'Opslaan' }).click();
@@ -922,6 +936,43 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
   await history.getByRole('button', { name: 'Controleren' }).first().click();
   await expect(history.getByText('Klopt').first()).toBeVisible();
 
+  // An exported period is locked: the plain reopen is refused with the date of the export, and
+  // only an admin goes on, with a reason.
+  await page.goto('/beheer/uren');
+  await page.getByRole('button', { name: 'Andere periode', exact: true }).click();
+  const exportedDay = await orgYesterday(page);
+  await page.locator('#hours-from').fill(exportedDay);
+  await page.locator('#hours-to').fill(exportedDay);
+  await page.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true }).click();
+  const bar = page.getByRole('group', { name: /Validatie van/ });
+  await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
+  await bar.getByRole('button', { name: 'Heropenen' }).click();
+  await bar.getByRole('button', { name: 'Ja', exact: true }).click();
+  const warning = bar.getByRole('alert').filter({ hasText: 'Deze periode is al geëxporteerd op' });
+  await expect(warning).toContainText('Heropenen kan alleen een beheerder, met een reden.');
+  await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
+  await shot(page, '34-admin-reopen-exported-warning');
+  await warning.getByRole('button', { name: 'Toch heropenen' }).click();
+  await warning.getByRole('button', { name: 'Heropenen', exact: true }).click();
+  await expect(warning.getByText('Geef een reden van 3 tot 500 tekens.')).toBeVisible();
+  await warning.locator('#reopen-exported-reason').fill('Loonadministratie meldde een fout');
+  await shot(page, '35-admin-reopen-exported-reason');
+  await warning.getByRole('button', { name: 'Heropenen', exact: true }).click();
+  await expect(bar).toContainText('Niet gevalideerd');
+  await expect(warning).toHaveCount(0);
+  // Validate again, so the later scenarios start from the same state.
+  await bar.getByRole('button', { name: 'Periode valideren' }).click();
+  await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
+  await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
+
+  // The history marks the export as replaced, with the time and the reason.
+  await openExportForYesterday(page);
+  const replaced = page.locator('table').last().locator('tbody tr').first();
+  await expect(replaced.getByText('Vervangen', { exact: true })).toBeVisible();
+  await expect(replaced).toContainText('Heropend door Beheerder Test op');
+  await expect(replaced).toContainText('Loonadministratie meldde een fout');
+  await shot(page, '36-admin-export-history-replaced');
+
   // A period that includes today exports the finished days only and says so.
   await page.goto('/beheer/uren');
   await page.getByRole('button', { name: 'Export', exact: true }).click();
@@ -944,7 +995,7 @@ test('7h. admin copies a profile, sees the errors of a wrong one and deactivates
   await toml.fill(original + '\nonbekende_instelling = 1\n');
   await page.getByRole('button', { name: 'Bewaren' }).click();
   const errors = page.getByRole('alert').filter({ hasText: 'Het profiel klopt nog niet' });
-  await expect(errors.locator('li').first()).toBeVisible();
+  await expect(errors.locator('li').first()).toContainText('De tekst van het profiel kan niet gelezen worden.');
   await shot(page, '27-admin-profile-errors');
 
   await toml.fill(original);
@@ -954,6 +1005,35 @@ test('7h. admin copies a profile, sees the errors of a wrong one and deactivates
   await copy.getByRole('button', { name: 'Uitschakelen' }).click();
   await copy.getByRole('button', { name: 'Ja', exact: true }).click();
   await expect(copy).toContainText('Uitgeschakeld');
+});
+
+test('7h2. admin starts a new profile from a file and deactivates it', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Export', exact: true }).click();
+  await page.getByRole('button', { name: 'Nieuw profiel', exact: true }).click();
+  const toml = page.getByLabel('Instellingen van het profiel');
+  await expect(toml).toHaveValue('');
+  await page.getByRole('button', { name: 'Bewaren' }).click();
+  await expect(page.getByText('Geef een naam van 1 tot 100 tekens.')).toBeVisible();
+
+  const source = readFileSync(resolve(__dirname, '../../../config/export-profiles/generic-csv.toml'), 'utf8');
+  const loaded = source.replace('name = "Generic CSV"', 'name = "Bestandsprofiel e2e"');
+  await page.getByLabel('Bestand kiezen').setInputFiles({
+    name: 'bestandsprofiel.toml',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(loaded, 'utf8'),
+  });
+  await expect(page.getByText('Bestand geladen: bestandsprofiel.toml')).toBeVisible();
+  await expect(toml).toHaveValue(loaded);
+  await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('Bestandsprofiel e2e');
+
+  await page.getByRole('button', { name: 'Bewaren' }).click();
+  const row = page.getByRole('listitem').filter({ hasText: 'Bestandsprofiel e2e' });
+  await expect(row).toContainText('Eigen profiel');
+  await row.getByRole('button', { name: 'Uitschakelen' }).click();
+  await row.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(row).toContainText('Uitgeschakeld');
 });
 
 test('7i. admin makes an API key, sees it once, uses it and revokes it', async ({ request }) => {
@@ -983,7 +1063,7 @@ test('7i. admin makes an API key, sees it once, uses it and revokes it', async (
   const row = page.locator('li.st-key').filter({ hasText: 'Loonsync e2e' });
   await expect(row).toContainText('Actief');
   await expect(row).toContainText('Mensen lezen');
-  await expect(row).toContainText('Alle scholen');
+  await expect(row).toContainText('Alle vestigingen');
   await expect(row).not.toContainText(key);
 
   const auth = { Authorization: `Bearer ${key}` };
@@ -1058,6 +1138,18 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
     await signals.getByRole('button', { name: 'Bewaren' }).click();
     await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
 
+    // The margin on the difference: 0 by default, 0 to 60 whole minutes.
+    await expect(signals.getByLabel('Marge op het verschil (minuten)', { exact: true })).toHaveValue('0');
+    await signals.getByLabel('Marge op het verschil (minuten)', { exact: true }).fill('61');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.locator('#signal-margin-error')).toHaveText('Gebruik een geheel aantal minuten, van 0 tot 60.');
+    await signals.getByLabel('Marge op het verschil (minuten)', { exact: true }).fill('5');
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+    signals = await openSignals();
+    await expect(signals.getByLabel('Marge op het verschil (minuten)', { exact: true })).toHaveValue('5');
+    await shot(page, '31a-admin-settings-margin');
+
     await openToday(page);
     await expect(row(page, 'Noor Test').getByText('Geen start sinds 00:00')).toBeVisible();
     // The tab of "Vandaag" carries the number of signals, also for screen readers.
@@ -1067,8 +1159,498 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
     // Back to the default, so nothing else is affected.
     signals = await openSignals();
     await signals.getByLabel('Geen start na', { exact: true }).fill('10:00');
+    await signals.getByLabel('Marge op het verschil (minuten)', { exact: true }).fill('0');
     await signals.getByRole('button', { name: 'Bewaren' }).click();
     await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  }
+});
+
+/** Adds a manager of one school through the "Persoon toevoegen" form. */
+async function addManager(page: Page, fullName: string, school: string) {
+  await openPeople(page);
+  await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill(fullName);
+  await page.getByLabel('Vestiging', { exact: true }).selectOption({ label: school });
+  await page.locator('label.st-seg', { hasText: 'Verantwoordelijke' }).click();
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await expect(row(page, fullName)).toContainText('Verantwoordelijke');
+}
+
+test('7k. a manager can manage several schools and a school can have several managers', async () => {
+  const { page } = admin;
+  const first = 'Basisschool Voorbeeld';
+  const second = 'Tweede School bis';
+  const third = 'Derde School';
+  await addManager(page, 'Mira Meester', first);
+  await addManager(page, 'Marc Meester', first);
+
+  // Mira also manages the second school: the school is added with her role, nothing is replaced.
+  await row(page, 'Mira Meester').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await panel.getByRole('button', { name: second, exact: true }).click();
+  await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(panel.getByRole('button', { name: third, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(panel.getByRole('radio', { name: 'Verantwoordelijke' })).toBeChecked();
+  await shot(page, '37-admin-manager-of-two-schools');
+
+  // The filter on a school lists the managers of that school: both on the shared school, only Mira
+  // on the second, nobody on the third.
+  await openPeople(page);
+  const filter = page.getByRole('group', { name: 'Filter op vestiging' });
+  await filter.getByRole('button', { name: first, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toBeVisible();
+  await expect(row(page, 'Marc Meester')).toBeVisible();
+  await shot(page, '38-admin-two-managers-of-one-school');
+  await filter.getByRole('button', { name: second, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toBeVisible();
+  await expect(row(page, 'Marc Meester')).toHaveCount(0);
+  await filter.getByRole('button', { name: third, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toHaveCount(0);
+  await expect(row(page, 'Marc Meester')).toHaveCount(0);
+
+  // Taking the second school away leaves her the first, still as manager.
+  await filter.getByRole('button', { name: 'Alle vestigingen', exact: true }).click();
+  await row(page, 'Mira Meester').getByRole('button').click();
+  await panel.getByRole('button', { name: second, exact: true }).click();
+  await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(row(page, 'Mira Meester')).toContainText('Verantwoordelijke');
+  await filter.getByRole('button', { name: second, exact: true }).click();
+  await expect(row(page, 'Mira Meester')).toHaveCount(0);
+});
+
+test('7l. an early stop with contract time: the employee may say why, the manager sees the chip and the reason', async ({
+  browser,
+}) => {
+  const { page } = admin;
+  const lotte = await enrollEmployee(browser, 'Lotte Test', AT_SCHOOL);
+  early.push(lotte);
+
+  // Contract time on today's weekday, so that stopping right after the start is far too early.
+  await openPeople(page);
+  await row(page, 'Lotte Test').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  const weekday = await page.evaluate(() =>
+    ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(
+      new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Brussels', weekday: 'short' }).format(new Date()),
+    ),
+  );
+  await panel.locator(`#contract-day-${weekday}`).fill('7:36');
+  await panel.getByRole('button', { name: 'Contract opslaan' }).click();
+  await expect(panel.getByText('Opgeslagen')).toBeVisible();
+
+  await lotte.page.getByRole('button', { name: 'Start je dag' }).click();
+  await expect(lotte.page.getByText(/Gestart om \d{2}:\d{2}/)).toBeVisible();
+  const before = await countEvents();
+  await lotte.page.getByRole('button', { name: 'Stop je dag' }).click();
+  // The stop is recorded first; then the screen asks for an optional reason.
+  await expect(
+    lotte.page.getByRole('heading', { name: /^Je stopt 7 u 3\d vroeger dan je contract$/ }),
+  ).toBeVisible();
+  expect(await countEvents()).toBe(before + 1);
+  await expect(lotte.page.getByText('Je verantwoordelijke ziet dit.', { exact: true })).toBeVisible();
+  await expect(lotte.page.getByLabel('Waarom? Dat hoeft niet.')).toHaveAttribute(
+    'placeholder',
+    'Bv. dokter, oudercontact',
+  );
+  await shot(lotte.page, '39-employee-early-stop');
+  await lotte.page.getByLabel('Waarom? Dat hoeft niet.').fill('Dokter');
+  await lotte.page.getByRole('button', { name: 'Reden bewaren' }).click();
+  await expect(lotte.page.getByText('Je reden is bewaard.')).toBeVisible();
+  await lotte.page.getByRole('button', { name: 'OK', exact: true }).click();
+  await expect(lotte.page.getByRole('heading', { name: /Gestopt om \d{2}:\d{2}/ })).toBeVisible();
+  expect(cspViolations(lotte)).toEqual([]);
+
+  // The manager is told in the app: "Vandaag" and the day in "Uren".
+  await openToday(page);
+  const today = row(page, 'Lotte Test');
+  await expect(today.getByText(/^7 u 3\d vroeger gestopt$/)).toBeVisible();
+  await expect(today.getByText('Dokter')).toBeVisible();
+  await shot(page, '40-admin-today-early-stop');
+
+  await page.goto('/beheer/uren');
+  await page
+    .locator('section.st-hours-person')
+    .filter({ hasText: 'Lotte Test' })
+    .locator('button.st-link')
+    .click();
+  const day = page.locator('aside.st-panel');
+  await expect(day.getByText(/^7 u 3\d vroeger gestopt$/)).toBeVisible();
+  await expect(day.getByText('Dokter').first()).toBeVisible();
+  await shot(page, '41-admin-hours-early-stop');
+  await day.getByRole('button', { name: 'Sluiten' }).click();
+});
+
+test('7m. admin adds a day off for a school: no early stop and no contract for the people there, the day says so', async () => {
+  const { page } = admin;
+  const openDaysOff = async () => {
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Vrije dagen', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Vrije dagen', exact: true })).toBeVisible();
+  };
+  const today = await page.evaluate(() =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Brussels' }).format(new Date()),
+  );
+  const item = page.getByRole('listitem').filter({ hasText: 'Studiedag' });
+
+  await openDaysOff();
+  await page.getByRole('button', { name: 'Vrije dag toevoegen' }).click();
+  // Nothing typed yet: the form says what is missing.
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(page.getByText('Kies een geldige datum.', { exact: false })).toBeVisible();
+  await page.getByLabel('Van', { exact: true }).fill(today);
+  await page.getByLabel('Omschrijving', { exact: true }).fill('Studiedag');
+  await expect(page.getByLabel('Omschrijving', { exact: true })).toHaveAttribute('placeholder', 'Bv. kerstvakantie');
+  await page.getByLabel('Geldt voor', { exact: true }).selectOption({ label: 'Basisschool Voorbeeld' });
+  await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(item).toContainText('Basisschool Voorbeeld');
+  await shot(page, '42-admin-days-off');
+
+  try {
+    // The early stop of Lotte (7l) does not count any more.
+    await openToday(page);
+    await expect(row(page, 'Lotte Test').getByText(/vroeger gestopt$/)).toHaveCount(0);
+
+    // Her day in Uren is a day off: her hours stay, the contract does not count.
+    await page.goto('/beheer/uren');
+    const lotte = page.locator('section.st-hours-person').filter({ hasText: 'Lotte Test' });
+    await expect(lotte.getByText('Vrije dag', { exact: true })).toBeVisible();
+    await shot(page, '43-admin-hours-day-off');
+  } finally {
+    // Remove it again, so the other scenarios keep their signals.
+    await openDaysOff();
+    await item.getByRole('button', { name: 'Verwijderen' }).click();
+    await item.getByRole('button', { name: 'Ja', exact: true }).click();
+    await expect(item).toHaveCount(0);
+  }
+});
+
+test('7n. admin follows up the last closed period and sets how often it closes', async () => {
+  const { page } = admin;
+  const openFollowUp = async () => {
+    await page.goto('/beheer/uren');
+    await page.getByRole('button', { name: 'Opvolging', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
+  };
+
+  // The week is the default; the last period is closed, so there is no next one.
+  await openFollowUp();
+  await expect(page.getByRole('heading', { level: 2, name: /^Week van (ma|di|wo|do|vr|za|zo) \d+ \w+ tot / })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Volgende periode' })).toBeDisabled();
+  await shot(page, '44-admin-follow-up');
+  // One period back: the next one is allowed again.
+  await page.getByRole('button', { name: 'Vorige periode' }).click();
+  await expect(page.getByRole('button', { name: 'Volgende periode' })).toBeEnabled();
+
+  const openSignals = async () => {
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Organisatie', exact: true }).click();
+    return page.locator('section.st-signals');
+  };
+  let signals = await openSignals();
+  try {
+    await expect(signals.getByLabel('Opvolging', { exact: true })).toHaveValue('week');
+    await signals.getByLabel('Opvolging', { exact: true }).selectOption({ label: 'Elke maand' });
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+    signals = await openSignals();
+    await expect(signals.getByLabel('Opvolging', { exact: true })).toHaveValue('month');
+    await shot(page, '45-admin-settings-follow-up');
+
+    await openFollowUp();
+    await expect(page.getByRole('heading', { level: 2, name: /^Maand [a-z]+$/ })).toBeVisible();
+  } finally {
+    // Back to weekly, so the other scenarios keep their setup.
+    signals = await openSignals();
+    await signals.getByLabel('Opvolging', { exact: true }).selectOption({ label: 'Elke week' });
+    await signals.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  }
+});
+
+test('7o. employee switches on notifications: the card is offered and reports what the browser allows', async ({
+  browser,
+}) => {
+  const ilse = await enrollEmployee(browser, 'Ilse Test', AT_SCHOOL);
+  early.push(ilse);
+  const { page, context } = ilse;
+  const heading = page.getByRole('heading', { name: 'Meldingen', exact: true });
+  const enable = page.getByRole('button', { name: 'Meldingen aanzetten' });
+  const intro = page.getByText('Krijg een melding als je vergeet te stoppen.');
+  const blocked = page.getByText(/^Je browser blokkeert meldingen\./);
+  await expect(heading).toBeVisible();
+  // Headless Chromium reports notifications as denied from the start; a browser that still has to
+  // ask offers the button, and asking without the permission ends in the blocked text too.
+  await expect(intro.or(blocked)).toBeVisible();
+  if (await intro.isVisible()) {
+    await enable.click();
+    await expect(blocked.or(page.locator('button:enabled', { hasText: 'Meldingen aanzetten' }))).toBeVisible();
+  }
+
+  // With the permission, subscribing needs a real push service. Headless Chromium has none in CI, so
+  // both outcomes are accepted: "Meldingen staan aan", or the clear error. Delivery is never tested.
+  await context.grantPermissions(['notifications'], { origin: origin() });
+  await page.reload();
+  await expect(heading).toBeVisible();
+  await expect(intro).toBeVisible();
+  await enable.click();
+  const on = page.getByText('Meldingen staan aan');
+  const failed = page.getByText('Meldingen aanzetten is niet gelukt. Probeer het opnieuw.');
+  await expect(on.or(failed)).toBeVisible({ timeout: 20_000 });
+  await shot(page, '46-employee-notifications');
+  if (await on.isVisible()) {
+    await page.getByRole('button', { name: 'Uitzetten' }).click();
+    await expect(enable).toBeVisible();
+  }
+  test.info().annotations.push({
+    type: 'push',
+    description: (await failed.isVisible()) ? 'subscribe not possible in this browser' : 'subscribed and unsubscribed',
+  });
+  expect(cspViolations(ilse)).toEqual([]);
+});
+
+test('7p. staff see the notifications card in Mijn toestellen, but an admin without notices does not', async ({
+  browser,
+}) => {
+  // The admin of these scenarios is also manager of a school, so the card offers the notices for
+  // managers. (An admin without a manager or HR role gets no card: covered by the server test of
+  // the notice audience.)
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Mijn toestellen' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
+
+  // A manager links a phone and sees the card with the text for managers.
+  await addManager(page, 'Nina Notitie', 'Basisschool Voorbeeld');
+  await row(page, 'Nina Notitie').getByRole('button').click();
+  await page.getByRole('button', { name: 'Toestel koppelen' }).click();
+  const qr = page.getByRole('img', { name: 'QR-code om het toestel te koppelen' });
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
+  await expect(qr.or(confirm)).toBeVisible();
+  if (await confirm.isVisible()) await confirm.click();
+  await expect(qr).toBeVisible();
+  const link = await readQrLink(qr);
+  const manager = await newDevice(browser);
+  early.push(manager);
+  await manager.page.goto(link);
+  await expect(manager.page.getByRole('heading', { name: 'Welkom Nina' })).toBeVisible({
+    timeout: EMPLOYEE_PAGE_TIMEOUT,
+  });
+  await manager.page.getByRole('button', { name: 'Verder' }).click();
+  await manager.page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await expect(manager.page).toHaveURL(/\/beheer/, { timeout: EMPLOYEE_PAGE_TIMEOUT });
+  await expect(page.getByText('Gekoppeld').first()).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Klaar' }).click();
+
+  const mp = manager.page;
+  await mp.goto('/beheer/instellingen');
+  await mp.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
+  await expect(mp.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
+  const intro = mp.getByText(
+    'Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt.',
+  );
+  const blocked = mp.getByText(/^Je browser blokkeert meldingen\./);
+  // Headless Chromium reports notifications as denied; a browser that can still ask offers the button.
+  await expect(intro.or(blocked)).toBeVisible();
+  await shot(mp, '47-manager-notifications');
+  // The link in a follow-up notice opens the tab straight away.
+  await mp.goto('/beheer/uren?tab=opvolging');
+  await expect(mp.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
+});
+
+test('7q. admin looks along as an employee: banner, no clocking, every change refused, then stops', async () => {
+  const { page } = admin;
+  const events = await countEvents();
+  await openPeople(page);
+  await row(page, 'Ilse Test').getByRole('button').click();
+  await page.getByRole('button', { name: 'Meekijken als Ilse' }).click();
+  await page.getByLabel('Waarom kijk je mee?').fill('Hulp bij het aanmelden van haar toestel');
+  await page.getByRole('button', { name: 'Starten', exact: true }).click();
+
+  // Step-up: a passkey check, unless an earlier one is still fresh; the start goes on by itself.
+  const banner = page.getByText(/^Beheerder kijkt mee als Ilse Test · loopt af om \d\d:\d\d$/);
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
+  await expect(banner.or(confirm)).toBeVisible({ timeout: EMPLOYEE_PAGE_TIMEOUT });
+  if (await confirm.isVisible()) await confirm.click();
+
+  // The employee home as Ilse sees it, with a banner and a clock button that cannot be used.
+  await expect(banner).toBeVisible({ timeout: EMPLOYEE_PAGE_TIMEOUT });
+  await expect(page.getByRole('button', { name: 'Start je dag' })).toBeDisabled();
+  await expect(page.getByText('Meekijken: je kan niet starten of stoppen.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stoppen met meekijken' })).toBeVisible();
+  await shot(page, '48-admin-impersonating-employee');
+
+  // The server refuses every change while looking along, whatever the screen shows.
+  const refused = await page.evaluate(async () => {
+    const res = await fetch('/api/clock', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'start', fix: null, client_ts: null }),
+    });
+    return { status: res.status, body: await res.text() };
+  });
+  expect(refused.status).toBe(403);
+  expect(refused.body).toContain('view-only');
+  expect(await countEvents()).toBe(events);
+
+  // Stopping brings the admin back to Mensen with Ilse's panel open.
+  await page.getByRole('button', { name: 'Stoppen met meekijken' }).click();
+  await expect(page).toHaveURL(/\/beheer\/mensen/);
+  await expect(page.getByRole('heading', { name: 'Ilse Test' })).toBeVisible();
+  await expect(page.getByText(/kijkt mee als/)).toHaveCount(0);
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT end_reason, encode(reason_enc, 'escape') NOT LIKE '%Hulp%' AS encrypted,
+              (SELECT count(*) >= 1 FROM audit_log WHERE action = 'impersonation.refused') AS refused
+       FROM impersonation`,
+    );
+    expect(res.rows).toEqual([{ end_reason: 'ended', encrypted: true, refused: true }]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('7r. admin groups two schools: the group lists them, cannot be deleted while filled, and filters Uren', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await page.getByRole('button', { name: 'Nieuwe groep' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Scholengroep Noord');
+  await page.getByLabel('Kostenplaats (optioneel)').fill('SG-1');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  const group = page.locator('li.st-row').filter({ hasText: 'Scholengroep Noord' });
+  await expect(group).toContainText('Nog geen vestigingen');
+
+  // A school gets its group in its own editor.
+  for (const school of ['Basisschool Voorbeeld', 'Tweede School bis']) {
+    await page.getByRole('button', { name: `Bewerken: ${school}` }).click();
+    await page.getByLabel('Groep', { exact: true }).selectOption({ label: 'Scholengroep Noord' });
+    await page.getByRole('button', { name: 'Opslaan' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
+  }
+  await expect(group).toContainText('Basisschool Voorbeeld, Tweede School bis');
+
+  // A group with schools is not deleted.
+  await group.getByRole('button', { name: 'Verwijderen' }).click();
+  await expect(page.getByText('Maak de groep eerst leeg.')).toBeVisible();
+  await shot(page, '49-site-groups');
+
+  // Uren can be filtered by the group.
+  await page.goto('/beheer/uren');
+  const chip = page.getByRole('button', { name: 'Groep: Scholengroep Noord', exact: true });
+  await chip.click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'true');
+  await expect(
+    page.locator('section.st-hours-person').filter({ hasText: 'Fatima Test' }),
+  ).toBeVisible();
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT action FROM audit_log WHERE action LIKE 'site_group.%' OR action = 'site.group_changed'
+       ORDER BY at, id`,
+    );
+    expect(res.rows.map((r) => r.action)).toEqual([
+      'site_group.created',
+      'site.group_changed',
+      'site.group_changed',
+    ]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('7s. admin sets up the e-mail channel: the password is stored encrypted and never shown again', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+  const card = page.locator('section.st-email');
+  await expect(card.getByRole('heading', { name: 'Meldingen per e-mail' })).toBeVisible();
+  await expect(card.getByLabel('Meldingen ook per e-mail versturen')).not.toBeChecked();
+
+  // A wrong server name is reported next to the field, nothing is saved.
+  await card.getByLabel('SMTP-server').fill('niet geldig');
+  await card.getByRole('button', { name: 'Bewaren' }).click();
+  await expect(card.getByText('Geef een geldige servernaam')).toBeVisible();
+
+  // Filled in but left off: nothing is sent and no test mail is made here (there is no SMTP in CI).
+  await card.getByLabel('SMTP-server').fill('smtp.example.org');
+  await card.getByLabel('Gebruikersnaam (optioneel)').fill('smtp-gebruiker');
+  await card.getByLabel('Wachtwoord', { exact: true }).fill('geheim-wachtwoord-123');
+  await card.getByLabel('Afzenderadres').fill('tijd@example.org');
+  await card.getByRole('button', { name: 'Bewaren' }).click();
+  await expect(card.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
+  await expect(card.getByText('Wachtwoord ingesteld')).toBeVisible();
+  await expect(card.getByLabel('Wachtwoord', { exact: true })).toHaveCount(0);
+  await shot(page, '51-email-settings');
+
+  // After a reload the password is not in the page either, only the fact that one is set.
+  await page.reload();
+  await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+  await expect(page.locator('section.st-email').getByText('Wachtwoord ingesteld')).toBeVisible();
+  expect(await page.content()).not.toContain('geheim-wachtwoord-123');
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT smtp_enabled, smtp_host,
+              smtp_password_enc IS NOT NULL AS has_password,
+              encode(smtp_password_enc, 'escape') NOT LIKE '%geheim%' AS encrypted,
+              encode(smtp_username_enc, 'escape') NOT LIKE '%smtp-gebruiker%' AS user_encrypted
+       FROM organisation_settings`,
+    );
+    expect(res.rows).toEqual([
+      {
+        smtp_enabled: false,
+        smtp_host: 'smtp.example.org',
+        has_password: true,
+        encrypted: true,
+        user_encrypted: true,
+      },
+    ]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('7t. a new e-mail address is pending until its code is confirmed', async () => {
+  // There is no SMTP server in CI: the channel is switched on in the database, the code mail
+  // cannot be sent ("could not send") and the address must still wait for its code.
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    await db.query('UPDATE organisation_settings SET smtp_enabled = true');
+    const { page } = admin;
+    await page.goto('/beheer/instellingen');
+    await page.getByRole('button', { name: 'Mijn toestellen' }).click();
+    const card = page.locator('#email-address');
+    await expect(card.locator('#email-address-state')).toHaveText('Niet ingesteld');
+    await card.getByLabel('E-mailadres').fill('admin@example.org');
+    await card.getByRole('button', { name: 'Bewaren' }).click();
+    await expect(card.getByText('De code kon niet verstuurd worden')).toBeVisible();
+    await expect(card.locator('#email-address-state')).toHaveText(
+      'Wacht op bevestiging: vul de code in',
+    );
+    await card.getByLabel('Code uit de e-mail').fill('000000');
+    await card.getByRole('button', { name: 'Bevestigen' }).click();
+    await expect(card.getByText('Deze code klopt niet.')).toBeVisible();
+    const res = await db.query(
+      `SELECT email_enc IS NULL AS no_confirmed, email_pending_enc IS NOT NULL AS pending,
+              email_verified_at IS NULL AS unverified
+       FROM person WHERE email_pending_enc IS NOT NULL`,
+    );
+    expect(res.rows).toEqual([{ no_confirmed: true, pending: true, unverified: true }]);
+  } finally {
+    await db.query('UPDATE organisation_settings SET smtp_enabled = false');
+    await db.end();
   }
 });
 

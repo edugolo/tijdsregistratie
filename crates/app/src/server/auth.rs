@@ -44,9 +44,22 @@ pub async fn scope_allows_person(
     Ok(scope_allows_sites(scope, &sites))
 }
 
-/// The signed-in, active person of this request. Sessions that were ended (devices revoked,
-/// person deactivated, staff time limit) or whose passkey is revoked count as signed out.
+/// The person this request acts as. Sessions that were ended (devices revoked, person
+/// deactivated, staff time limit) or whose passkey is revoked count as signed out. While an admin
+/// looks along (impersonation) this is the person they look along as, with `impersonated_by`
+/// set to the admin: reads run as that person, and the HTTP guard refuses every state-changing
+/// call meanwhile.
 pub async fn current_user() -> Result<SessionUser, ServerFnError> {
+    let state = app_state().await?;
+    session::effective(&state.pool, &session().await?)
+        .await
+        .map_err(internal)?
+        .ok_or_else(unauthorized)
+}
+
+/// The person who is really signed in, never the one an admin looks along as. For starting and
+/// ending an impersonation and for step-up checks.
+pub async fn real_user() -> Result<SessionUser, ServerFnError> {
     let state = app_state().await?;
     session::current(&state.pool, &session().await?)
         .await
@@ -79,12 +92,13 @@ pub async fn require_admin() -> Result<StaffScope, ServerFnError> {
     admin_scope(&state.pool, &session().await?).await
 }
 
-/// The admin behind `session`; everyone else is refused.
+/// The admin behind `session`; everyone else is refused. Someone an admin looks along as is
+/// never an admin.
 pub async fn admin_scope(
     pool: &PgPool,
     session: &tower_sessions::Session,
 ) -> Result<StaffScope, ServerFnError> {
-    let user = session::current(pool, session)
+    let user = session::effective(pool, session)
         .await
         .map_err(internal)?
         .ok_or_else(unauthorized)?;
@@ -106,7 +120,7 @@ pub async fn require_admin_or_setup(
     pool: &PgPool,
     session: &tower_sessions::Session,
 ) -> Result<(), ServerFnError> {
-    if let Some(user) = session::current(pool, session).await.map_err(internal)? {
+    if let Some(user) = session::effective(pool, session).await.map_err(internal)? {
         return admin_scope_of(pool, &user).await.map(drop);
     }
     if session::setup_code_ok(session).await
@@ -149,11 +163,14 @@ pub mod http {
     use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
     use axum::middleware::{self, Next};
     use axum::response::{IntoResponse, Response};
+    use chrono::Utc;
+    use dioxus::prelude::ServerFnError;
     use sqlx::PgPool;
     use tower_sessions::Session;
 
+    use crate::api::impersonation::VIEW_ONLY;
     use crate::server::config::AppConfig;
-    use crate::server::session;
+    use crate::server::{impersonation, session};
 
     const MSG_RATE_LIMITED: &str = "Te veel pogingen. Probeer het zo meteen opnieuw.";
     const MSG_CROSS_SITE: &str = "Aanvraag geweigerd.";
@@ -399,7 +416,9 @@ pub mod http {
         code_global: Arc<RateLimiter>,
         /// When the global code bucket last ran dry and that was recorded.
         code_dry_reported: Arc<Mutex<Option<Instant>>>,
-        /// Where a dry global code bucket is recorded; `None` only logs it.
+        /// Where a dry global code bucket and the requests made while an admin looks along are
+        /// recorded. `None` only logs the first; the second then refuses every request of a
+        /// session that looks along (fail closed).
         audit: Option<PgPool>,
         warned_no_peer: Arc<AtomicBool>,
     }
@@ -447,10 +466,67 @@ pub mod http {
             }
         }
 
-        /// Records a dry global code bucket in `audit_log` through `pool`.
+        /// Records a dry global code bucket in `audit_log` through `pool`, and the requests made
+        /// while an admin looks along.
         pub fn with_audit(mut self, pool: PgPool) -> Self {
             self.audit = Some(pool);
             self
+        }
+
+        /// The refusal of a request made while an admin looks along (impersonation, view-only):
+        /// `None` when the session does not (any more), or when the request is a read-only one
+        /// of [`impersonation::VIEW_ONLY_ALLOWED`] or a page or asset. Everything else, and any
+        /// doubt (unreadable state, no database to audit with), is refused. Every request of such
+        /// a session to `/api/` is written to `audit_log`, refused ones as such.
+        async fn view_only_refusal(
+            &self,
+            session: &Session,
+            method: &Method,
+            path: &str,
+        ) -> Option<Response> {
+            match session::impersonation_mark(session).await {
+                Ok(None) => return None,
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "impersonation state unreadable; refusing");
+                    return Some(view_only_response());
+                }
+            }
+            let Some(pool) = &self.audit else {
+                return Some(view_only_response());
+            };
+            let real = match session::current(pool, session).await {
+                Ok(Some(real)) => real,
+                Ok(None) => return None,
+                Err(e) => {
+                    tracing::error!(error = %e, "impersonation check failed; refusing");
+                    return Some(view_only_response());
+                }
+            };
+            let mark = match session::active_impersonation(pool, session, &real, Utc::now()).await {
+                Ok(Some((mark, _))) => mark,
+                Ok(None) => return None,
+                Err(e) => {
+                    tracing::error!(error = %e, "impersonation check failed; refusing");
+                    return Some(view_only_response());
+                }
+            };
+            let allowed = impersonation::view_only_allows(method, path);
+            if path.starts_with("/api/")
+                && path != impersonation::STATUS_PATH
+                && let Err(e) = impersonation::record_request(
+                    pool,
+                    real.person_id,
+                    mark.target_id,
+                    path,
+                    !allowed,
+                )
+                .await
+            {
+                tracing::error!(error = %e, "auditing an impersonation request failed; refusing");
+                return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+            (!allowed).then(view_only_response)
         }
 
         /// Address of the request's client, `None` when no address is known.
@@ -589,6 +665,17 @@ pub mod http {
                 cross_site_check,
             ))
             .layer(middleware::from_fn_with_state(guard, security_headers))
+    }
+
+    /// The typed refusal of a state-changing call while an admin looks along: a 403 whose message
+    /// is [`VIEW_ONLY`], which the client shows as "Dit kan niet terwijl je meekijkt."
+    fn view_only_response() -> Response {
+        ServerFnError::ServerError {
+            message: VIEW_ONLY.to_string(),
+            code: 403,
+            details: None,
+        }
+        .into_response()
     }
 
     fn too_many_requests() -> Response {
@@ -738,10 +825,18 @@ pub mod http {
         if req.uri().path().starts_with(PUBLIC_API_PREFIX) {
             return next.run(req).await;
         }
-        let user = match req.extensions().get::<Session>() {
+        let session = req.extensions().get::<Session>().cloned();
+        let user = match &session {
             Some(session) => session::refresh_expiry(session).await,
             None => None,
         };
+        if let Some(session) = &session
+            && let Some(refusal) = guard
+                .view_only_refusal(session, req.method(), req.uri().path())
+                .await
+        {
+            return refusal;
+        }
         // Keyed on the person (cookie holder), so many devices or one shared address do not
         // change the limit. Sessions that turn out invalid are refused further on anyway.
         if req.uri().path() == CLOCK_PATH
@@ -1583,6 +1678,7 @@ pub mod http {
                                     kind: SessionKind::Employee,
                                     authenticated_at: chrono::Utc::now(),
                                     passkey_id: uuid::Uuid::new_v4(),
+                                    impersonated_by: None,
                                 },
                             )
                             .await
@@ -1657,6 +1753,155 @@ pub mod http {
             // Reading today's state is not throttled this way, and neither are anonymous calls.
             let r = send(&app, "GET", "/api/clock/today", &[("cookie", &a)]).await;
             assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_session_that_looks_along_can_only_read(pool: sqlx::PgPool) {
+            use crate::server::impersonation::{self, test_support::Fx};
+
+            let fx = Fx::new(&pool).await;
+            let store = MemoryStore::default();
+            let admin = fx.sign_in(&pool, &store, fx.admin).await;
+            let scope = fx.scope(&pool, fx.admin).await;
+            let now = chrono::Utc::now();
+            impersonation::start(
+                &fx.env(&pool),
+                &admin,
+                &scope,
+                fx.employee,
+                "hulp bij het aanmelden",
+                Fx::fresh_reauth(now),
+                now,
+            )
+            .await
+            .unwrap();
+            admin.save().await.unwrap();
+            let cookie = format!("tr_session={}", admin.id().unwrap());
+            let ok = || async { "ok" };
+            let router = Router::new()
+                .route("/", get(ok))
+                .route("/api/clock", post(ok))
+                .route("/api/clock/today", get(ok))
+                .route("/api/clock/note", post(ok))
+                .route("/api/push/subscribe", post(ok))
+                .route("/api/staff/people/role", post(ok))
+                .route("/api/hours/my", post(ok))
+                .route("/api/staff/today", post(ok))
+                .route("/api/auth/logout", post(ok))
+                .route("/api/impersonation/status", post(ok));
+            let app = with_session(
+                router,
+                session::base_layer(store, "tr_session", false),
+                guard("https://tijd.example.org", false, 1000).with_audit(pool.clone()),
+            );
+            let status = |method: &'static str, path: &'static str, cookie: Option<&String>| {
+                let app = app.clone();
+                let cookie = cookie.cloned();
+                async move {
+                    let headers: Vec<(&str, &str)> = cookie
+                        .as_deref()
+                        .map(|c| vec![("cookie", c)])
+                        .unwrap_or_default();
+                    send(&app, method, path, &headers).await
+                }
+            };
+            let c = Some(&cookie);
+            for (method, path) in [
+                ("GET", "/api/clock/today"),
+                ("POST", "/api/hours/my"),
+                ("POST", "/api/staff/today"),
+                ("POST", "/api/auth/logout"),
+                ("POST", "/api/impersonation/status"),
+                ("GET", "/"),
+            ] {
+                assert_eq!(
+                    status(method, path, c).await.status(),
+                    StatusCode::OK,
+                    "{path}"
+                );
+            }
+            for path in [
+                "/api/clock",
+                "/api/clock/note",
+                "/api/push/subscribe",
+                "/api/staff/people/role",
+            ] {
+                let r = status("POST", path, c).await;
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+                let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&body).contains("view-only"),
+                    "{path}"
+                );
+            }
+            // Not signed in, or another session: the guard does not interfere.
+            assert_eq!(
+                status("POST", "/api/clock", None).await.status(),
+                StatusCode::OK
+            );
+            // Per request audit rows: ids and the function path, the banner's poll excluded.
+            #[derive(sqlx::FromRow)]
+            struct AuditRow {
+                action: String,
+                actor_id: Option<uuid::Uuid>,
+                entity_id: Option<uuid::Uuid>,
+                changed_fields: Vec<String>,
+            }
+            let rows: Vec<AuditRow> = sqlx::query_as(
+                "SELECT action, actor_id, entity_id, changed_fields FROM audit_log \
+                     WHERE action LIKE 'impersonation.re%' ORDER BY at, id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 4 + 4);
+            assert!(rows.iter().all(|r| {
+                r.actor_id == Some(fx.admin)
+                    && r.entity_id == Some(fx.employee)
+                    && r.changed_fields.len() == 1
+            }));
+            let refused: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.action == "impersonation.refused")
+                .map(|r| r.changed_fields[0].as_str())
+                .collect();
+            assert_eq!(
+                refused,
+                [
+                    "/api/clock",
+                    "/api/clock/note",
+                    "/api/push/subscribe",
+                    "/api/staff/people/role"
+                ]
+            );
+            // Lookalikes of a mutation are refused too, whatever the method.
+            for (method, path) in [
+                ("POST", "/api/clock/"),
+                ("POST", "/api/%63lock"),
+                ("GET", "/api/clock"),
+                ("GET", "/api/clock/today/"),
+            ] {
+                let r = status(method, path, c).await;
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            }
+            // Unknown paths are audited under a constant, never as the sender wrote them.
+            let long = format!("/api/{}", "x".repeat(5000));
+            let long: &'static str = Box::leak(long.into_boxed_str());
+            assert_eq!(
+                status("POST", long, c).await.status(),
+                StatusCode::FORBIDDEN
+            );
+            let names: Vec<Vec<String>> = sqlx::query_scalar(
+                "SELECT changed_fields FROM audit_log WHERE action = 'impersonation.refused' \
+                 ORDER BY at DESC, id LIMIT 5",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert!(names.iter().flatten().all(|n| n.len() < 100));
+            assert!(names.iter().flatten().any(|n| n == "/api/<unknown>"));
         }
 
         #[tokio::test]
