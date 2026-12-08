@@ -138,14 +138,25 @@ pub async fn send_test(
     scope: &StaffScope,
     channel: &MailChannel,
 ) -> Result<MailTestOutcome> {
+    send_test_at(env, scope, channel, chrono::Utc::now()).await
+}
+
+/// [`send_test`] at a given moment, so the interval can be tested without waiting.
+async fn send_test_at(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    channel: &MailChannel,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<MailTestOutcome> {
     require_admin(scope)?;
     let recent: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM audit_log WHERE actor_id = $1 \
          AND action = 'settings.email_tested' \
-         AND at > now() - make_interval(secs => $2))",
+         AND at > $3 - make_interval(secs => $2))",
     )
     .bind(scope.person_id)
     .bind(TEST_MAIL_INTERVAL_SECS)
+    .bind(now)
     .fetch_one(env.pool)
     .await
     .map_err(store::repo::RepoError::from)?;
@@ -510,20 +521,10 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// Pretends the last test mails were sent a minute ago.
-    async fn age_test_mails(pool: &PgPool) {
-        sqlx::query(
-            "UPDATE audit_log SET at = at - interval '1 minute' \
-             WHERE action = 'settings.email_tested'",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_test_mail_goes_to_the_callers_own_confirmed_address(pool: PgPool) {
         let f = fixture();
+        let mut now = chrono::Utc::now();
         let e = env(&pool, &f);
         let a = admin(&pool, &f).await;
         let other = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Admin).await;
@@ -535,38 +536,41 @@ mod tests {
 
         // Nothing filled in yet.
         assert_eq!(
-            send_test(&e, &a, &ch).await.unwrap(),
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
             MailTestOutcome::NotConfigured
         );
-        age_test_mails(&pool).await;
+        now += chrono::Duration::minutes(1);
         save(&e, &a, input()).await.unwrap();
         // No address of their own yet.
         assert_eq!(
-            send_test(&e, &a, &ch).await.unwrap(),
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
             MailTestOutcome::NoAddress
         );
-        age_test_mails(&pool).await;
+        now += chrono::Duration::minutes(1);
         // An address that waits for its code does not count either.
         person::set_pending_email(&pool, &f.keys, a.person_id, "jan@example.org")
             .await
             .unwrap();
         assert_eq!(
-            send_test(&e, &a, &ch).await.unwrap(),
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
             MailTestOutcome::NoAddress
         );
-        age_test_mails(&pool).await;
+        now += chrono::Duration::minutes(1);
         assert!(mailer.recipients().is_empty());
 
         person::set_email(&pool, &f.keys, a.person_id, Some("jan@example.org"))
             .await
             .unwrap();
-        assert_eq!(send_test(&e, &a, &ch).await.unwrap(), MailTestOutcome::Sent);
+        assert_eq!(
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
+            MailTestOutcome::Sent
+        );
         assert_eq!(mailer.recipients(), vec!["jan@example.org".to_string()]);
-        age_test_mails(&pool).await;
+        now += chrono::Duration::minutes(1);
 
         let failing = RecordingMailer::new(Err(MailError::Failed));
         assert_eq!(
-            send_test(&e, &a, &channel(&failing)).await.unwrap(),
+            send_test_at(&e, &a, &channel(&failing), now).await.unwrap(),
             MailTestOutcome::Failed
         );
     }
@@ -574,6 +578,7 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn an_admin_gets_one_test_mail_per_thirty_seconds(pool: PgPool) {
         let f = fixture();
+        let mut now = chrono::Utc::now();
         let e = env(&pool, &f);
         let a = admin(&pool, &f).await;
         let b = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Admin).await;
@@ -585,16 +590,25 @@ mod tests {
         }
         let mailer = RecordingMailer::new(Ok(()));
         let ch = channel(&mailer);
-        assert_eq!(send_test(&e, &a, &ch).await.unwrap(), MailTestOutcome::Sent);
         assert_eq!(
-            send_test(&e, &a, &ch).await.unwrap(),
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
+            MailTestOutcome::Sent
+        );
+        assert_eq!(
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
             MailTestOutcome::TooSoon
         );
         assert_eq!(mailer.recipients().len(), 1);
         // The limit is per admin.
-        assert_eq!(send_test(&e, &b, &ch).await.unwrap(), MailTestOutcome::Sent);
-        age_test_mails(&pool).await;
-        assert_eq!(send_test(&e, &a, &ch).await.unwrap(), MailTestOutcome::Sent);
+        assert_eq!(
+            send_test_at(&e, &b, &ch, now).await.unwrap(),
+            MailTestOutcome::Sent
+        );
+        now += chrono::Duration::minutes(1);
+        assert_eq!(
+            send_test_at(&e, &a, &ch, now).await.unwrap(),
+            MailTestOutcome::Sent
+        );
     }
 
     #[test]
