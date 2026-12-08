@@ -7,6 +7,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
 ### Added
 
 - Managers get a notice "Nog niet gestopt" when somebody of their school is still at work 30
@@ -223,7 +225,8 @@ passkeys, roles, hours, corrections, period validation, payroll export and the A
 - Clearer export feedback: why downloading is disabled, no empty exports, and the file name and
   row count after a download.
 
-[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/edugolo/tijdsregistratie/releases/tag/v0.0.1
