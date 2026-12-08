@@ -42,11 +42,6 @@ audited.
   whether a personal agreement needs a second approval); whether a higher level can lock a setting
   so it cannot be overridden below.
 
-### Forgot to stop: manager notice
-
-The employee gets "Nog aan het werk?" when the day runs past the contract plus margin plus 30
-minutes. Still to do: tell the manager too when the employee does not react.
-
 ### Open questions for the organisation
 
 - **Days off in the payroll export.** Today a day off (public holiday, collective closure, bridge

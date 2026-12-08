@@ -775,7 +775,7 @@ the channel: build a `push::Notice`, call `server::push::Sender::send`.
 
 ## Web Push for managers
 
-Two more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
+Three more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
 to `forgot_stop`; shared loop `push::spawn_scheduler` and delivery `push::Deliveries`). Never in a
 request: clocking does not wait for push.
 
@@ -797,6 +797,21 @@ request: clocking does not wait for push.
   is not told about their own correction. Claims are one `INSERT ... unnest ... ON CONFLICT DO
   NOTHING RETURNING` per run, and only people with a recorded stop in the last 2 hours have their
   day worked out.
+- **Forgot to stop, for managers.** When an employee's day is still open 30 minutes
+  (`MANAGER_DELAY_MINUTES`) after the moment their own "Nog aan het werk?" notice became due, the
+  managers of the school that decides the day get one notice per open start. Decision: the
+  `staff::day_statuses` status at `now` has `forgot_stop == Some(since)` and the status at `now`
+  minus 30 minutes has `forgot_stop == Some(since)` too (the same start; `day_statuses` looks at all
+  events of the local day whatever the moment it is given, so the earlier answer is only trusted
+  when `since` is not after that moment), both on the same local date (nothing is sent in the first
+  30 minutes after midnight). Candidates are the employees of the managers' schools whose last
+  recorded event is a start of today (`time_event::people_with_open_start_since`, ids only).
+  Recipients as for stops (`deciding_managers`): managers of `day_site`, else the person's current
+  schools, never the employee, not HR or admins. Claim per (manager, `DayStatus::open_start`, kind
+  `forgot-stop-manager`) in `push_event_notice`; `open_start` is the key of the effective event that
+  opened the stretch (the raw event, or the addition of a correction), released when nothing was
+  delivered, kept when the name cannot be decrypted. Payload: "Nog niet gestopt", "{name} is om
+  {start} gestart en nog niet gestopt.", tag `forgot-stop-manager-{event id}`, url `/beheer`.
 - **Follow-up period closed.** On the first day of a new period (`closed_on_eve`), from 07:00
   organisation time, per recipient: HR members (all active schools) and managers (their schools;
   somebody both is HR), per period kind among the schools' effective periods (a school's own
@@ -809,7 +824,7 @@ request: clocking does not wait for push.
   `/beheer/uren` opens the tab). Missed when the server is down the whole first day.
 - **Switch**: one per person (the existing subscription); the "Meldingen" card is shown to staff in
   Instellingen, Mijn toestellen, with the text of what they can get (`StaffContext.notices`):
-  managers (also with HR) the full text, HR only "Krijg een melding wanneer een opvolgingsperiode
+  managers (also with HR) the full text (early or late stops, forgotten stops, a closed period), HR only "Krijg een melding wanneer een opvolgingsperiode
   afloopt.", an admin without manager or HR role no card. No per-kind settings yet.
 - **Delivery limits**: all schedulers share one limit of 4 people at a time (in the `Sender`); a
   queued delivery is never cancelled when a run ends early, and an error for one person is logged

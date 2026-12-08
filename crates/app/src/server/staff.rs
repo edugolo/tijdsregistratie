@@ -187,6 +187,10 @@ pub struct DayStatus {
     /// The start that is still open when this person should be nudged to stop (see
     /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
     pub forgot_stop: Option<DateTime<Utc>>,
+    /// The id of the effective event (the raw event, or the addition of a correction) that opened
+    /// the stretch `forgot_stop` is about; filled in by [`day_statuses`], `Some` exactly when
+    /// `forgot_stop` is.
+    pub open_start: Option<Uuid>,
     /// When the stop that `stop` is about was recorded; filled in by [`day_statuses`]. `None` when
     /// a correction made or moved that stop: a manager is not told about their own correction.
     pub stop_at: Option<DateTime<Utc>>,
@@ -212,6 +216,7 @@ pub fn day_status(
             flagged: None,
             stop: None,
             forgot_stop: None,
+            open_start: None,
             stop_at: None,
             day_site: None,
         };
@@ -231,6 +236,7 @@ pub fn day_status(
         flagged,
         stop: None,
         forgot_stop: None,
+        open_start: None,
         stop_at: None,
         day_site: None,
     }
@@ -724,6 +730,12 @@ pub(super) async fn day_statuses(
                 FORGOT_STOP_GRACE_MINUTES,
                 now,
             );
+            let open_start = forgot_stop.and_then(|since| {
+                t.effective
+                    .iter()
+                    .find(|e| e.event.kind == EventKind::Start && e.event.at == since)
+                    .map(|e| e.key)
+            });
             let stop_at = stop
                 .and(t.effective.last())
                 .filter(|last| !last.corrected)
@@ -733,6 +745,7 @@ pub(super) async fn day_statuses(
                 flagged,
                 stop,
                 forgot_stop,
+                open_start,
                 stop_at,
                 day_site: site,
             }

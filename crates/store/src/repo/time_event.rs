@@ -189,6 +189,27 @@ pub async fn people_with_stop_since<'e>(
     .await?)
 }
 
+/// The people among `person_ids` whose most recent recorded event is a start at or after `since`:
+/// a cheap first cut of who may have an open day (corrections are not looked at).
+pub async fn people_with_open_start_since<'e>(
+    executor: impl PgExecutor<'e>,
+    person_ids: &[Uuid],
+    since: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT person_id FROM ( \
+             SELECT DISTINCT ON (person_id) person_id, kind, server_ts FROM time_event \
+             WHERE person_id = ANY($1) \
+             ORDER BY person_id, server_ts DESC, created_at DESC \
+         ) l WHERE kind = 'start' AND server_ts >= $2 \
+         ORDER BY person_id",
+    )
+    .bind(person_ids)
+    .bind(since)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// The decrypted location of an event, `None` if there is none or it has been purged.
 pub async fn event_location(pool: &PgPool, keys: &DataKeys, id: Uuid) -> Result<Option<Fix>> {
     let blob: Option<Option<Vec<u8>>> =
@@ -324,6 +345,52 @@ mod tests {
         e.zone_status = ZoneStatus::NoLocation;
         let ev = append(&pool, &k, e).await.unwrap();
         assert_eq!(event_location(&pool, &k, ev.id).await.unwrap(), None);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn people_with_an_open_start_since_are_found(pool: PgPool) {
+        let k = keys();
+        let b = BlindIndexKey::parse(&generate_key_line(1)).unwrap();
+        let mut ids = Vec::new();
+        for name in ["Jan Peeters", "Els Janssens", "Tom Claes"] {
+            ids.push(
+                person::create_person(&pool, &k, &b, name, None)
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let (open, stopped, old) = (ids[0], ids[1], ids[2]);
+        let now = Utc::now();
+        let since = now - Duration::hours(1);
+        append(&pool, &k, new_event(open, EventKind::Start, now))
+            .await
+            .unwrap();
+        append(
+            &pool,
+            &k,
+            new_event(stopped, EventKind::Start, now - Duration::minutes(30)),
+        )
+        .await
+        .unwrap();
+        append(
+            &pool,
+            &k,
+            new_event(stopped, EventKind::Stop, now - Duration::minutes(10)),
+        )
+        .await
+        .unwrap();
+        append(
+            &pool,
+            &k,
+            new_event(old, EventKind::Start, now - Duration::hours(2)),
+        )
+        .await
+        .unwrap();
+        let found = people_with_open_start_since(&pool, &ids, since)
+            .await
+            .unwrap();
+        assert_eq!(found, vec![open]);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
