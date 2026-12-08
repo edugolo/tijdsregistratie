@@ -1232,6 +1232,12 @@ test('7k. a manager can manage several schools and a school can have several man
   await filter.getByRole('button', { name: 'Alle vestigingen', exact: true }).click();
   await row(page, 'Mira Meester').getByRole('button').click();
   await panel.getByRole('button', { name: second, exact: true }).click();
+  // Removing a link asks first.
+  await panel
+    .getByRole('group')
+    .filter({ hasText: `Koppeling met ${second} verwijderen?` })
+    .getByRole('button', { name: 'Ja', exact: true })
+    .click();
   await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
   await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(row(page, 'Mira Meester')).toContainText('Verantwoordelijke');
@@ -1670,6 +1676,57 @@ test('7t. a new e-mail address is pending until its code is confirmed', async ()
     await db.query('UPDATE organisation_settings SET smtp_enabled = false');
     await db.end();
   }
+});
+
+test('7u. admin removes a person added by mistake; one with registrations is kept', async () => {
+  const { page } = admin;
+  await openPeople(page);
+  await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Fout Toegevoegd');
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await expect(row(page, 'Fout Toegevoegd')).toBeVisible();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('heading', { name: 'Fout Toegevoegd' })).toBeVisible();
+
+  // Removing a school link is asked first, naming the school; focus lands on "Nee". An employee
+  // keeps at least one school, so a second one is linked first.
+  const school = panel.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true });
+  const other = panel.getByRole('button', { name: 'Derde School', exact: true });
+  await expect(school).toHaveAttribute('aria-pressed', 'true');
+  await other.click();
+  await expect(other).toHaveAttribute('aria-pressed', 'true');
+  await school.click();
+  const unlink = panel.getByRole('group').filter({ hasText: 'Koppeling met Basisschool Voorbeeld verwijderen?' });
+  await expect(unlink).toContainText('Registraties blijven bewaard.');
+  await expect(unlink.getByRole('button', { name: 'Nee', exact: true })).toBeFocused();
+  await unlink.getByRole('button', { name: 'Nee', exact: true }).click();
+  await expect(school).toHaveAttribute('aria-pressed', 'true');
+  await school.click();
+  await unlink.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(school).toHaveAttribute('aria-pressed', 'false');
+
+  // Asked first, with what it means; "Nee" keeps the person.
+  await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
+  await expect(panel).toContainText('voorgoed verwijderd');
+  await shot(page, '52-admin-delete-person-confirm');
+  await panel.getByRole('button', { name: 'Nee', exact: true }).click();
+  await expect(row(page, 'Fout Toegevoegd')).toBeVisible();
+  await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
+  await panel.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(row(page, 'Fout Toegevoegd')).toHaveCount(0);
+  await expect(panel).toHaveCount(0);
+
+  // Fatima has registrations: the removal is refused and she stays.
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
+  await panel.getByRole('button', { name: 'Ja', exact: true }).click();
+  // Fatima has a device: a passkey check first, unless an earlier one is still fresh.
+  const refused = page.getByRole('alert').filter({ hasText: 'heeft al historiek in de app' });
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
+  await expect(refused.or(confirm)).toBeVisible();
+  if (await confirm.isVisible()) await confirm.click();
+  await expect(refused).toBeVisible();
+  await expect(row(page, 'Fatima Test')).toBeVisible();
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {

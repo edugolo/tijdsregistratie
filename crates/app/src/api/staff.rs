@@ -333,6 +333,17 @@ pub async fn set_person_active(person_id: Uuid, active: bool) -> Result<(), Serv
     Ok(staff::set_person_active(&env, &scope, person_id, active).await?)
 }
 
+/// Removes a person without history (set up by mistake); refused with 409 when they have any.
+#[post("/api/staff/people/delete")]
+pub async fn delete_person(person_id: Uuid) -> Result<(), ServerFnError> {
+    use crate::server::{app_state, auth, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    let reauth = staff::request_reauth(scope.person_id).await?;
+    Ok(staff::delete_person(&env, &scope, person_id, reauth).await?)
+}
+
 #[post("/api/staff/devices/revoke")]
 pub async fn revoke_devices(person_id: Uuid) -> Result<(), ServerFnError> {
     use crate::server::{app_state, auth, staff};
