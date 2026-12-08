@@ -1688,9 +1688,13 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   const panel = page.locator('aside.st-panel');
   await expect(panel.getByRole('heading', { name: 'Fout Toegevoegd' })).toBeVisible();
 
-  // Removing a school link is asked first, naming the school; focus lands on "Nee".
+  // Removing a school link is asked first, naming the school; focus lands on "Nee". An employee
+  // keeps at least one school, so a second one is linked first.
   const school = panel.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true });
+  const other = panel.getByRole('button', { name: 'Derde School', exact: true });
   await expect(school).toHaveAttribute('aria-pressed', 'true');
+  await other.click();
+  await expect(other).toHaveAttribute('aria-pressed', 'true');
   await school.click();
   const unlink = panel.getByRole('group').filter({ hasText: 'Koppeling met Basisschool Voorbeeld verwijderen?' });
   await expect(unlink).toContainText('Registraties blijven bewaard.');
