@@ -84,7 +84,7 @@ fn EmailAddressForm(dto: MyEmailDto, audience: NotificationsAudience) -> Element
         });
     };
 
-    let confirm = move |_| {
+    let mut confirm = move |_| {
         failed.set(false);
         message.set(None);
         busy.set(true);
