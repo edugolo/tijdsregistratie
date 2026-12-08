@@ -75,39 +75,150 @@ impl Mailer for SmtpMailer {
     }
 }
 
-/// Answers that say this recipient is refused (550 mailbox unavailable, 551 user not local, 553
-/// mailbox name not allowed), not that the server or the sender is the problem.
-fn is_recipient_rejection(code: &str) -> bool {
-    matches!(code, "550" | "551" | "553")
+/// The enhanced status code of RFC 3463 (`5.1.1`) as (subject, detail), when the reply text starts
+/// with one of class 5. The class must be 5: a permanent reply never carries another.
+fn enhanced_status(message: &str) -> Option<(u16, u16)> {
+    let word = message.split_whitespace().next()?;
+    let mut parts = word.split('.');
+    let class: u16 = parts.next()?.parse().ok()?;
+    let subject: u16 = parts.next()?.parse().ok()?;
+    let detail: u16 = parts.next()?.parse().ok()?;
+    (class == 5 && parts.next().is_none()).then_some((subject, detail))
 }
 
-/// What an SMTP error means for the notice: only a recipient rejection drops it, a temporary error
-/// or a network problem retries, everything else (login, sender, TLS) is the configuration.
-fn classify(error: &lettre::transport::smtp::Error) -> MailError {
-    let code = error.status().map(|c| c.to_string());
-    if code.as_deref().is_some_and(is_recipient_rejection) {
-        MailError::Invalid
-    } else if error.is_permanent() || error.is_tls() {
-        MailError::Config
-    } else {
-        MailError::Failed
+/// What an SMTP reply means for the notice, from the reply code and the enhanced status code (if
+/// the server sent one). The enhanced code says what was refused, the reply code alone cannot:
+///
+/// | Reply | Enhanced | Outcome |
+/// | --- | --- | --- |
+/// | 4xx | any | `Failed` (temporary, try again later) |
+/// | 5xx | 5.1.7, 5.1.8 (bad sender address) | `Config` |
+/// | 5xx | 5.1.x (bad destination), 5.2.2 (mailbox full) | `Invalid` |
+/// | 5xx | 5.7.x (security or policy) | `Config` |
+/// | 550, 551, 552, 553 | none of the above | `Invalid` |
+/// | other 5xx | none of the above | `Config` |
+fn classify_reply(code: u16, enhanced: Option<(u16, u16)>) -> MailError {
+    if code < 500 {
+        return MailError::Failed;
+    }
+    match enhanced {
+        Some((1, 7 | 8) | (7, _)) => MailError::Config,
+        Some((1, _) | (2, 2)) => MailError::Invalid,
+        _ if matches!(code, 550..=553) => MailError::Invalid,
+        _ => MailError::Config,
     }
 }
 
-/// Resolves the server name once and returns the first address, after checking that none of the
-/// addresses is one the server must never be. The connection then goes to this address, so the
-/// name cannot point somewhere else between the check and the connection (DNS rebinding).
-async fn resolve_allowed(host: &str, port: u16) -> Result<std::net::SocketAddr, MailError> {
+/// What an SMTP error means for the notice: a thin adapter from the library's error to
+/// [`classify_reply`]. Network problems retry, TLS problems are the configuration.
+fn classify(error: &lettre::transport::smtp::Error) -> MailError {
+    let code = error
+        .status()
+        .and_then(|c| c.to_string().parse::<u16>().ok());
+    match code {
+        Some(code) => {
+            // The library keeps the text of the reply as the source of the error. It is only
+            // parsed for the status code, never logged.
+            let enhanced = std::error::Error::source(error)
+                .and_then(|text| enhanced_status(&text.to_string()));
+            classify_reply(code, enhanced)
+        }
+        None if error.is_permanent() || error.is_tls() => MailError::Config,
+        None => MailError::Failed,
+    }
+}
+
+/// How a failure to get an SMTP connection ready came about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The server answered with a negative reply (login, sender, policy, ...).
+    Reply,
+    /// The library gave up by itself (no usable login mechanism, bad input).
+    Local,
+    /// No working connection: refused, timeout, network error, TLS handshake failure.
+    Connection,
+}
+
+fn failure_of(error: &lettre::transport::smtp::Error) -> Failure {
+    if error.status().is_some() || error.is_response() {
+        Failure::Reply
+    } else if error.is_client() {
+        Failure::Local
+    } else {
+        Failure::Connection
+    }
+}
+
+/// Only a connection that could not be made says nothing about the other addresses of the server:
+/// a reply from the server would be the same on every one of them.
+fn tries_next_address(failure: Failure) -> bool {
+    failure == Failure::Connection
+}
+
+/// The addresses a server name resolved to that the server may connect to, in the order DNS
+/// returned them. A blocked address (loopback, private, metadata, ...) is never used.
+fn allowed_addresses(
+    addresses: Vec<std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, MailError> {
+    if addresses.is_empty() {
+        return Err(MailError::Failed);
+    }
+    let allowed: Vec<_> = addresses
+        .into_iter()
+        .filter(|a| !is_blocked_smtp_ip(a.ip()))
+        .collect();
+    if allowed.is_empty() {
+        Err(MailError::Config)
+    } else {
+        Ok(allowed)
+    }
+}
+
+/// Resolves the server name once and returns every address that passes the checks. The connection
+/// then goes to one of these addresses, so the name cannot point somewhere else between the check
+/// and the connection (DNS rebinding).
+async fn resolve_allowed(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, MailError> {
     let addresses: Vec<_> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| MailError::Failed)?
         .collect();
-    if addresses.iter().any(|a| is_blocked_smtp_ip(a.ip())) {
-        return Err(MailError::Config);
-    }
-    addresses.into_iter().next().ok_or(MailError::Failed)
+    allowed_addresses(addresses)
 }
 
+/// The transport that connects to `target` (an address that was checked, or the local host name),
+/// verifying the certificate and sending the SNI for the configured host name.
+fn transport_to(
+    smtp: &SmtpSettings,
+    target: &str,
+) -> Result<AsyncSmtpTransport<Tokio1Executor>, MailError> {
+    let tls = if smtp.security == SmtpSecurity::None {
+        Tls::None
+    } else {
+        let tls = TlsParameters::new(smtp.host.clone()).map_err(|_| MailError::Config)?;
+        if smtp.security == SmtpSecurity::Tls {
+            Tls::Wrapper(tls)
+        } else {
+            Tls::Required(tls)
+        }
+    };
+    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(target)
+        .tls(tls)
+        .port(smtp.port)
+        .timeout(Some(SMTP_TIMEOUT));
+    if let Some(username) = &smtp.username {
+        builder = builder.credentials(Credentials::new(
+            username.clone(),
+            smtp.password.clone().unwrap_or_default(),
+        ));
+    }
+    Ok(builder.build())
+}
+
+/// Sends the mail over the first address that gives a working connection. Before the last address
+/// each one is probed (connect, TLS, login, NOOP) and only a failed probe moves on to the next
+/// address: once a connection works, the mail goes over it and its outcome is final, so a mail
+/// the server accepted or refused is never sent again. The whole attempt runs inside the
+/// [`SEND_TIMEOUT`] of `send_limited`.
 async fn smtp_send(smtp: &SmtpSettings, mail: &Mail) -> Result<(), MailError> {
     let from: Address = smtp.from_address.parse().map_err(|_| MailError::Config)?;
     let to: Address = mail.to.parse().map_err(|_| MailError::Invalid)?;
@@ -119,37 +230,38 @@ async fn smtp_send(smtp: &SmtpSettings, mail: &Mail) -> Result<(), MailError> {
         .header(ContentType::TEXT_PLAIN)
         .body(mail.body.clone())
         .map_err(|_| MailError::Invalid)?;
-    let builder = if smtp.security == SmtpSecurity::None {
+    let targets: Vec<String> = if smtp.security == SmtpSecurity::None {
         // Never over a network: credentials and mail would travel in the clear.
         if !is_local_host(&smtp.host) {
             return Err(MailError::Config);
         }
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(smtp.host.as_str())
+        vec![smtp.host.clone()]
     } else {
-        // Connect to the address that was checked, but verify the certificate (and send the SNI)
-        // for the host name.
-        let address = resolve_allowed(&smtp.host, smtp.port).await?;
-        let tls = TlsParameters::new(smtp.host.clone()).map_err(|_| MailError::Config)?;
-        let tls = if smtp.security == SmtpSecurity::Tls {
-            Tls::Wrapper(tls)
-        } else {
-            Tls::Required(tls)
-        };
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(address.ip().to_string()).tls(tls)
+        // Connect to an address that was checked, but verify the certificate for the host name.
+        resolve_allowed(&smtp.host, smtp.port)
+            .await?
+            .iter()
+            .map(|a| a.ip().to_string())
+            .collect()
     };
-    let mut builder = builder.port(smtp.port).timeout(Some(SMTP_TIMEOUT));
-    if let Some(username) = &smtp.username {
-        builder = builder.credentials(Credentials::new(
-            username.clone(),
-            smtp.password.clone().unwrap_or_default(),
-        ));
+    let last = targets.len().saturating_sub(1);
+    for (index, target) in targets.iter().enumerate() {
+        let transport = transport_to(smtp, target)?;
+        if index < last {
+            match transport.test_connection().await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) if tries_next_address(failure_of(&e)) => continue,
+                Err(e) => return Err(classify(&e)),
+            }
+        }
+        return transport
+            .send(message)
+            .await
+            .map(|_| ())
+            .map_err(|e| classify(&e));
     }
-    let transport: AsyncSmtpTransport<Tokio1Executor> = builder.build();
-    transport
-        .send(message)
-        .await
-        .map(|_| ())
-        .map_err(|e| classify(&e))
+    Err(MailError::Failed)
 }
 
 /// What became of a notice for one person.
@@ -437,14 +549,96 @@ mod tests {
     }
 
     #[test]
-    fn only_a_recipient_rejection_is_a_reason_to_drop_the_notice() {
-        for code in ["550", "551", "553"] {
-            assert!(is_recipient_rejection(code), "{code}");
+    fn the_enhanced_status_code_is_read_from_the_reply_text() {
+        assert_eq!(enhanced_status("5.1.1 Mailbox unknown"), Some((1, 1)));
+        assert_eq!(enhanced_status("5.7.1"), Some((7, 1)));
+        assert_eq!(enhanced_status("5.2.2 Full"), Some((2, 2)));
+        // Another class, no code, or not a code at all.
+        assert_eq!(enhanced_status("4.1.1 Try later"), None);
+        assert_eq!(enhanced_status("Mailbox unknown"), None);
+        assert_eq!(enhanced_status("5.1 short"), None);
+        assert_eq!(enhanced_status("5.1.1.1 long"), None);
+        assert_eq!(enhanced_status(""), None);
+    }
+
+    #[test]
+    fn a_refused_recipient_drops_the_notice_and_leaves_the_rest_alone() {
+        assert_eq!(classify_reply(550, Some((1, 1))), MailError::Invalid);
+        assert_eq!(classify_reply(550, Some((1, 2))), MailError::Invalid);
+        assert_eq!(classify_reply(554, Some((1, 6))), MailError::Invalid);
+        assert_eq!(classify_reply(552, Some((2, 2))), MailError::Invalid);
+        assert_eq!(classify_reply(552, None), MailError::Invalid);
+        assert_eq!(classify_reply(552, Some((3, 4))), MailError::Invalid);
+        for code in [550, 551, 553] {
+            assert_eq!(classify_reply(code, None), MailError::Invalid, "{code}");
         }
-        // Login, sender, policy, temporary and size answers are not about the recipient.
-        for code in ["535", "530", "534", "554", "552", "421", "450", "451"] {
-            assert!(!is_recipient_rejection(code), "{code}");
+    }
+
+    #[test]
+    fn a_refused_sender_or_policy_stops_the_run() {
+        // 550 with 5.7.1 is the sender or a policy, not the recipient.
+        assert_eq!(classify_reply(550, Some((7, 1))), MailError::Config);
+        assert_eq!(classify_reply(554, Some((7, 8))), MailError::Config);
+        assert_eq!(classify_reply(535, Some((7, 8))), MailError::Config);
+        assert_eq!(classify_reply(530, Some((7, 0))), MailError::Config);
+        // A bad sender address (5.1.7, 5.1.8) is not a bad recipient.
+        assert_eq!(classify_reply(553, Some((1, 7))), MailError::Config);
+        assert_eq!(classify_reply(550, Some((1, 8))), MailError::Config);
+    }
+
+    #[test]
+    fn other_permanent_replies_keep_their_behaviour() {
+        for code in [535, 530, 534, 554, 500, 503] {
+            assert_eq!(classify_reply(code, None), MailError::Config, "{code}");
         }
+        assert_eq!(classify_reply(554, Some((3, 4))), MailError::Config);
+    }
+
+    #[test]
+    fn temporary_replies_retry_later() {
+        for (code, enhanced) in [(421, None), (450, Some((1, 1))), (451, Some((7, 1)))] {
+            assert_eq!(classify_reply(code, enhanced), MailError::Failed, "{code}");
+        }
+    }
+
+    fn socket(ip: &str) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(ip.parse().unwrap(), 587)
+    }
+
+    #[test]
+    fn every_allowed_address_is_kept_in_dns_order() {
+        let resolved = vec![
+            socket("2001:db8::1"),
+            socket("127.0.0.1"),
+            socket("192.0.2.10"),
+            socket("169.254.169.254"),
+            socket("192.0.2.11"),
+        ];
+        let allowed = allowed_addresses(resolved).unwrap();
+        assert_eq!(
+            allowed,
+            vec![
+                socket("2001:db8::1"),
+                socket("192.0.2.10"),
+                socket("192.0.2.11")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_that_only_resolves_to_blocked_addresses_is_refused() {
+        let resolved = vec![socket("127.0.0.1"), socket("169.254.169.254")];
+        assert_eq!(allowed_addresses(resolved), Err(MailError::Config));
+        assert_eq!(allowed_addresses(Vec::new()), Err(MailError::Failed));
+    }
+
+    #[test]
+    fn only_a_missing_connection_moves_on_to_the_next_address() {
+        assert!(tries_next_address(Failure::Connection));
+        // The server answered, or the library gave up: the same on every address, and the mail
+        // may already be accepted.
+        assert!(!tries_next_address(Failure::Reply));
+        assert!(!tries_next_address(Failure::Local));
     }
 
     #[test]

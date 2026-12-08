@@ -22,6 +22,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- E-mail: the SMTP server is tried on every address its name resolves to when no connection can be
+  made (never again once the server answered, so no duplicate mails), and a refused recipient
+  (unknown or full mailbox) no longer stops the run, while a refused sender or policy does.
+  The operator guide explains SMTP relays for providers that switch off password login.
 - Removing the link of a person with a school now asks for confirmation first, naming the school.
 - Contract hours accept digits only: `0830` or `736` are read as 8:30 and 7:36, and the field
   shows them that way once it is left.
