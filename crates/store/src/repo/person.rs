@@ -510,15 +510,39 @@ const SETUP_DELETES: [&str; 7] = [
     "DELETE FROM email_verification WHERE person_id = $1",
 ];
 
+/// Things that refer to a person without a foreign key: the audit trail they acted in, and the
+/// payroll periods (exported, or validated and not reopened) of the sites they are linked to that
+/// end on or after the day they were created: such a period may list them, with contract time.
+const HAS_UNLINKED_HISTORY: &str = "\
+    SELECT EXISTS (SELECT 1 FROM audit_log WHERE actor_id = $1) \
+    OR EXISTS (\
+        SELECT 1 FROM export_batch b JOIN person p ON p.id = $1 \
+        WHERE b.period_to >= p.created_at::date \
+          AND b.site_ids && ARRAY(SELECT site_id FROM role_assignment \
+                                  WHERE person_id = $1 AND site_id IS NOT NULL)) \
+    OR EXISTS (\
+        SELECT 1 FROM period_validation v JOIN person p ON p.id = $1 \
+        WHERE v.reopened_at IS NULL AND v.period_end >= p.created_at::date \
+          AND v.site_id IN (SELECT site_id FROM role_assignment \
+                            WHERE person_id = $1 AND site_id IS NOT NULL))";
+
 /// Deletes a person that has no history, with their setup rows (roles and site links,
 /// enrollment tokens and codes, devices, push subscriptions, work schedule, e-mail check). The
 /// foreign keys are the guard: any other row that refers to the person makes the delete fail and
-/// the answer is [`DeleteOutcome::HasHistory`]. The transaction is then aborted: roll back.
+/// the answer is [`DeleteOutcome::HasHistory`], as it is for the unlinked history above. The transaction is then aborted: roll back.
 pub async fn delete_without_history(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
+    let unlinked: bool = sqlx::query_scalar(HAS_UNLINKED_HISTORY)
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if unlinked {
+        return Ok(DeleteOutcome::HasHistory);
+    }
     for statement in SETUP_DELETES {
         let deleted = sqlx::query(statement).bind(id).execute(&mut *conn).await;
         match deleted {
             Ok(_) => {}
+            // Deliberate guard: a table added later that refers to a person blocks the delete.
             Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
                 return Ok(DeleteOutcome::HasHistory);
             }

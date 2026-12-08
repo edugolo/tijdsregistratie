@@ -340,7 +340,8 @@ pub async fn delete_person(person_id: Uuid) -> Result<(), ServerFnError> {
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(staff::delete_person(&env, &scope, person_id).await?)
+    let reauth = staff::request_reauth(scope.person_id).await?;
+    Ok(staff::delete_person(&env, &scope, person_id, reauth).await?)
 }
 
 #[post("/api/staff/devices/revoke")]

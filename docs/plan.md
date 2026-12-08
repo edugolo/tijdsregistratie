@@ -140,11 +140,14 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
 - Removing a person (decided 2026-12-08): `delete_person` deletes a person that was added or linked
   by mistake, with their setup rows only (role assignments and site links, enrollment tokens and
   codes, passkeys, push subscriptions, work schedule, e-mail check), in one transaction under the
-  admin-change lock, with the same scope checks as deactivating; not yourself, not the last
-  working admin. Everything else that refers to a person is history (time events, notes,
+  admin-change lock, with the same scope checks as deactivating, plus a recent passkey check when
+  the person is staff or has a device; not yourself, not the last working admin. Everything else that refers to a person is history (time events, notes,
   corrections, validations, messages, exports, API keys, days off, impersonation, event notices):
   the foreign key refuses the delete and the answer is 409, so a table added later can never be
-  wiped by accident. The person is then deactivated instead. The audit row `person.deleted`
+  wiped by accident. Two kinds of history have no foreign key and are checked explicitly: audit
+  rows with the person as actor, and an exported batch or active validation of one of their
+  schools that ends on or after the day they were created (such a period lists them). The
+  person is then deactivated instead. The audit row `person.deleted`
   holds ids only (audit_log has no foreign key to person). Unlinking a school asks first.
 - Every server function checks scope on the server.
 - Every manager/admin mutation writes an audit row (who, what, when; ids only, no plaintext personal data).

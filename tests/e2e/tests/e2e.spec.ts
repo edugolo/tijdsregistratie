@@ -1682,6 +1682,19 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   const panel = page.locator('aside.st-panel');
   await expect(panel.getByRole('heading', { name: 'Fout Toegevoegd' })).toBeVisible();
 
+  // Removing a school link is asked first, naming the school; focus lands on "Nee".
+  const school = panel.getByRole('button', { name: 'Basisschool Voorbeeld', exact: true });
+  await expect(school).toHaveAttribute('aria-pressed', 'true');
+  await school.click();
+  const unlink = panel.getByRole('group').filter({ hasText: 'Koppeling met Basisschool Voorbeeld verwijderen?' });
+  await expect(unlink).toContainText('Registraties blijven bewaard.');
+  await expect(unlink.getByRole('button', { name: 'Nee' })).toBeFocused();
+  await unlink.getByRole('button', { name: 'Nee' }).click();
+  await expect(school).toHaveAttribute('aria-pressed', 'true');
+  await school.click();
+  await unlink.getByRole('button', { name: 'Ja' }).click();
+  await expect(school).toHaveAttribute('aria-pressed', 'false');
+
   // Asked first, with what it means; "Nee" keeps the person.
   await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
   await expect(panel).toContainText('voorgoed verwijderd');
@@ -1697,7 +1710,7 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   await row(page, 'Fatima Test').getByRole('button').click();
   await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
   await panel.getByRole('button', { name: 'Ja' }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'heeft al registraties' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'heeft al historiek in de app' })).toBeVisible();
   await expect(row(page, 'Fatima Test')).toBeVisible();
 });
 

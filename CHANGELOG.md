@@ -10,9 +10,11 @@ All notable changes to this project are documented in this file. The format is b
 ### Added
 
 - A person that was added or linked by mistake can be removed ("Verwijderen" in the people panel),
-  with their roles, school links and devices. This only works while the person has no registrations
-  or other history (corrections, messages, exports); otherwise the panel says so and the person
-  is deactivated instead, so history is never wiped. Every removal is written to the audit log.
+  with their roles, school links and devices. This only works while the person has no history at
+  all: no registrations, corrections, messages, exports or audit entries, and no exported or
+  validated period of their school that covers them. Otherwise the panel says so and the person
+  is deactivated instead; history is never wiped. Removing someone with a device or a staff role
+  asks for a recent passkey check, and every removal is written to the audit log.
 
 ### Changed
 

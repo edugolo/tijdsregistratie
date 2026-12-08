@@ -8,7 +8,8 @@ use super::contract::ContractSection;
 use super::devices::DeviceList;
 use super::field::{Field, error_id};
 use super::flow::{
-    EnrollFlow, ErrorNotice, ReauthGate, ask_reauth, error_code, is_reauth_required, report_error,
+    EnrollFlow, ErrorNotice, PendingReauth, ReauthGate, ask_reauth, error_code, is_reauth_required,
+    report_error,
 };
 use super::icons::{Icon, IconKind};
 use super::impersonate::{LookAlong, can_look_along, first_name};
@@ -420,6 +421,40 @@ fn AddPerson(
     }
 }
 
+/// Deletes the person. A passkey check may be asked first (then this runs again); a person with
+/// history is refused with a 409, which is explained instead of reported as a failure.
+fn start_delete(
+    id: Uuid,
+    name: String,
+    reauth: PendingReauth,
+    message: Signal<Option<String>>,
+    on_changed: EventHandler<()>,
+    on_close: EventHandler<()>,
+) {
+    spawn(async move {
+        let mut message = message;
+        match delete_person(id).await {
+            Ok(()) => {
+                on_changed.call(());
+                on_close.call(());
+            }
+            Err(e) if is_reauth_required(&e) => {
+                ask_reauth(reauth, move || {
+                    start_delete(id, name.clone(), reauth, message, on_changed, on_close);
+                });
+            }
+            Err(e) if error_code(&e) == Some(409) => {
+                message.set(Some(fl!(
+                    LANGUAGE_LOADER,
+                    "panel-delete-has-history",
+                    name = name.as_str()
+                )));
+            }
+            Err(e) => report_error(&e, message),
+        }
+    });
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
     Revoke,
@@ -696,24 +731,7 @@ fn PersonPanel(
                             let name = person.name.clone();
                             move |_| {
                                 pending.set(None);
-                                let name = name.clone();
-                                spawn(async move {
-                                    let mut message = message;
-                                    match delete_person(id).await {
-                                        Ok(()) => {
-                                            on_changed.call(());
-                                            on_close.call(());
-                                        }
-                                        Err(e) if error_code(&e) == Some(409) => {
-                                            message.set(Some(fl!(
-                                                LANGUAGE_LOADER,
-                                                "panel-delete-has-history",
-                                                name = name.as_str()
-                                            )));
-                                        }
-                                        Err(e) => report_error(&e, message),
-                                    }
-                                });
+                                start_delete(id, name.clone(), reauth, message, on_changed, on_close);
                             }
                         },
                     }
@@ -764,26 +782,43 @@ fn SiteToggle(name: String, on: bool, disabled: bool, on_toggle: EventHandler<bo
     }
 }
 
-/// A question with "Ja" and "Nee", for a change that is asked about before it is saved.
+/// A question with "Ja" and "Nee", for a change that is asked about before it is saved. Focus
+/// moves to "Nee" when it appears, so the safe answer is one key press away.
 #[component]
 fn ConfirmBar(text: String, on_cancel: EventHandler<()>, on_confirm: EventHandler<()>) -> Element {
     rsx! {
-        div { class: "st-notice st-notice-warn", role: "alert",
+        div {
+            class: "st-notice st-notice-warn",
+            role: "group",
+            aria_labelledby: "confirm-bar-text",
             Icon { kind: IconKind::Alert, size: 20 }
-            p { "{text}" }
-            div { class: "st-inline",
-                button {
-                    class: "st-btn st-btn-danger",
-                    r#type: "button",
-                    onclick: move |_| on_confirm.call(()),
-                    {fl!(LANGUAGE_LOADER, "staff-confirm-yes")}
-                }
-                button {
-                    class: "st-btn st-btn-text",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "staff-confirm-no")}
-                }
+            p { id: "confirm-bar-text", "{text}" }
+            YesNo { on_confirm, on_cancel, focus_no: true }
+        }
+    }
+}
+
+/// The "Ja" and "Nee" buttons of every confirmation.
+#[component]
+fn YesNo(on_confirm: EventHandler<()>, on_cancel: EventHandler<()>, focus_no: bool) -> Element {
+    rsx! {
+        div { class: "st-inline",
+            button {
+                class: "st-btn st-btn-danger",
+                r#type: "button",
+                onclick: move |_| on_confirm.call(()),
+                {fl!(LANGUAGE_LOADER, "staff-confirm-yes")}
+            }
+            button {
+                class: "st-btn st-btn-text",
+                r#type: "button",
+                onmounted: move |e| async move {
+                    if focus_no {
+                        let _ = e.set_focus(true).await;
+                    }
+                },
+                onclick: move |_| on_cancel.call(()),
+                {fl!(LANGUAGE_LOADER, "staff-confirm-no")}
             }
         }
     }
@@ -811,18 +846,7 @@ pub(super) fn Confirmable(
     rsx! {
         div { class: "st-inline",
             span { class: "st-sub", {fl!(LANGUAGE_LOADER, "staff-confirm")} }
-            button {
-                class: "st-btn st-btn-danger",
-                r#type: "button",
-                onclick: move |_| on_confirm.call(()),
-                {fl!(LANGUAGE_LOADER, "staff-confirm-yes")}
-            }
-            button {
-                class: "st-btn st-btn-text",
-                r#type: "button",
-                onclick: move |_| on_cancel.call(()),
-                {fl!(LANGUAGE_LOADER, "staff-confirm-no")}
-            }
+            YesNo { on_confirm, on_cancel, focus_no: false }
         }
     }
 }
