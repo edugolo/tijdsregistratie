@@ -146,6 +146,19 @@ pub fn page_is_visible(visibility_state: Option<&str>) -> bool {
     visibility_state == Some("visible")
 }
 
+/// What `document.visibilityState` says; `None` when it cannot be read.
+fn visibility_state(document: &web_sys::Document) -> Option<String> {
+    Reflect::get(document.as_ref(), &"visibilityState".into())
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
+/// Whether the page is on screen right now.
+pub fn is_page_visible() -> bool {
+    let document = web_sys::window().and_then(|w| w.document());
+    page_is_visible(document.as_ref().and_then(visibility_state).as_deref())
+}
+
 /// Calls `on_visible` whenever the page becomes visible again (the app returns to the
 /// foreground). Call it once, early, from inside the Dioxus runtime: the callback then runs
 /// there too, through `Runtime::wrap_closure`. Listens for as long as the page lives.
@@ -155,11 +168,7 @@ pub fn on_visible(on_visible: impl Fn() + 'static) {
     };
     let page = document.clone();
     let on_change = Runtime::wrap_closure(move |_: web_sys::Event| {
-        let state: String = Reflect::get(page.as_ref(), &"visibilityState".into())
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_default();
-        if page_is_visible(Some(state.as_str())) {
+        if page_is_visible(visibility_state(&page).as_deref()) {
             on_visible();
         }
     });

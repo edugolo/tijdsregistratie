@@ -7,6 +7,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+
+- The start/stop screen now shows what is happening after a tap ("Locatie zoeken…", then
+  "Registreren…") instead of only a spinner.
+- The employee screen fetches the day again when the app comes back to the foreground and every
+  two minutes while it is open, so a start made on another device or while the phone was locked
+  shows without reloading. The manager overview "Vandaag" and its signal badge refresh every
+  minute and when the tab returns to the foreground, without a loading flash.
+
 ## [0.2.0] - 2026-12-08
 
 ### Upgrade notes

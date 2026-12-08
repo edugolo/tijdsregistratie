@@ -1,4 +1,4 @@
-import { expect, test, Browser, Page, Request } from '@playwright/test';
+import { expect, test, Browser, Page, Request, Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Client } from 'pg';
@@ -224,13 +224,31 @@ test('3. employee in the zone: one START event, then STOP gives the day summary'
     if (r.url().endsWith('/api/clock')) clockRequests.push(r.response());
   };
   page.on('request', onRequest);
+  // A slow server shows what the app is doing, in a status line under the disabled button.
+  const slowClock = async (route: Route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await route.continue();
+  };
+  await page.route('**/api/clock', slowClock);
   await page.getByRole('button', { name: 'Start je dag' }).dblclick();
+  await expect(page.getByRole('status').filter({ hasText: 'Registreren…' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Even wachten' })).toBeDisabled();
   await expect(page.getByText(/Gestart om \d{2}:\d{2}/)).toBeVisible();
+  await page.unroute('**/api/clock', slowClock);
   await shot(page, '07-employee-working');
   await Promise.all(clockRequests);
   page.off('request', onRequest);
   expect(clockRequests).toHaveLength(1);
   expect(await countEvents()).toBe(before + 1);
+
+  // Back in the foreground the app fetches its day again, so a start made elsewhere shows.
+  await page.waitForLoadState('networkidle');
+  const [dayAgain] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/clock/today')),
+    page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))),
+  ]);
+  expect(dayAgain.ok()).toBe(true);
+  await expect(page.getByText(/Gestart om \d{2}:\d{2}/)).toBeVisible();
 
   await openToday(admin.page);
   await expect(row(admin.page, 'Fatima Test').getByText('Gestart', { exact: true })).toBeVisible();

@@ -6,11 +6,11 @@
 use dioxus::prelude::*;
 
 use super::flow::SIGN_IN;
-use super::load::{Loaded, Skeleton, use_loaded, use_loaded_quiet};
+use super::load::{Loaded, REFRESH_MS, Skeleton, use_loaded, use_loaded_quiet};
 use crate::api::auth::logout;
 use crate::api::staff::{StaffContext, staff_context, today_signal_count};
 use crate::client::Route;
-use crate::client::employee::use_org_name;
+use crate::client::employee::{foreground, use_org_name, use_visible_interval};
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::impersonation::{ImpersonationBanner, ImpersonationCtx};
 use i18n_embed_fl::fl;
@@ -98,6 +98,13 @@ pub fn StaffLayout() -> Element {
         today_signal_count()
     });
     let signals = count.get().unwrap_or(0);
+    // The badge follows the day: again every minute on screen and when the app comes back.
+    use_visible_interval(REFRESH_MS, move || count.reload());
+    use_effect(move || {
+        if foreground() > 0 {
+            count.reload();
+        }
+    });
     rsx! {
         document::Stylesheet { href: STAFF_CSS }
         div { class: "st-shell",

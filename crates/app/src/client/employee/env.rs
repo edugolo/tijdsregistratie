@@ -161,6 +161,11 @@ mod imp {
         super::FOREGROUND()
     }
 
+    /// Whether the page is on screen right now.
+    pub fn page_visible() -> bool {
+        platform::is_page_visible()
+    }
+
     fn map_error(error: webauthn::WebauthnClientError) -> PasskeyError {
         match error {
             webauthn::WebauthnClientError::NotAllowed => PasskeyError::Cancelled,
@@ -257,6 +262,10 @@ mod imp {
 
     pub fn foreground() -> u32 {
         0
+    }
+
+    pub fn page_visible() -> bool {
+        false
     }
 
     pub async fn create_passkey(
