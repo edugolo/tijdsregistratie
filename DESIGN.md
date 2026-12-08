@@ -229,7 +229,7 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   whatever the roles, one switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
   stopte 25 min vroeger dan het contract." (plus "Er is een reden." when there is one) and open
   Vandaag, "Nog niet gestopt" with "Jan Peeters is om 07:42 gestart en nog niet gestopt." (30
-  minutes after the employee's own "Nog aan het werk?"; opens Vandaag), and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
+  minutes after the employee's own "Nog aan het werk?" went out; opens Vandaag), and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
   tot zo 8 mrt." which opens Uren, Opvolging (`/beheer/uren?tab=opvolging`).
 - When the admin switched the e-mail channel on, the "Meldingen" area gets a second compact card
   "E-mailadres voor meldingen" (same look; on E4 under "Meldingen", for staff in Instellingen, Mijn

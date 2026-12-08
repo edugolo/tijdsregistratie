@@ -10,9 +10,10 @@ All notable changes to this project are documented in this file. The format is b
 ### Added
 
 - Managers get a notice "Nog niet gestopt" when somebody of their school is still at work 30
-  minutes after that person's own "Nog aan het werk?" reminder was due. It is sent once per open
-  start to the managers of the school that decides the day, by Web Push or, without a
-  subscription, by e-mail.
+  minutes after that person's own "Nog aan het werk?" reminder went out (for somebody who cannot
+  get notices: 30 minutes after it would have been due). It is sent once per open start to the
+  managers of the school that decides the day, by Web Push or, without a subscription, by
+  e-mail. A notice that would fall due after 23:30 is not sent.
 - The manager screens warn before unsaved changes are lost: typing a correction or a reason on
   "Uren", or a contract or payroll number in the people panel, and then switching tab, person,
   day or closing the panel asks to discard or keep editing, and leaving or reloading the page

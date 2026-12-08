@@ -199,9 +199,9 @@ pub async fn people_with_open_start_since<'e>(
     Ok(sqlx::query_scalar(
         "SELECT person_id FROM ( \
              SELECT DISTINCT ON (person_id) person_id, kind, server_ts FROM time_event \
-             WHERE person_id = ANY($1) \
+             WHERE person_id = ANY($1) AND server_ts >= $2 \
              ORDER BY person_id, server_ts DESC, created_at DESC \
-         ) l WHERE kind = 'start' AND server_ts >= $2 \
+         ) l WHERE kind = 'start' \
          ORDER BY person_id",
     )
     .bind(person_ids)

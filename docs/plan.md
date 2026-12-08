@@ -798,16 +798,24 @@ request: clocking does not wait for push.
   NOTHING RETURNING` per run, and only people with a recorded stop in the last 2 hours have their
   day worked out.
 - **Forgot to stop, for managers.** When an employee's day is still open 30 minutes
-  (`MANAGER_DELAY_MINUTES`) after the moment their own "Nog aan het werk?" notice became due, the
-  managers of the school that decides the day get one notice per open start. Decision: the
-  `staff::day_statuses` status at `now` has `forgot_stop == Some(since)` and the status at `now`
-  minus 30 minutes has `forgot_stop == Some(since)` too (the same start; `day_statuses` looks at all
-  events of the local day whatever the moment it is given, so the earlier answer is only trusted
-  when `since` is not after that moment), both on the same local date (nothing is sent in the first
-  30 minutes after midnight). Candidates are the employees of the managers' schools whose last
-  recorded event is a start of today (`time_event::people_with_open_start_since`, ids only).
-  Recipients as for stops (`deciding_managers`): managers of `day_site`, else the person's current
-  schools, never the employee, not HR or admins. Claim per (manager, `DayStatus::open_start`, kind
+  (`MANAGER_DELAY_MINUTES`) after their own "Nog aan het werk?" notice went out without a
+  reaction, the managers of the school that decides the day get one notice per open start. For an
+  employee who cannot get notices themselves (no subscription, no usable e-mail), the 30 minutes
+  count from the moment the notice would have been due. Decision, both on a day status
+  (`staff::day_statuses`) at `now` with `forgot_stop == Some(since)` and `open_start` set:
+  an employee who is reachable (`reachable_people`) needs a `push_notice_sent` row of kind
+  `forgot-stop` for today (`notice_sent_at`) with `since <= sent_at <= now - 30 min`, so the notice
+  was sent in this very stretch (somebody who was nudged, stopped and came back past the limit is
+  not reported); an employee who is not reachable needs the status at `now` minus 30 minutes to
+  say `Some(since)` too, with `since` not after that moment (`day_statuses` looks at all events of
+  the local day, so an earlier answer is only trusted for a start that already existed then); it is
+  only asked for those with a signal now. Limit: a notice that would fall due after 23:30 local
+  time is not sent (the next day's statuses no longer see the open day; it shows as "Niet gestopt"
+  on Vandaag). Candidates are the employees of the managers' schools whose last recorded event is a
+  start of today (`time_event::people_with_open_start_since`) or who have a correction today
+  (`correction::between`, for a start added by a correction); ids only. Recipients as for stops
+  (`deciding_managers`): managers of `day_site`, else the person's current schools, never the
+  employee, not HR or admins. Claim per (manager, `DayStatus::open_start`, kind
   `forgot-stop-manager`) in `push_event_notice`; `open_start` is the key of the effective event that
   opened the stretch (the raw event, or the addition of a correction), released when nothing was
   delivered, kept when the name cannot be decrypted. Payload: "Nog niet gestopt", "{name} is om
