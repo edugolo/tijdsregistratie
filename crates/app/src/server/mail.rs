@@ -32,10 +32,18 @@ use uuid::Uuid;
 
 use crate::client::i18n::LANGUAGE_LOADER;
 
-/// How long connecting to one address of the SMTP server may take.
-const SMTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one whole mail may take (connect, TLS, login, send), whatever the server does.
+/// How long getting a usable connection to one address of the SMTP server may take (TCP, greeting,
+/// TLS or STARTTLS, EHLO). Running out of time counts as a failure to connect.
+const SMTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one whole mail may take (connect, TLS, login, send), whatever the server does. With
+/// at most [`MAX_ADDRESSES`] addresses at [`SMTP_TIMEOUT`] each, the last address still has time
+/// to send.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many addresses of the server are tried at most.
+const MAX_ADDRESSES: usize = 4;
+/// How long the goodbye (QUIT) after a mail may take. It runs on its own and never changes the
+/// outcome of the mail.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Mails sent at the same time, by all schedulers together. Separate from the permits that limit
 /// people at a time, so a slow SMTP server never holds up Web Push.
 const CONCURRENT_MAILS: usize = 2;
@@ -54,8 +62,13 @@ pub enum MailError {
     /// This recipient cannot get mail (the address is wrong or the server rejected it as a
     /// recipient): sending to them again will not help, other people are not affected.
     Invalid,
-    /// The server was unreachable, too slow or answered with a temporary error: try again later.
+    /// The server was unreachable, too slow or answered with a temporary error to the greeting,
+    /// the login or MAIL FROM: try again later, and skip the rest of the run.
     Failed,
+    /// A temporary answer about this mail or recipient (4xx to RCPT TO, DATA or the end of the
+    /// message, for example a mailbox that is full for now): try this person again later. The
+    /// server and the settings are fine, so the rest of the run goes on.
+    Deferred,
     /// The configuration is unusable for everybody: login refused, sender refused (MAIL FROM),
     /// a policy refusal (5.7.x), a server that does not offer the encryption asked for, a
     /// certificate the server is refused for, a server name that is not allowed. Fix the
@@ -106,8 +119,8 @@ fn enhanced_status(message: &str) -> Option<(u16, u16)> {
 /// | Reply | Enhanced | Outcome |
 /// | --- | --- | --- |
 /// | 4xx | any | `Failed` (temporary, try again later) |
-/// | 5xx | 5.1.7, 5.1.8 (bad sender address) | `Config` |
-/// | 5xx | 5.1.x (bad destination), 5.2.x (mailbox status) | `Invalid` |
+/// | 5xx | 5.1.7, 5.1.8 (bad sender address), 5.2.3 (message too long) | `Config` |
+/// | 5xx | other 5.1.x (bad destination), other 5.2.x (mailbox status) | `Invalid` |
 /// | 5xx | any other (5.3.x message too big, 5.4.x, 5.5.x, 5.7.x policy) | `Config` |
 /// | 550 to 553 | none | `Invalid` |
 /// | other 5xx | none | `Config` |
@@ -116,7 +129,7 @@ fn classify_reply(code: u16, enhanced: Option<(u16, u16)>) -> MailError {
         return MailError::Failed;
     }
     match enhanced {
-        Some((1, 7 | 8)) => MailError::Config,
+        Some((1, 7 | 8) | (2, 3)) => MailError::Config,
         Some((1 | 2, _)) => MailError::Invalid,
         Some(_) => MailError::Config,
         None if matches!(code, 550..=553) => MailError::Invalid,
@@ -146,11 +159,14 @@ enum Stage {
 /// | connect, STARTTLS | `Failed` | `Config` |
 /// | AUTH | `Failed` | `Config` |
 /// | MAIL FROM | `Failed` | `Config` |
-/// | RCPT TO | `Failed` | `Invalid` |
-/// | DATA, end of data | `Failed` | [`classify_reply`] |
+/// | RCPT TO | `Deferred` | `Invalid` |
+/// | DATA, end of data | `Deferred` | [`classify_reply`] |
 fn classify_at(stage: Stage, code: u16, enhanced: Option<(u16, u16)>) -> MailError {
     if code < 500 {
-        return MailError::Failed;
+        return match stage {
+            Stage::Rcpt | Stage::Data => MailError::Deferred,
+            Stage::Connect | Stage::Auth | Stage::MailFrom => MailError::Failed,
+        };
     }
     match stage {
         Stage::Connect | Stage::Auth | Stage::MailFrom => MailError::Config,
@@ -168,7 +184,6 @@ fn reply_code(error: &lettre::transport::smtp::Error) -> Option<u16> {
 
 /// The TLS handshake was refused by the library (certificate not valid for the name, no common
 /// protocol): the library reports it as an I/O error of kind `InvalidData` in the source chain.
-/// Other addresses of the same server are tried, but with the same settings it will not get better.
 fn tls_rejected(error: &lettre::transport::smtp::Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(e) = source {
@@ -186,13 +201,17 @@ fn tls_rejected(error: &lettre::transport::smtp::Error) -> bool {
 /// [`classify_at`]. The text of the reply (the source of the error) is only parsed for the
 /// enhanced status code, never logged. No reply: a refused certificate or a library that cannot
 /// do what the settings ask (no login mechanism, no STARTTLS) is the configuration; a refused,
-/// reset or slow connection is [`MailError::Failed`].
+/// reset or slow connection is [`MailError::Failed`]. Only the connect stage can fail the TLS
+/// handshake.
 fn classify(stage: Stage, error: &lettre::transport::smtp::Error) -> MailError {
     if let Some(code) = reply_code(error) {
         let enhanced =
             std::error::Error::source(error).and_then(|text| enhanced_status(&text.to_string()));
         classify_at(stage, code, enhanced)
-    } else if error.is_client() || error.is_tls() || tls_rejected(error) {
+    } else if error.is_client()
+        || error.is_tls()
+        || (stage == Stage::Connect && tls_rejected(error))
+    {
         MailError::Config
     } else {
         MailError::Failed
@@ -261,10 +280,9 @@ fn tls_for(smtp: &SmtpSettings) -> Result<Tls, MailError> {
     })
 }
 
-/// Connects to `target` (a checked address, or the local host name) and, for STARTTLS, upgrades.
+/// Connects to `target` (a checked address, or the local host) and, for STARTTLS, upgrades.
 async fn open(
-    target: &str,
-    port: u16,
+    target: std::net::SocketAddr,
     tls: &Tls,
 ) -> Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
     let hello = ClientId::default();
@@ -272,28 +290,34 @@ async fn open(
         Tls::Wrapper(parameters) => Some(parameters.clone()),
         _ => None,
     };
-    let mut connection = AsyncSmtpConnection::connect_tokio1(
-        (target, port),
-        Some(SMTP_TIMEOUT),
-        &hello,
-        wrapper,
-        None,
-    )
-    .await?;
+    let mut connection =
+        AsyncSmtpConnection::connect_tokio1(target, Some(SMTP_TIMEOUT), &hello, wrapper, None)
+            .await?;
     if let Tls::Required(parameters) = tls {
         connection.starttls(parameters.clone(), &hello).await?;
     }
     Ok(connection)
 }
 
+/// What to do with the connection after the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Close {
+    /// Say goodbye (QUIT) and close.
+    Quit,
+    /// Close without a word: the server answered something that does not belong to the command,
+    /// so the conversation is out of step and anything more would be misread.
+    Drop,
+}
+
 /// One mail over an open connection: login (once), MAIL FROM, RCPT TO, DATA, the message. Each
-/// refusal is classified by the step that was refused.
+/// refusal is classified by the step that was refused. `close` says how to end the connection.
 async fn converse(
     connection: &mut AsyncSmtpConnection,
     smtp: &SmtpSettings,
     from: &Address,
     to: &Address,
     message: &[u8],
+    close: &mut Close,
 ) -> Result<(), MailError> {
     if let Some(username) = &smtp.username {
         let credentials =
@@ -316,6 +340,7 @@ async fn converse(
         .await
         .map_err(|e| classify(Stage::Data, &e))?;
     if !go_ahead.has_code(354) {
+        *close = Close::Drop;
         return Err(MailError::Failed);
     }
     let accepted = connection
@@ -325,42 +350,59 @@ async fn converse(
     if accepted.code().severity == Severity::PositiveCompletion {
         Ok(())
     } else {
+        *close = Close::Drop;
         Err(MailError::Failed)
     }
 }
 
+/// Ends the connection on its own, so the goodbye can neither delay nor change the outcome of the
+/// mail: an accepted mail stays accepted whatever the server does on QUIT.
+fn hang_up(mut connection: AsyncSmtpConnection, close: Close) {
+    if close == Close::Quit {
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(GOODBYE_TIMEOUT, connection.abort()).await;
+        });
+    }
+}
+
+/// The error to keep when several addresses failed to connect: a configuration problem (for
+/// example a refused certificate) wins over a later connection failure, else the latest error.
+fn worst_connect_error(earlier: Option<MailError>, latest: MailError) -> MailError {
+    if earlier == Some(MailError::Config) {
+        MailError::Config
+    } else {
+        latest
+    }
+}
+
 /// Sends the mail over the first of `targets` that gives a connection. Only a failure to connect
-/// (or the TLS handshake) moves on to the next target. Once a connection is up the conversation
-/// runs on it and its outcome is final: MAIL FROM is never sent twice, so a mail the server
-/// accepted or refused is never sent to another address.
+/// (refused, timed out, TLS handshake, in [`SMTP_TIMEOUT`]) moves on to the next target. Once a
+/// connection is up the conversation runs on it and its outcome is final: MAIL FROM is never sent
+/// twice, so a mail the server accepted or refused is never sent to another address.
 async fn send_over(
     smtp: &SmtpSettings,
-    targets: &[String],
+    targets: &[std::net::SocketAddr],
     tls: &Tls,
     from: &Address,
     to: &Address,
     message: &[u8],
 ) -> Result<(), MailError> {
-    let mut last = MailError::Failed;
+    let mut failed = None;
     for target in targets {
-        let mut connection = match open(target, smtp.port, tls).await {
-            Ok(connection) => connection,
-            Err(e) if is_connection_failure(&e) => {
-                last = classify(Stage::Connect, &e);
-                continue;
+        let error = match tokio::time::timeout(SMTP_TIMEOUT, open(*target, tls)).await {
+            Ok(Ok(mut connection)) => {
+                let mut close = Close::Quit;
+                let result = converse(&mut connection, smtp, from, to, message, &mut close).await;
+                hang_up(connection, close);
+                return result;
             }
-            Err(e) => return Err(classify(Stage::Connect, &e)),
+            Ok(Err(e)) if is_connection_failure(&e) => classify(Stage::Connect, &e),
+            Ok(Err(e)) => return Err(classify(Stage::Connect, &e)),
+            Err(_) => MailError::Failed,
         };
-        let result = converse(&mut connection, smtp, from, to, message).await;
-        if result.is_ok() {
-            // The mail is accepted; a server that does not say goodbye changes nothing.
-            let _ = connection.quit().await;
-        } else {
-            connection.abort().await;
-        }
-        return result;
+        failed = Some(worst_connect_error(failed, error));
     }
-    Err(last)
+    Err(failed.unwrap_or(MailError::Failed))
 }
 
 async fn smtp_send(smtp: &SmtpSettings, mail: &Mail) -> Result<(), MailError> {
@@ -374,20 +416,20 @@ async fn smtp_send(smtp: &SmtpSettings, mail: &Mail) -> Result<(), MailError> {
         .header(ContentType::TEXT_PLAIN)
         .body(mail.body.clone())
         .map_err(|_| MailError::Invalid)?;
-    let targets: Vec<String> = if smtp.security == SmtpSecurity::None {
+    let mut targets: Vec<std::net::SocketAddr> = if smtp.security == SmtpSecurity::None {
         // Never over a network: credentials and mail would travel in the clear.
         if !is_local_host(&smtp.host) {
             return Err(MailError::Config);
         }
-        vec![smtp.host.clone()]
+        tokio::net::lookup_host((smtp.host.as_str(), smtp.port))
+            .await
+            .map_err(|_| MailError::Failed)?
+            .collect()
     } else {
         // Connect to an address that was checked, but verify the certificate for the host name.
-        resolve_allowed(&smtp.host, smtp.port)
-            .await?
-            .iter()
-            .map(|a| a.ip().to_string())
-            .collect()
+        resolve_allowed(&smtp.host, smtp.port).await?
     };
+    targets.truncate(MAX_ADDRESSES);
     let tls = tls_for(smtp)?;
     send_over(smtp, &targets, &tls, &from, &to, &message.formatted()).await
 }
@@ -607,7 +649,7 @@ pub async fn deliver_notice(
             tracing::warn!(person_id = %person_id, tag = %notice.tag, "e-mail notice rejected for this recipient");
             Delivery::Dropped
         }
-        Some(Err(outcome @ (MailError::Failed | MailError::Config))) => {
+        Some(Err(outcome @ (MailError::Failed | MailError::Deferred | MailError::Config))) => {
             tracing::warn!(person_id = %person_id, ?outcome, tag = %notice.tag, "e-mail notice not sent");
             Delivery::Retry
         }
@@ -731,7 +773,7 @@ mod tests {
     #[test]
     fn with_an_enhanced_code_only_that_decides() {
         // Bad destination and mailbox status: this recipient only.
-        for (subject, detail) in [(1, 1), (1, 2), (1, 6), (2, 1), (2, 2), (2, 3)] {
+        for (subject, detail) in [(1, 1), (1, 2), (1, 6), (2, 1), (2, 2), (2, 4)] {
             for code in [550, 552, 554] {
                 assert_eq!(
                     classify_reply(code, Some((subject, detail))),
@@ -740,8 +782,17 @@ mod tests {
                 );
             }
         }
-        // Bad sender address, message too big, security, policy: everybody.
-        for (subject, detail) in [(1, 7), (1, 8), (3, 4), (4, 1), (5, 1), (7, 1), (7, 8)] {
+        // Bad sender address, message too long or too big, security, policy: everybody.
+        for (subject, detail) in [
+            (1, 7),
+            (1, 8),
+            (2, 3),
+            (3, 4),
+            (4, 1),
+            (5, 1),
+            (7, 1),
+            (7, 8),
+        ] {
             for code in [550, 552, 553, 554] {
                 assert_eq!(
                     classify_reply(code, Some((subject, detail))),
@@ -766,16 +817,35 @@ mod tests {
     fn temporary_replies_retry_later() {
         for (code, enhanced) in [(421, None), (450, Some((1, 1))), (451, Some((7, 1)))] {
             assert_eq!(classify_reply(code, enhanced), MailError::Failed, "{code}");
-            for stage in [
-                Stage::Connect,
-                Stage::Auth,
-                Stage::MailFrom,
-                Stage::Rcpt,
-                Stage::Data,
-            ] {
+            // Greeting, login and sender: the server is not usable now, skip the rest of the run.
+            for stage in [Stage::Connect, Stage::Auth, Stage::MailFrom] {
                 assert_eq!(classify_at(stage, code, enhanced), MailError::Failed);
             }
+            // Recipient and message: only this person is tried again later.
+            for stage in [Stage::Rcpt, Stage::Data] {
+                assert_eq!(classify_at(stage, code, enhanced), MailError::Deferred);
+            }
         }
+    }
+
+    #[test]
+    fn a_configuration_problem_wins_over_a_later_connection_failure() {
+        assert_eq!(
+            worst_connect_error(Some(MailError::Config), MailError::Failed),
+            MailError::Config
+        );
+        assert_eq!(
+            worst_connect_error(Some(MailError::Failed), MailError::Config),
+            MailError::Config
+        );
+        assert_eq!(
+            worst_connect_error(Some(MailError::Failed), MailError::Failed),
+            MailError::Failed
+        );
+        assert_eq!(
+            worst_connect_error(None, MailError::Failed),
+            MailError::Failed
+        );
     }
 
     #[test]
@@ -844,66 +914,131 @@ mod tests {
     }
 
     /// The replies of a scripted SMTP server to the steps of one mail.
+    #[derive(Clone, Copy)]
     struct Script {
+        greeting: &'static str,
         auth: &'static str,
         mail: &'static str,
         rcpt: &'static str,
+        data: &'static str,
         end: &'static str,
+        /// Whether the server answers QUIT; when not, it keeps the connection open.
+        answers_quit: bool,
     }
 
     impl Script {
         fn accepting() -> Self {
             Self {
+                greeting: "220 smtp.example.org ready\r\n",
                 auth: "235 2.7.0 Authentication successful\r\n",
                 mail: "250 2.1.0 Ok\r\n",
                 rcpt: "250 2.1.5 Ok\r\n",
+                data: "354 Go ahead\r\n",
                 end: "250 2.0.0 Queued\r\n",
+                answers_quit: true,
             }
         }
     }
 
-    /// Serves one connection on `listener` and returns the verbs it saw, in order.
-    async fn serve(listener: tokio::net::TcpListener, script: Script) -> Vec<String> {
+    /// A scripted SMTP server on a local port: what every connection it got said, in order.
+    struct Server {
+        port: u16,
+        transcripts: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Server {
+        async fn start(script: Script) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let transcripts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = transcripts.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let index = {
+                        let mut all = log.lock().unwrap();
+                        all.push(Vec::new());
+                        all.len() - 1
+                    };
+                    tokio::spawn(serve(stream, script, log.clone(), index));
+                }
+            });
+            Self {
+                port,
+                transcripts,
+                task,
+            }
+        }
+
+        fn connections(&self) -> usize {
+            self.transcripts.lock().unwrap().len()
+        }
+
+        /// How often `verb` was seen, over all connections.
+        fn count(&self, verb: &str) -> usize {
+            self.transcripts
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .filter(|v| *v == verb)
+                .count()
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Serves one connection and records the verbs it sees in `log[index]`.
+    async fn serve(
+        stream: tokio::net::TcpStream,
+        script: Script,
+        log: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        index: usize,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let mut seen = Vec::new();
-        let Ok((stream, _)) = listener.accept().await else {
-            return seen;
-        };
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
-        let _ = write.write_all(b"220 smtp.example.org ready\r\n").await;
+        let _ = write.write_all(script.greeting.as_bytes()).await;
         let mut line = String::new();
         loop {
             line.clear();
             if read.read_line(&mut line).await.unwrap_or(0) == 0 {
-                break;
+                return;
             }
             let verb = line
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            seen.push(verb.clone());
+            log.lock().unwrap()[index].push(verb.clone());
             let reply = match verb.as_str() {
                 "EHLO" => "250-smtp.example.org\r\n250 AUTH PLAIN LOGIN\r\n",
                 "AUTH" => script.auth,
                 "MAIL" => script.mail,
                 "RCPT" => script.rcpt,
-                "DATA" => "354 Go ahead\r\n",
+                "DATA" => script.data,
                 "QUIT" => {
-                    let _ = write.write_all(b"221 Bye\r\n").await;
-                    break;
+                    if script.answers_quit {
+                        let _ = write.write_all(b"221 Bye\r\n").await;
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                    return;
                 }
                 _ => "500 5.5.2 Unknown command\r\n",
             };
             let _ = write.write_all(reply.as_bytes()).await;
-            if verb == "DATA" {
+            if verb == "DATA" && reply.starts_with("354") {
                 // The message ends with a line with a single dot.
                 loop {
                     line.clear();
                     if read.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return seen;
+                        return;
                     }
                     if line == ".\r\n" {
                         break;
@@ -912,7 +1047,6 @@ mod tests {
                 let _ = write.write_all(script.end.as_bytes()).await;
             }
         }
-        seen
     }
 
     fn local_settings(port: u16) -> SmtpSettings {
@@ -936,34 +1070,48 @@ mod tests {
         }
     }
 
-    /// Sends one mail to a scripted server through the channel, with a breaker. Returns the
-    /// result, whether the breaker opened, and the verbs the server saw.
-    async fn send_to_script(script: Script) -> (Result<(), MailError>, bool, Vec<String>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(serve(listener, script));
-        let channel = MailChannel::new(Arc::new(SmtpMailer), "https://tijd.example.org");
-        let breaker = MailBreaker::default();
-        let result = channel
-            .send_limited(&local_settings(port), &a_mail(), Some(&breaker))
+    /// A scripted test fails instead of hanging when something waits for ever.
+    async fn within<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(20), future)
             .await
-            .unwrap();
-        (result, breaker.is_open(), server.await.unwrap())
+            .expect("the scripted test timed out")
     }
 
-    fn count(seen: &[String], verb: &str) -> usize {
-        seen.iter().filter(|v| *v == verb).count()
+    /// Sends one mail to a scripted server through the channel, with a breaker. Returns the
+    /// result, whether the breaker opened, and the server.
+    async fn send_to_script(script: Script) -> (Result<(), MailError>, bool, Server) {
+        within(async {
+            let server = Server::start(script).await;
+            let channel = MailChannel::new(Arc::new(SmtpMailer), "https://tijd.example.org");
+            let breaker = MailBreaker::default();
+            let result = channel
+                .send_limited(&local_settings(server.port), &a_mail(), Some(&breaker))
+                .await
+                .unwrap();
+            (result, breaker.is_open(), server)
+        })
+        .await
     }
+
+    fn addresses() -> (Address, Address) {
+        (
+            "tijd@example.org".parse().unwrap(),
+            "els@example.org".parse().unwrap(),
+        )
+    }
+
+    const BODY: &[u8] = b"Subject: Test\r\n\r\nHallo\r\n";
 
     #[tokio::test]
     async fn a_mail_is_sent_with_one_login_and_one_sender() {
-        let (result, tripped, seen) = send_to_script(Script::accepting()).await;
+        let (result, tripped, server) = send_to_script(Script::accepting()).await;
         assert_eq!(result, Ok(()));
         assert!(!tripped);
-        assert_eq!(count(&seen, "AUTH"), 1, "{seen:?}");
-        assert_eq!(count(&seen, "MAIL"), 1, "{seen:?}");
-        assert_eq!(count(&seen, "RCPT"), 1, "{seen:?}");
-        assert_eq!(count(&seen, "DATA"), 1, "{seen:?}");
+        assert_eq!(server.connections(), 1);
+        assert_eq!(server.count("AUTH"), 1);
+        assert_eq!(server.count("MAIL"), 1);
+        assert_eq!(server.count("RCPT"), 1);
+        assert_eq!(server.count("DATA"), 1);
     }
 
     #[tokio::test]
@@ -994,10 +1142,10 @@ mod tests {
             mail: "553 5.7.1 Sender not allowed\r\n",
             ..Script::accepting()
         };
-        let (result, tripped, seen) = send_to_script(script).await;
+        let (result, tripped, server) = send_to_script(script).await;
         assert_eq!(result, Err(MailError::Config));
         assert!(tripped);
-        assert_eq!(count(&seen, "RCPT"), 0, "{seen:?}");
+        assert_eq!(server.count("RCPT"), 0);
     }
 
     #[tokio::test]
@@ -1006,10 +1154,23 @@ mod tests {
             auth: "535 5.7.8 Bad credentials\r\n",
             ..Script::accepting()
         };
-        let (result, tripped, seen) = send_to_script(script).await;
+        let (result, tripped, server) = send_to_script(script).await;
         assert_eq!(result, Err(MailError::Config));
         assert!(tripped);
-        assert_eq!(count(&seen, "MAIL"), 0, "{seen:?}");
+        assert_eq!(server.count("MAIL"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_greeting_stops_the_run() {
+        let script = Script {
+            greeting: "554 5.3.2 No service\r\n",
+            ..Script::accepting()
+        };
+        let (result, tripped, server) = send_to_script(script).await;
+        assert_eq!(result, Err(MailError::Config));
+        assert!(tripped);
+        assert_eq!(server.count("AUTH"), 0);
+        assert_eq!(server.count("MAIL"), 0);
     }
 
     #[tokio::test]
@@ -1024,9 +1185,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_temporary_refusal_of_the_recipient_tries_again_later() {
+    async fn a_message_that_is_too_big_at_the_end_stops_the_run() {
+        let script = Script {
+            end: "552 5.3.4 Message too big\r\n",
+            ..Script::accepting()
+        };
+        let (result, tripped, _) = send_to_script(script).await;
+        assert_eq!(result, Err(MailError::Config));
+        assert!(tripped);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_refusal_of_the_recipient_tries_again_without_stopping_the_run() {
         let script = Script {
             rcpt: "452 4.2.2 Mailbox full for now\r\n",
+            ..Script::accepting()
+        };
+        let (result, tripped, _) = send_to_script(script).await;
+        assert_eq!(result, Err(MailError::Deferred));
+        assert!(!tripped);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_answer_at_the_end_of_the_message_does_not_stop_the_run() {
+        let script = Script {
+            end: "451 4.7.1 Greylisted, try later\r\n",
+            ..Script::accepting()
+        };
+        let (result, tripped, _) = send_to_script(script).await;
+        assert_eq!(result, Err(MailError::Deferred));
+        assert!(!tripped);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_answer_to_the_sender_stops_the_run() {
+        let script = Script {
+            mail: "451 4.3.0 Local error\r\n",
             ..Script::accepting()
         };
         let (result, tripped, _) = send_to_script(script).await;
@@ -1035,55 +1229,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_next_address_is_tried_only_when_no_connection_could_be_made() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(serve(listener, Script::accepting()));
-        let smtp = local_settings(port);
-        let from: Address = "tijd@example.org".parse().unwrap();
-        let to: Address = "els@example.org".parse().unwrap();
-        // Nothing listens on 127.0.0.2 at this port: the connection is refused.
-        let targets = vec!["127.0.0.2".to_string(), "127.0.0.1".to_string()];
-        let result = send_over(
-            &smtp,
-            &targets,
-            &Tls::None,
-            &from,
-            &to,
-            b"Subject: Test\r\n\r\nHallo\r\n",
-        )
-        .await;
+    async fn an_accepted_mail_stays_accepted_when_the_goodbye_hangs() {
+        let script = Script {
+            answers_quit: false,
+            ..Script::accepting()
+        };
+        let (result, tripped, server) = send_to_script(script).await;
         assert_eq!(result, Ok(()));
-        let seen = server.await.unwrap();
-        assert_eq!(count(&seen, "MAIL"), 1, "{seen:?}");
+        assert!(!tripped);
+        assert_eq!(server.count("MAIL"), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_answer_to_data_closes_without_a_goodbye() {
+        let script = Script {
+            data: "250 2.0.0 Not what DATA gets\r\n",
+            ..Script::accepting()
+        };
+        let (result, tripped, server) = send_to_script(script).await;
+        assert_eq!(result, Err(MailError::Failed));
+        assert!(tripped);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(server.count("QUIT"), 0);
+    }
+
+    #[tokio::test]
+    async fn starttls_that_is_not_offered_is_a_configuration_problem() {
+        let result = within(async {
+            let server = Server::start(Script::accepting()).await;
+            let (from, to) = addresses();
+            let tls = Tls::Required(TlsParameters::new("smtp.example.org".into()).unwrap());
+            let target = std::net::SocketAddr::from(([127, 0, 0, 1], server.port));
+            let result = send_over(
+                &local_settings(server.port),
+                &[target],
+                &tls,
+                &from,
+                &to,
+                BODY,
+            )
+            .await;
+            (result, server)
+        })
+        .await;
+        assert_eq!(result.0, Err(MailError::Config));
+        assert_eq!(result.1.count("AUTH"), 0);
+        assert_eq!(result.1.count("MAIL"), 0);
+    }
+
+    #[tokio::test]
+    async fn the_next_address_is_tried_only_when_no_connection_could_be_made() {
+        within(async {
+            let server = Server::start(Script::accepting()).await;
+            let (from, to) = addresses();
+            // Nothing listens on 127.0.0.2 at this port: the connection is refused.
+            let targets = [
+                std::net::SocketAddr::from(([127, 0, 0, 2], server.port)),
+                std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
+            ];
+            let result = send_over(
+                &local_settings(server.port),
+                &targets,
+                &Tls::None,
+                &from,
+                &to,
+                BODY,
+            )
+            .await;
+            assert_eq!(result, Ok(()));
+            assert_eq!(server.connections(), 1);
+            assert_eq!(server.count("MAIL"), 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_refusal_by_the_server_is_not_tried_on_another_address() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let script = Script {
-            rcpt: "550 5.1.1 No such user\r\n",
-            ..Script::accepting()
-        };
-        let server = tokio::spawn(serve(listener, script));
-        let smtp = local_settings(port);
-        let from: Address = "tijd@example.org".parse().unwrap();
-        let to: Address = "els@example.org".parse().unwrap();
-        // The same server twice: a second attempt would be seen as a second MAIL.
-        let targets = vec!["127.0.0.1".to_string(), "127.0.0.1".to_string()];
-        let result = send_over(
-            &smtp,
-            &targets,
-            &Tls::None,
-            &from,
-            &to,
-            b"Subject: T\r\n\r\nx\r\n",
-        )
+        within(async {
+            let script = Script {
+                rcpt: "550 5.1.1 No such user\r\n",
+                ..Script::accepting()
+            };
+            let server = Server::start(script).await;
+            let (from, to) = addresses();
+            // The same server twice: a second attempt would be a second connection.
+            let target = std::net::SocketAddr::from(([127, 0, 0, 1], server.port));
+            let result = send_over(
+                &local_settings(server.port),
+                &[target, target],
+                &Tls::None,
+                &from,
+                &to,
+                BODY,
+            )
+            .await;
+            assert_eq!(result, Err(MailError::Invalid));
+            assert_eq!(server.connections(), 1);
+            assert_eq!(server.count("MAIL"), 1);
+        })
         .await;
-        assert_eq!(result, Err(MailError::Invalid));
-        let seen = server.await.unwrap();
-        assert_eq!(count(&seen, "MAIL"), 1, "{seen:?}");
     }
 
     #[test]
