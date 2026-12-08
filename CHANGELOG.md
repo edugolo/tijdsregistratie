@@ -22,6 +22,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Settings, E-mail: the stored password shows on one line with its lock, the replace and
+  remove buttons sit under it, and removing it can be undone with "Wachtwoord toch houden".
 - Removing the link of a person with a school now asks for confirmation first, naming the school.
 - Contract hours accept digits only: `0830` or `736` are read as 8:30 and 7:36, and the field
   shows them that way once it is left.

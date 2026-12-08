@@ -214,6 +214,9 @@
 .st-form > .st-status:empty { margin-bottom: -12px; }
 .st-inline { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .st-inline > .st-input { flex: 1 1 220px; width: auto; }
+/* A short status with its icon on one line, and text buttons aligned with the label above. */
+.st-icon-text { display: flex; align-items: center; gap: 6px; }
+.st-text-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-left: -12px; }
 .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 /* Signal settings: a time next to "Uit", or a select next to the school's own value. */
 .st-signals { display: flex; flex-direction: column; gap: 12px; }
