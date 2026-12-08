@@ -1720,7 +1720,12 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   await row(page, 'Fatima Test').getByRole('button').click();
   await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
   await panel.getByRole('button', { name: 'Ja', exact: true }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'heeft al historiek in de app' })).toBeVisible();
+  // Fatima has a device: a passkey check first, unless an earlier one is still fresh.
+  const refused = page.getByRole('alert').filter({ hasText: 'heeft al historiek in de app' });
+  const confirm = page.getByRole('button', { name: 'Bevestigen', exact: true });
+  await expect(refused.or(confirm)).toBeVisible();
+  if (await confirm.isVisible()) await confirm.click();
+  await expect(refused).toBeVisible();
   await expect(row(page, 'Fatima Test')).toBeVisible();
 });
 
