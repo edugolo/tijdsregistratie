@@ -1,8 +1,10 @@
 //! The "Meldingen" card on the start screen: loads whether the server offers Web Push and what
 //! this browser already has, and switches the notices on and off. Shown only where it can work.
+//! Under it the person's e-mail address for the notices when the e-mail channel is on.
 
 use dioxus::prelude::*;
 
+use super::email_address::EmailAddress;
 use super::env::{self, PushFailure};
 use crate::api::push::{push_config, push_status, subscribe_push, unsubscribe_push};
 use crate::client::components::{NotificationsAudience, NotificationsCard, NotificationsView};
@@ -83,11 +85,11 @@ pub fn Notifications(#[props(default)] audience: NotificationsAudience) -> Eleme
     if use_view_only() {
         return rsx! {};
     }
-    match view() {
-        Some(view) => rsx! {
+    rsx! {
+        if let Some(view) = view() {
             NotificationsCard { view, on_enable: enable, on_disable: disable, audience }
-        },
-        None => rsx! {},
+        }
+        EmailAddress { audience }
     }
 }
 

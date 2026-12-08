@@ -714,8 +714,9 @@ the channel: build a `push::Notice`, call `server::push::Sender::send`.
   has. `Transport` is a trait so tests record instead of connecting.
 - **Configuration**: `VAPID_KEY_FILE` (0600 file `vapid:<base64url private key>`, like the other key
   files) and `VAPID_SUBJECT` (`mailto:` or https URL), both or neither. Without them the channel
-  is off: `push_config` says `available: false`, the UI hides the opt-in, no scheduler runs, one
-  log line `web push disabled`. `admin generate-vapid-key` makes the key. The public key reaches
+  is off: `push_config` says `available: false`, the UI hides the opt-in, and the schedulers only
+  have something to do when the e-mail channel is on (see "E-mail channel"); the startup log says
+  `notice schedulers started` with `web_push=false`. `admin generate-vapid-key` makes the key. The public key reaches
   the browser through `push_config`; key material is never logged.
 - **Data** (migration `web_push`): `push_subscription` (id, person_id, `endpoint_enc` and `keys_enc`
   encrypted with associated data `push_subscription || endpoint | keys || id`, `endpoint_hash` =
@@ -922,3 +923,63 @@ clocks, notes or changes anything as someone else.
   used; the START/STOP button is disabled with "Meekijken: je kan niet starten of stoppen.".
 - Key rotation does not rotate `impersonation.reason_enc` (the row is append-mostly), like
   correction reasons.
+
+## E-mail channel
+
+An optional second channel for the notices of the Web Push channel, for people Web Push does not
+reach. Decided by the owner: optional, configured by an admin in the platform settings. **Not in
+scope: a per-person opt-out or choice of channel**; that comes with the later settings cascade
+(person-level overrides), which will also decide who may get which notice.
+
+- **Settings** (Instellingen > E-mail, admin only; migration `email_channel`, columns on
+  `organisation_settings`): `smtp_enabled` (default off), host, port, security (`starttls`, `tls`,
+  `none`), user name, password, sender address and name. Host, port, security and sender are
+  organisation configuration (plaintext, like site data). The user name and the password are
+  credentials: `smtp_username_enc` and `smtp_password_enc`, encrypted with associated data
+  `organisation_settings || smtp_username | smtp_password || the uuid of row 1` (`...0001`). The
+  password is never returned: `EmailSettingsDto` has `has_password` only, the form shows
+  "Wachtwoord ingesteld" with "Wachtwoord vervangen" and "Wachtwoord verwijderen", and saving
+  without a new password keeps the stored one (`PasswordInput::Keep`). Database configuration
+  only: there are no environment variables for SMTP (a secret in the settings table is encrypted
+  like every other personal field, and one place to configure keeps the screen honest).
+- **Validation** (`domain::mail::check_smtp`, one check for the form and the server, unit tested):
+  host name or IPv4 address, port 1 to 65535, a server and a sender address are required while the
+  channel is on, address with one `@` and a host with a dot, no control characters in any text
+  (no header injection), and security `none` only for `localhost` or `127.0.0.1`.
+- **Server functions** (`api::email`): `email_settings` / `save_email_settings` (`/api/admin/email`),
+  `send_test_mail` (`/api/admin/email/test`) all admin only, checked on the server; `my_email` /
+  `save_my_email` (`/api/email/me`, the signed-in person, any role). All refused while an admin looks
+  along (`KNOWN_REFUSED`: an address is personal data). Saving writes `audit_log` `settings.updated`
+  with the changed field names (`smtp_host`, `smtp_password` ...) and no values, in the same
+  transaction; an unchanged save writes nothing. The test mail writes `settings.email_tested`; it goes
+  to the caller's own address with the saved settings (also while the channel is off, so it can be
+  checked first) and answers sent, not configured, no address or failed.
+- **Addresses**: `person.email_enc` (existing column, now used), encrypted with associated data
+  `person || email || id`. A person sets or removes their own address under "Meldingen" (shown
+  only while the channel is on; for an admin without notices as a card of its own in Mijn toestellen,
+  where the test mail goes). Audit `person.email_updated` (ids only).
+- **Who gets what, and where it is decided**: the recipient queries
+  (`store::repo::push::reachable_people`, `reachable_managers`, `reachable_hr`, one SQL fragment)
+  take `Channels { push, email }` from `Sender::channels`: a person is reachable with a subscription
+  (Web Push configured) or, with the e-mail channel on and usable, with an address. At delivery
+  `Sender::deliver` (`server/push.rs`) sends by Web Push when the person has subscriptions (success
+  or failure is final for that run: no mail on top) and otherwise by e-mail
+  (`server::mail::deliver_notice`). The claim tables are unchanged and reused (`push_notice_sent`,
+  `push_event_notice`): claim, deliver by one channel, release the claim when nothing was delivered,
+  so the next run tries again and a notice goes at most once. Without Web Push configured (no
+  `VAPID_*`) the schedulers still run and every reachable person is mailed.
+- **Mail**: `server::mail`. `Mailer` trait (`SmtpMailer` over `lettre` with tokio and rustls, ring;
+  no native-tls, no OpenSSL; a fake in tests); one connection per mail, 10 seconds per command.
+  A `push::Notice` becomes the mail: the title is the subject, the text and "Open de app: {origin}{url}"
+  the body, plain text only (no HTML, images or tracking). Deliveries share the existing limits
+  (4 people at a time, `Deliveries`). Logs carry person ids and the outcome (`invalid` or `failed`),
+  never an address, text or credential. The stop notice names the employee in the text, as in the
+  push payload; unlike the push payload it travels by SMTP, which is not end-to-end encrypted:
+  what the operator's mail provider can read is the operator's choice.
+- **Tests**: unit (domain checks, form validation, the notice as a mail), sqlx (toggle off: no
+  mail; a person with Web Push: no mail; without a subscription and with an address: one mail and
+  the claim kept; a failing mailer: the claim released and the next run delivers; Web Push off;
+  a manager by e-mail for the stop notice; only admins read, save and test; the password never in the
+  DTO and encrypted in a full dump; audit rows; the test mail to the caller's own address; the own
+  address encrypted), e2e (Instellingen > E-mail, screenshot `51-email-settings`; nothing is sent, there
+  is no SMTP in CI).

@@ -188,6 +188,7 @@ async fn run(command: Command) -> Result<()> {
             println!("  person e-mail addresses: {}", r.person_email);
             println!("  site addresses: {}", r.site_address);
             println!("  push subscriptions: {}", r.push_subscription);
+            println!("  e-mail server credentials: {}", r.smtp_secrets);
             println!(
                 "Not rotated (append-only): time_event locations, clock notes, correction \
                  reasons, export supersession reasons and message bodies. Keep older key versions in the key file until \

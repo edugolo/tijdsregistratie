@@ -8,6 +8,7 @@
 use anyhow::Result;
 use crypto::{Aad, DataKeys};
 use sqlx::PgPool;
+use store::repo::settings;
 use uuid::Uuid;
 
 /// (table, column, aad column name) of every rotatable encrypted field.
@@ -26,6 +27,8 @@ pub struct RotateReport {
     pub site_address: u64,
     /// Endpoints and keys of push subscriptions together.
     pub push_subscription: u64,
+    /// The SMTP user name and password of the e-mail settings.
+    pub smtp_secrets: u64,
 }
 
 pub async fn rotate(pool: &PgPool, keys: &DataKeys, batch: i64) -> Result<RotateReport> {
@@ -38,7 +41,37 @@ pub async fn rotate(pool: &PgPool, keys: &DataKeys, batch: i64) -> Result<Rotate
         person_email: counts[1],
         site_address: counts[2],
         push_subscription: counts[3] + counts[4],
+        smtp_secrets: rotate_smtp_secrets(pool, keys).await?,
     })
+}
+
+/// Re-seals the SMTP user name and password of the settings row (id 1, not a uuid, so it cannot go
+/// through [`rotate_field`]) with the associated data the server uses (`smtp_secret_aad`).
+async fn rotate_smtp_secrets(pool: &PgPool, keys: &DataKeys) -> Result<u64> {
+    let current = keys.current_version();
+    let mut tx = pool.begin().await?;
+    let mut total = 0;
+    for (column, aad_column) in settings::SMTP_SECRET_COLUMNS {
+        // column comes from the constant list, never from input
+        let blob: Option<Option<Vec<u8>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {column} FROM organisation_settings WHERE id = 1 FOR UPDATE"
+        )))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(blob) = blob.flatten().filter(|b| b.first() != Some(&current)) else {
+            continue;
+        };
+        let fresh = keys.reencrypt(&blob, &settings::smtp_secret_aad(aad_column)?)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE organisation_settings SET {column} = $1 WHERE id = 1"
+        )))
+        .bind(fresh)
+        .execute(&mut *tx)
+        .await?;
+        total += 1;
+    }
+    tx.commit().await?;
+    Ok(total)
 }
 
 async fn rotate_field(
@@ -157,7 +190,8 @@ mod tests {
                 person_display_name: 1,
                 person_email: 1,
                 site_address: 1,
-                push_subscription: 2
+                push_subscription: 2,
+                smtp_secrets: 0
             }
         );
 
@@ -205,5 +239,40 @@ mod tests {
             rotate(&pool, &both, 100).await.unwrap(),
             RotateReport::default()
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rotates_the_smtp_secrets_with_the_servers_associated_data(pool: PgPool) {
+        use store::repo::settings::{PasswordChange, SmtpUpdate, get_smtp, update_smtp};
+
+        let line1 = generate_key_line(1);
+        let line2 = generate_key_line(2);
+        let k1 = DataKeys::parse(&line1).unwrap();
+        let both = DataKeys::parse(&format!("{line1}\n{line2}")).unwrap();
+        let k2_only = DataKeys::parse(&line2).unwrap();
+        // Sealed by the server code with the old key.
+        update_smtp(
+            &pool,
+            &k1,
+            &SmtpUpdate {
+                enabled: true,
+                host: "smtp.example.org".into(),
+                port: 587,
+                security: store::domain::SmtpSecurity::StartTls,
+                username: Some("smtp-gebruiker".into()),
+                password: PasswordChange::Set("geheim-wachtwoord".into()),
+                from_address: "tijd@example.org".into(),
+                from_name: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let report = rotate(&pool, &both, 100).await.unwrap();
+        assert_eq!(report.smtp_secrets, 2);
+        let stored = get_smtp(&pool, &k2_only).await.unwrap();
+        assert_eq!(stored.username.as_deref(), Some("smtp-gebruiker"));
+        assert_eq!(stored.password.as_deref(), Some("geheim-wachtwoord"));
+        assert_eq!(rotate(&pool, &both, 100).await.unwrap().smtp_secrets, 0);
     }
 }

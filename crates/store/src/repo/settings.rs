@@ -2,10 +2,32 @@
 
 use chrono::NaiveTime;
 use chrono_tz::Tz;
-use domain::{FollowUpPeriod, SignalSettings, ZoneConfig};
+use crypto::{Aad, DataKeys};
+use domain::{FollowUpPeriod, SignalSettings, SmtpSecurity, ZoneConfig};
 use sqlx::{PgExecutor, PgPool};
+use uuid::Uuid;
 
 use super::{RepoError, Result};
+use crate::crypto_ext::{open_str, seal_str};
+
+const TABLE: &str = "organisation_settings";
+const SMTP_USERNAME_COLUMN: &str = "smtp_username";
+const SMTP_PASSWORD_COLUMN: &str = "smtp_password";
+/// The settings are one row (id 1); encryption wants a uuid as row id, so this is 1 as a uuid.
+const ROW_ID: Uuid = Uuid::from_u128(1);
+
+/// The encrypted SMTP columns with the column name used in their associated data. Key rotation
+/// walks this list and builds the associated data with [`smtp_secret_aad`]; [`get_smtp`] and
+/// [`update_smtp`] use the same table, column and row constants, so the two cannot drift.
+pub const SMTP_SECRET_COLUMNS: [(&str, &str); 2] = [
+    ("smtp_username_enc", SMTP_USERNAME_COLUMN),
+    ("smtp_password_enc", SMTP_PASSWORD_COLUMN),
+];
+
+/// The associated data of an SMTP secret: `organisation_settings || aad_column || uuid(1)`.
+pub fn smtp_secret_aad(aad_column: &str) -> std::result::Result<Aad<'_>, crypto::CryptoError> {
+    Aad::new(TABLE, aad_column, ROW_ID)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrgSettings {
@@ -110,6 +132,142 @@ pub async fn update_signals<'e>(db: impl PgExecutor<'e>, signals: &SignalSetting
         i32::try_from(signals.difference_margin_minutes)
             .map_err(|_| RepoError::InvalidValue("difference_margin_minutes"))?,
     )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The SMTP configuration of the e-mail channel with its secrets decrypted. Never log it and
+/// never send it to a browser: the password stays on the server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SmtpSettings {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub security: SmtpSecurity,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub from_address: String,
+    pub from_name: String,
+}
+
+impl std::fmt::Debug for SmtpSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpSettings")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SmtpSettings {
+    /// A server and a sender are filled in (enough for a test mail).
+    pub fn is_configured(&self) -> bool {
+        !self.host.is_empty() && !self.from_address.is_empty()
+    }
+
+    /// Notices may go out by e-mail: switched on, with a server and a sender.
+    pub fn is_usable(&self) -> bool {
+        self.enabled && self.is_configured()
+    }
+}
+
+/// What to do with the SMTP password when saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// Leave the stored password as it is.
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// The SMTP configuration to store. `password` decides what happens to the stored one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtpUpdate {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub security: SmtpSecurity,
+    pub username: Option<String>,
+    pub password: PasswordChange,
+    pub from_address: String,
+    pub from_name: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct SmtpRow {
+    smtp_enabled: bool,
+    smtp_host: String,
+    smtp_port: i32,
+    smtp_security: String,
+    smtp_username_enc: Option<Vec<u8>>,
+    smtp_password_enc: Option<Vec<u8>>,
+    smtp_from_address: String,
+    smtp_from_name: String,
+}
+
+/// Reads and decrypts the SMTP configuration. A stored secret that cannot be decrypted is an error.
+pub async fn get_smtp(pool: &PgPool, keys: &DataKeys) -> Result<SmtpSettings> {
+    let row: SmtpRow = sqlx::query_as(
+        "SELECT smtp_enabled, smtp_host, smtp_port, smtp_security, smtp_username_enc, \
+         smtp_password_enc, smtp_from_address, smtp_from_name \
+         FROM organisation_settings WHERE id = 1",
+    )
+    .fetch_one(pool)
+    .await?;
+    let open = |column, blob: Option<Vec<u8>>| {
+        blob.map(|blob| open_str(keys, TABLE, column, ROW_ID, &blob))
+            .transpose()
+    };
+    Ok(SmtpSettings {
+        enabled: row.smtp_enabled,
+        host: row.smtp_host,
+        port: u16::try_from(row.smtp_port).map_err(|_| RepoError::InvalidValue("smtp_port"))?,
+        security: row
+            .smtp_security
+            .parse()
+            .map_err(|_| RepoError::InvalidValue("smtp_security"))?,
+        username: open(SMTP_USERNAME_COLUMN, row.smtp_username_enc)?,
+        password: open(SMTP_PASSWORD_COLUMN, row.smtp_password_enc)?,
+        from_address: row.smtp_from_address,
+        from_name: row.smtp_from_name,
+    })
+}
+
+/// Saves the SMTP configuration, encrypting the user name and the password. Callers write the
+/// audit row, in the same transaction. Takes a pool or a transaction.
+pub async fn update_smtp<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    update: &SmtpUpdate,
+) -> Result<()> {
+    let username = update
+        .username
+        .as_deref()
+        .map(|u| seal_str(keys, TABLE, SMTP_USERNAME_COLUMN, ROW_ID, u))
+        .transpose()?;
+    let (change_password, password) = match &update.password {
+        PasswordChange::Keep => (false, None),
+        PasswordChange::Set(p) => (
+            true,
+            Some(seal_str(keys, TABLE, SMTP_PASSWORD_COLUMN, ROW_ID, p)?),
+        ),
+        PasswordChange::Clear => (true, None),
+    };
+    sqlx::query(
+        "UPDATE organisation_settings SET smtp_enabled = $1, smtp_host = $2, smtp_port = $3, \
+         smtp_security = $4, smtp_username_enc = $5, \
+         smtp_password_enc = CASE WHEN $6 THEN $7 ELSE smtp_password_enc END, \
+         smtp_from_address = $8, smtp_from_name = $9, updated_at = now() WHERE id = 1",
+    )
+    .bind(update.enabled)
+    .bind(&update.host)
+    .bind(i32::from(update.port))
+    .bind(update.security.as_str())
+    .bind(username)
+    .bind(change_password)
+    .bind(password)
+    .bind(&update.from_address)
+    .bind(&update.from_name)
     .execute(db)
     .await?;
     Ok(())

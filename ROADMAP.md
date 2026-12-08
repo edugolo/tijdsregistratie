@@ -27,8 +27,9 @@ sensible defaults.
   late.
 - **Forgot to stop: manager notice.** The employee gets a Web Push "Nog aan het werk?" when the day
   runs past the contract plus margin plus 30 minutes (shipped, see the changelog; iOS 16.4+ only when
-  installed). Still to do: the same for the manager, and e-mail for people without Web Push (also
-  for the manager notices of early or late stops and closed follow-up periods).
+  installed). Still to do: the same for the manager. People without Web Push can get the notices
+  by e-mail (shipped, optional, see the changelog); a person-level choice of channel comes with the
+  settings cascade.
 - **Employment declarations.** Some governments require the employer to declare the start and end of
   work, for example the Belgian Dimona (with its own type for flexi-jobs), usually filed by the
   payroll provider. Keep the core neutral (employment type per person, work periods, declaration

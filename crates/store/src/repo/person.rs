@@ -14,6 +14,7 @@ use crate::crypto_ext::{open_str, seal_str};
 const TABLE: &str = "person";
 const NAME_COLUMN: &str = "display_name";
 const PAYROLL_COLUMN: &str = "payroll_number";
+const EMAIL_COLUMN: &str = "email";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Person {
@@ -292,6 +293,45 @@ pub async fn list_all_people(pool: &PgPool, keys: &DataKeys) -> Result<Vec<Perso
             .fetch_all(pool)
             .await?;
     decrypt_sorted(rows, keys)
+}
+
+/// Sets or clears (`None`) the person's e-mail address, stored encrypted. Fails with `NotFound`
+/// if the person does not exist. Callers write the audit row, in the same transaction.
+pub async fn set_email<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    id: Uuid,
+    email: Option<&str>,
+) -> Result<()> {
+    let enc = email
+        .map(|e| seal_str(keys, TABLE, EMAIL_COLUMN, id, e))
+        .transpose()?;
+    let done = sqlx::query("UPDATE person SET email_enc = $2 WHERE id = $1")
+        .bind(id)
+        .bind(enc)
+        .execute(db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(super::RepoError::NotFound);
+    }
+    Ok(())
+}
+
+/// The decrypted e-mail address of a person, `None` when there is none. Never log it.
+pub async fn email_of<'e>(
+    db: impl PgExecutor<'e>,
+    keys: &DataKeys,
+    id: Uuid,
+) -> Result<Option<String>> {
+    let blob: Option<Option<Vec<u8>>> =
+        sqlx::query_scalar("SELECT email_enc FROM person WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    blob.flatten()
+        .map(|blob| open_str(keys, TABLE, EMAIL_COLUMN, id, &blob))
+        .transpose()
+        .map_err(Into::into)
 }
 
 /// Blind index of a payroll number: trimmed and lowercased, with its own prefix so it can never

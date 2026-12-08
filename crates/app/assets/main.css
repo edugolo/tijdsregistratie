@@ -162,6 +162,15 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 }
 .code-input:focus { outline: 2px solid var(--md-primary); outline-offset: 1px; }
 
+/* The person's own e-mail address for notices, in the notifications card. */
+.email-address-form { width: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 8px; text-align: left; }
+.email-address-input {
+  width: 100%; box-sizing: border-box; min-height: 48px; padding: 0 14px; font: inherit;
+  color: var(--md-on-surface); background: var(--md-surface-container-lowest, #fff);
+  border: 1px solid var(--md-outline); border-radius: var(--radius);
+}
+.email-address-input:focus { outline: 2px solid var(--md-primary); outline-offset: 1px; }
+
 /* An admin looks along as someone (view-only): the banner cannot be dismissed. */
 .impersonation-banner { position: sticky; top: 0; z-index: 30; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px; padding: 10px 16px; background: var(--md-warn-container, #ffdcc2); color: var(--md-on-warn-container, #2b1700); font-size: 0.875rem; text-align: left; }
 .impersonation-banner p { margin: 0; font-weight: 600; }
