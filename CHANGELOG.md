@@ -7,6 +7,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Upgrade notes
+
+Twelve database migrations run by themselves at startup. Web Push is optional: to switch it on, set
+`VAPID_KEY_FILE` and `VAPID_SUBJECT` (both or neither), with the key file made by
+`admin generate-vapid-key` (mode 0600); see `docs/operations.md`. E-mail notices are optional and
+configured by an admin in the app (Instellingen > E-mail), not through environment variables. After
+`admin rotate-key`, the stored SMTP user name and password are re-encrypted with the new key.
+
 ### Added
 
 - Optional e-mail channel for notifications: an admin switches it on in Instellingen > E-mail
@@ -174,6 +184,7 @@ passkeys, roles, hours, corrections, period validation, payroll export and the A
 - Clearer export feedback: why downloading is disabled, no empty exports, and the file name and
   row count after a download.
 
-[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/edugolo/tijdsregistratie/releases/tag/v0.0.1
