@@ -20,6 +20,7 @@ use super::map::{
     shown_schools, toggle_site,
 };
 use super::messages::{LIST_VIEW, MESSAGES_VIEW, MessagesView, is_messages_view};
+use super::unsaved::use_unsaved_guard;
 use crate::api::staff::{
     PersonRowDto, RoleDto, SiteOption, add_member, delete_person, people as fetch_people,
     revoke_devices, set_person_active, set_person_role, set_person_sites,
@@ -38,6 +39,7 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
     let mut query = use_signal(String::new);
     let mut selected = use_signal(|| Uuid::parse_str(&open).ok());
     let mut adding = use_signal(|| false);
+    let guard = use_unsaved_guard();
     let list = use_loaded(move || fetch_people(site_filter()));
     let rows = list.get();
 
@@ -158,7 +160,11 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                         failed: list.failed(),
                         visible,
                         selected: selected(),
-                        on_select: move |id| selected.set(Some(id)),
+                        on_select: move |id| {
+                            if selected() != Some(id) {
+                                guard.run(move || selected.set(Some(id)));
+                            }
+                        },
                     }
                 }
                 if let Some(person) = open_person {
@@ -170,7 +176,7 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                         sites: ctx.sites.clone(),
                         grantable,
                         can_view_all: ctx.can_view_all_sites(),
-                        on_close: move |_| selected.set(None),
+                        on_close: move |_| guard.run(move || selected.set(None)),
                         on_changed: move |_| list.reload(),
                     }
                 }
