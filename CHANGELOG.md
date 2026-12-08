@@ -24,6 +24,11 @@ All notable changes to this project are documented in this file. The format is b
   "Bevestigd". A mail the server refuses for good is not retried every run, a slow or dead mail
   server cannot hold up push notices, the test mail is limited to one per 30 seconds, and server
   names that lead to this machine or the metadata address are refused.
+  Addresses stored before this are not confirmed: those people enter their address again.
+  Only a rejection of the recipient (550, 551, 553) drops a notice; a refused login or sender, a
+  TLS error or a wrong server name releases it for the next run and stops mail for that run. The
+  connection goes to the address that was checked (no DNS rebinding), with the certificate checked
+  against the server name.
   No choice per person yet (comes with the settings cascade). New migration `email_channel`;
   sending uses `lettre` over rustls.
 - Where a flagged registration happened: in the Uren day panel, a start or stop outside the zone or

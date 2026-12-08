@@ -1,13 +1,14 @@
 //! The retention purge: removes `time_event.location_enc` and `clock_note.note_enc` after the
 //! location retention period and `message.body_enc` after the message retention period, each in
 //! its own statement but in one transaction, and records the last run. It also removes the records
-//! of sent push notices after their retention period. Shared by the server's
+//! of sent push notices after their retention period and the e-mail confirmation codes a day after
+//! they expired. Shared by the server's
 //! daily task and the `admin purge-locations` CLI.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgExecutor, PgPool};
 
-use super::{Result, clock_note, message, push, time_event};
+use super::{Result, clock_note, email_verification, message, push, time_event};
 
 /// Advisory lock key ("tijdloc" as bytes) so only one instance purges at a time.
 pub const LOCK_KEY: i64 = 0x0074_696a_646c_6f63;
@@ -72,6 +73,8 @@ pub async fn run_location_purge(
     // Records of sent push notices follow the same daily run; they are not reported in the run.
     let tz: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
     push::purge_notices(&mut *tx, now.with_timezone(&tz).date_naive()).await?;
+    // Spent e-mail confirmation codes too.
+    email_verification::purge_expired(&mut *tx, now).await?;
     record_run(&mut *tx, now, &run).await?;
     tx.commit().await?;
     Ok(Some(run))
@@ -395,5 +398,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(last_purge(&pool).await.unwrap(), None);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_daily_purge_removes_expired_email_codes(pool: PgPool) {
+        let k = keys();
+        let p = person_id(&pool, &k).await;
+        email_verification::start(&pool, &k, p, "jan@example.org", b"x")
+            .await
+            .unwrap();
+        let now = Utc::now();
+        run_location_purge(&pool, now, None).await.unwrap().unwrap();
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM email_verification")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        // The code is still valid: kept.
+        assert_eq!(count().await, 1);
+        sqlx::query("UPDATE email_verification SET expires_at = now() - interval '2 days'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_location_purge(&pool, Utc::now(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count().await, 0);
     }
 }

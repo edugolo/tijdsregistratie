@@ -132,7 +132,8 @@ pub async fn save(env: &StaffEnv<'_>, scope: &StaffScope, input: EmailSettingsIn
 /// Sends a test mail to the admin's own confirmed address with the saved settings (also while the
 /// channel is still off, so it can be checked before it is switched on). Admin only, one per
 /// [`TEST_MAIL_INTERVAL_SECS`] seconds per admin (counted from the audit rows, so a restart does
-/// not reset it); the audit row only says that a test was made.
+/// not reset it); the audit row only says that a test was made. The check and the audit row are one
+/// transaction under a row lock on the admin, so two requests at once cannot both pass.
 pub async fn send_test(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -149,6 +150,13 @@ async fn send_test_at(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<MailTestOutcome> {
     require_admin(scope)?;
+    let mut tx = begin(env).await?;
+    // Serialises the tests of this admin: the second request waits here and then sees the row.
+    sqlx::query("SELECT 1 FROM person WHERE id = $1 FOR UPDATE")
+        .bind(scope.person_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(store::repo::RepoError::from)?;
     let recent: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM audit_log WHERE actor_id = $1 \
          AND action = 'settings.email_tested' \
@@ -157,15 +165,15 @@ async fn send_test_at(
     .bind(scope.person_id)
     .bind(TEST_MAIL_INTERVAL_SECS)
     .bind(now)
-    .fetch_one(env.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(store::repo::RepoError::from)?;
     if recent {
         return Ok(MailTestOutcome::TooSoon);
     }
-    // Recorded before sending, so two clicks at once cannot both pass.
+    // Recorded before sending, in the same transaction as the check.
     audit::record(
-        env.pool,
+        &mut *tx,
         Some(scope.person_id),
         "settings.email_tested",
         "organisation_settings",
@@ -173,6 +181,7 @@ async fn send_test_at(
         &[],
     )
     .await?;
+    commit(tx).await?;
     let smtp = settings::get_smtp(env.pool, env.keys).await?;
     if !smtp.is_configured() {
         return Ok(MailTestOutcome::NotConfigured);
@@ -239,6 +248,11 @@ pub async fn request_my_email(
     ) {
         return Ok(EmailRequestOutcome::AlreadyVerified);
     }
+    // Nothing changes while the channel is off or not filled in: no pending address, no code used.
+    let smtp = settings::get_smtp(env.pool, env.keys).await?;
+    if !smtp.is_usable() {
+        return Ok(EmailRequestOutcome::ChannelOff);
+    }
     let code = generate_code()?;
     let started = email_verification::start(
         env.pool,
@@ -260,10 +274,6 @@ pub async fn request_my_email(
         &["email"],
     )
     .await?;
-    let smtp = settings::get_smtp(env.pool, env.keys).await?;
-    if !smtp.is_usable() {
-        return Ok(EmailRequestOutcome::CodeNotSent);
-    }
     Ok(
         match channel
             .send(&smtp, &channel.code_mail(address, &code))
@@ -723,20 +733,28 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_code_that_cannot_be_mailed_leaves_the_address_pending(pool: PgPool) {
+    async fn a_channel_that_is_off_changes_nothing_and_a_failed_mail_leaves_the_address_pending(
+        pool: PgPool,
+    ) {
         let f = fixture();
         let e = env(&pool, &f);
         let who = person_with_role(&pool, &f, "Els Janssens", ScopeKind::Manager).await;
         let id = who.person_id;
-        // The channel is off: nothing is sent, the address still waits.
+        // The channel is off: nothing is sent, nothing is stored and no code is used.
         let mailer = RecordingMailer::new(Ok(()));
         assert_eq!(
             request_my_email(&e, id, Some("els@example.org".into()), &channel(&mailer))
                 .await
                 .unwrap(),
-            EmailRequestOutcome::CodeNotSent
+            EmailRequestOutcome::ChannelOff
         );
         assert!(mailer.recipients().is_empty());
+        assert_eq!(my_email(&e, id).await.unwrap().state, EmailState::NotSet);
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM email_verification")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
         save(&e, &admin(&pool, &f).await, input()).await.unwrap();
         let failing = RecordingMailer::new(Err(MailError::Failed));
         assert_eq!(

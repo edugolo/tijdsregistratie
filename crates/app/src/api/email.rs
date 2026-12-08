@@ -121,6 +121,8 @@ pub enum EmailRequestOutcome {
     CodeNotSent,
     /// Three codes were sent today already.
     LimitReached,
+    /// The e-mail channel is off or not filled in: nothing was changed.
+    ChannelOff,
 }
 
 /// What entering a code came to.

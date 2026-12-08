@@ -951,6 +951,7 @@ email-address-code-resend = Code opnieuw sturen
 email-address-code-sent = We stuurden een code naar dit adres. Hij is 30 minuten geldig.
 email-address-code-not-sent = De code kon niet verstuurd worden. Probeer het later opnieuw.
 email-address-limit = Je vroeg vandaag al drie codes aan. Probeer het morgen opnieuw.
+email-address-channel-off = Meldingen per e-mail staan nog niet aan.
 email-address-code-wrong = Deze code klopt niet.
 email-address-code-expired = De code is verlopen of bestaat niet. Vraag een nieuwe aan.
 email-address-code-locked = Te veel pogingen. Vraag een nieuwe code aan.

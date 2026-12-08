@@ -982,15 +982,26 @@ scope: a per-person opt-out or choice of channel**; that comes with the later se
   `person || email_pending || id`; the confirmed one is cleared at once) and mails a 6-digit code.
   The code is stored only as an HMAC with the blind-index key (`email_verification.code_hmac`, bound
   to the person), expires after 30 minutes, allows 5 tries (counted before the comparison) and at
-  most 3 codes are issued per person per day (a removed address does not reset it). A right code
+  most 3 codes are issued per person per day (a removed address does not reset it). The HMAC is
+  set to NULL when the code is confirmed, locked out or removed, and rows are deleted a day after
+  they expired by the daily location purge job. Saving an address while the channel is off or not
+  filled in changes nothing (`ChannelOff`). Addresses stored before this change are not
+  confirmed: those people enter them again. A right code
   moves the address to `email_enc` and sets `email_verified_at` (`person.email_verified` audit row).
   `reachable!`, `person::email_of` and `deliver_notice` use only confirmed addresses; the admin test
   mail goes to the admin's confirmed address. The card says "Niet ingesteld", "Wacht op bevestiging:
   vul de code in" or "Bevestigd". `/api/email/me/confirm` is `KNOWN_REFUSED` like the other two.
   `admin rotate-key` also re-seals `email_pending_enc`.
-- **Sending limits**: a mail the server refuses for good (an SMTP 5xx, a message that cannot be
-  built, a host that resolves to a blocked address) is `MailError::Invalid`: the claim is kept, so it
-  is not tried every run. Only a transient failure releases the claim. The whole send has a 30 s
+- **Sending limits**: only a rejection of the recipient (SMTP 550, 551 or 553, or an address that
+  does not parse) is `MailError::Invalid`: the claim is kept, so it is not tried every run. Lettre
+  does not say which command an answer belongs to, so a 550 for the sender would also count as a
+  recipient rejection; the other permanent answers (535 and 530 login, 534, 554) and TLS errors, a
+  sender that does not parse, a security mismatch and a blocked resolved address are
+  `MailError::Config`; unreachable, slow and 4xx answers are `Failed`. `Failed` and `Config` release
+  the claim and open the breaker.
+  The server name is resolved once, every address is checked and the connection goes to the first
+  one (`builder_dangerous(ip)` with `Tls::Required` for STARTTLS or `Tls::Wrapper` for TLS built from
+  the host name, so SNI and the certificate are still checked against the name): no DNS rebinding. The whole send has a 30 s
   timeout, mail has its own semaphore of 2 (the `people` permit is given up before a mail is sent, so
   a slow SMTP server never holds up Web Push), and a per-run circuit breaker skips mail for the rest
   of the run after the first transient failure (those claims are released). An unreadable SMTP

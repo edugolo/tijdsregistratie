@@ -513,6 +513,44 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_server_wide_refusal_drops_nobody_and_stops_the_run(pool: PgPool) {
+        let f = fixture();
+        let site_id = mk_site(&pool, &f).await;
+        for name in [
+            "Jan Peeters",
+            "Els Janssens",
+            "Piet Maes",
+            "Sofie Claes",
+            "Tom Wouters",
+        ] {
+            let p = started(&pool, &f, site_id, name, 480, at(7, 0)).await;
+            drop_subscription(&pool, p).await;
+            give_address(&pool, &f.keys, p, &format!("{}@example.org", name.len())).await;
+        }
+        switch_on(&pool, &f.keys).await;
+        // A refused login or sender says nothing about the recipients: nobody is dropped.
+        let refusing = RecordingMailer::new(Err(MailError::Config));
+        let (sender, _) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&refusing));
+        let e = env(&pool, &f);
+        assert_eq!(run_once(&e, &sender, at(16, 0)).await.unwrap(), 0);
+        assert!(
+            refusing.recipients().len() <= 2,
+            "{}",
+            refusing.recipients().len()
+        );
+        assert!(
+            sent_rows(&pool).await.is_empty(),
+            "every claim is given back"
+        );
+        // Once the settings are right, everybody gets their mail.
+        let working = RecordingMailer::new(Ok(()));
+        let sender = sender.with_mail(mail_channel(&working));
+        assert_eq!(run_once(&e, &sender, at(16, 5)).await.unwrap(), 5);
+        assert_eq!(sent_rows(&pool).await.len(), 5);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn without_web_push_a_subscription_is_ignored_and_the_address_is_used(pool: PgPool) {
         let f = fixture();
         let site_id = mk_site(&pool, &f).await;

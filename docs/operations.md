@@ -370,7 +370,8 @@ e-mail address. It works with or without Web Push configured.
    address only counts after they typed it ("Bevestigd"). There is no per-person opt-out of the
    channel yet: anybody with a confirmed address and without Web Push gets the notices. Removing the
    address stops the mails. The test mail needs your own confirmed address and is limited to one per
-   30 seconds. A server name that points to this machine, a link-local or the cloud metadata address
+   30 seconds. Addresses that were stored before the confirmation existed are not confirmed: those
+   people must enter their address again and confirm it (until then they get no mail). A server name that points to this machine, a link-local or the cloud metadata address
    is refused.
 
 Notes for the operator:

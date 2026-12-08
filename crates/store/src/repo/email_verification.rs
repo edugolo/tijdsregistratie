@@ -5,11 +5,15 @@
 //! expires after [`CODE_TTL_MINUTES`], allows [`MAX_ATTEMPTS`] tries (a try is counted before the
 //! code is compared, so parallel guesses do not help) and at most [`MAX_CODES_PER_DAY`] codes are
 //! issued per person per day. Only after a correct code does the address move to `email_enc` with
-//! `email_verified_at` filled in; nothing uses an address before that.
+//! `email_verified_at` filled in; nothing uses an address before that. The HMAC is cleared as soon
+//! as the code is used up (confirmed, locked out, removed) and the row is purged a day after it
+//! expired ([`purge_expired`]).
 
+use chrono::{DateTime, Duration, Utc};
 use crypto::{BlindIndexKey, DataKeys};
 use rand::TryRng;
 use rand::rngs::SysRng;
+use sqlx::PgExecutor;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -171,7 +175,7 @@ pub async fn confirm(
         .await?
         .map(|_| ())
         .ok_or(RepoError::NotFound)?;
-    let row: Option<(Vec<u8>, i32, bool)> = sqlx::query_as(
+    let row: Option<(Option<Vec<u8>>, i32, bool)> = sqlx::query_as(
         "SELECT code_hmac, attempts, expires_at > now() FROM email_verification \
          WHERE person_id = $1",
     )
@@ -187,10 +191,19 @@ pub async fn confirm(
     if attempts >= MAX_ATTEMPTS {
         return Ok(Check::Locked);
     }
-    sqlx::query("UPDATE email_verification SET attempts = attempts + 1 WHERE person_id = $1")
-        .bind(person_id)
-        .execute(&mut *tx)
-        .await?;
+    let Some(stored) = stored else {
+        return Ok(Check::Expired);
+    };
+    // The last try also clears the code, right or wrong.
+    sqlx::query(
+        "UPDATE email_verification SET attempts = attempts + 1, \
+         code_hmac = CASE WHEN attempts + 1 >= $2 THEN NULL ELSE code_hmac END \
+         WHERE person_id = $1",
+    )
+    .bind(person_id)
+    .bind(MAX_ATTEMPTS)
+    .execute(&mut *tx)
+    .await?;
     if !same_bytes(&stored, &code_hmac(blind, person_id, code)) {
         tx.commit().await?;
         return Ok(Check::Wrong);
@@ -200,11 +213,13 @@ pub async fn confirm(
         return Ok(Check::Expired);
     };
     person::set_email(&mut *tx, keys, person_id, Some(&address)).await?;
-    // Used up (and the count of codes issued today stays).
-    sqlx::query("UPDATE email_verification SET expires_at = now() WHERE person_id = $1")
-        .bind(person_id)
-        .execute(&mut *tx)
-        .await?;
+    // Used up: no HMAC left (the count of codes issued today stays).
+    sqlx::query(
+        "UPDATE email_verification SET code_hmac = NULL, expires_at = now() WHERE person_id = $1",
+    )
+    .bind(person_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Check::Confirmed)
 }
@@ -220,13 +235,25 @@ pub async fn remove(pool: &PgPool, person_id: Uuid) -> Result<()> {
     .bind(person_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE email_verification SET attempts = $2 WHERE person_id = $1")
-        .bind(person_id)
-        .bind(MAX_ATTEMPTS)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE email_verification SET attempts = $2, code_hmac = NULL WHERE person_id = $1",
+    )
+    .bind(person_id)
+    .bind(MAX_ATTEMPTS)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Removes the rows whose code expired more than a day before `now`: nothing is left to count
+/// (the codes of today are never that old). Returns how many.
+pub async fn purge_expired<'e>(db: impl PgExecutor<'e>, now: DateTime<Utc>) -> Result<u64> {
+    let done = sqlx::query("DELETE FROM email_verification WHERE expires_at < $1")
+        .bind(now - Duration::days(1))
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected())
 }
 
 #[cfg(test)]
@@ -264,6 +291,13 @@ mod tests {
         confirm(pool, &f.keys, &f.blind, p, code).await.unwrap()
     }
 
+    async fn stored_hmacs(pool: &PgPool) -> Vec<Option<Vec<u8>>> {
+        sqlx::query_scalar("SELECT code_hmac FROM email_verification")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
     #[test]
     fn codes_are_six_digits_and_the_shape_check_agrees() {
         for _ in 0..50 {
@@ -292,6 +326,7 @@ mod tests {
         assert_eq!(try_code(&pool, &f, p, "000000").await, Check::Wrong);
         assert_eq!(person::email_of(&pool, &f.keys, p).await.unwrap(), None);
         assert_eq!(try_code(&pool, &f, p, "123456").await, Check::Confirmed);
+        assert_eq!(stored_hmacs(&pool).await, vec![None], "the HMAC is cleared");
         assert_eq!(
             address_of(&pool, &f.keys, p).await.unwrap(),
             Address::Verified("jan@example.org".into())
@@ -338,8 +373,9 @@ mod tests {
         for _ in 0..MAX_ATTEMPTS {
             assert_eq!(try_code(&pool, &f, p, "999999").await, Check::Wrong);
         }
-        // Even the right code is refused now.
+        // Even the right code is refused now, and none is kept.
         assert_eq!(try_code(&pool, &f, p, "123456").await, Check::Locked);
+        assert_eq!(stored_hmacs(&pool).await, vec![None]);
         assert_eq!(person::email_of(&pool, &f.keys, p).await.unwrap(), None);
     }
 
@@ -382,8 +418,41 @@ mod tests {
             address_of(&pool, &f.keys, p).await.unwrap(),
             Address::Pending("nieuw@example.org".into())
         );
+        assert!(stored_hmacs(&pool).await[0].is_some());
         remove(&pool, p).await.unwrap();
+        assert_eq!(stored_hmacs(&pool).await, vec![None]);
         assert_eq!(address_of(&pool, &f.keys, p).await.unwrap(), Address::None);
         assert_eq!(try_code(&pool, &f, p, "654321").await, Check::Locked);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rows_are_purged_a_day_after_their_code_expired(pool: PgPool) {
+        let f = fixture();
+        let old = person_id(&pool, &f).await;
+        let recent = person_id(&pool, &f).await;
+        issue(&pool, &f, old, "jan@example.org", "123456").await;
+        issue(&pool, &f, recent, "els@example.org", "654321").await;
+        sqlx::query(
+            "UPDATE email_verification SET expires_at = now() - interval '2 days' \
+             WHERE person_id = $1",
+        )
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE email_verification SET expires_at = now() - interval '2 hours' \
+             WHERE person_id = $1",
+        )
+        .bind(recent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(purge_expired(&pool, Utc::now()).await.unwrap(), 1);
+        let left: Vec<Uuid> = sqlx::query_scalar("SELECT person_id FROM email_verification")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, vec![recent]);
     }
 }

@@ -44,6 +44,7 @@ fn request_message(outcome: EmailRequestOutcome) -> String {
         EmailRequestOutcome::CodeSent => fl!(LANGUAGE_LOADER, "email-address-code-sent"),
         EmailRequestOutcome::CodeNotSent => fl!(LANGUAGE_LOADER, "email-address-code-not-sent"),
         EmailRequestOutcome::LimitReached => fl!(LANGUAGE_LOADER, "email-address-limit"),
+        EmailRequestOutcome::ChannelOff => fl!(LANGUAGE_LOADER, "email-address-channel-off"),
     }
 }
 
