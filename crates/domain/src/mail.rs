@@ -186,14 +186,20 @@ pub struct SmtpCheck<'a> {
 /// accepted. The one check behind the form and the server.
 pub fn check_smtp(input: &SmtpCheck<'_>) -> Vec<SmtpField> {
     let mut wrong = Vec::new();
-    if (input.enabled || !input.host.is_empty()) && !is_valid_smtp_host(input.host) {
+    let local = is_local_host(input.host);
+    let blocked_ip = input
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| !local && is_blocked_smtp_ip(ip));
+    if (input.enabled || !input.host.is_empty()) && (!is_valid_smtp_host(input.host) || blocked_ip)
+    {
         wrong.push(SmtpField::Host);
     }
     if input.port == 0 {
         wrong.push(SmtpField::Port);
     }
-    if input.security == SmtpSecurity::None && !input.host.is_empty() && !is_local_host(input.host)
-    {
+    // Without encryption only to this machine, and this machine only without encryption.
+    if !input.host.is_empty() && (input.security == SmtpSecurity::None) != local {
         wrong.push(SmtpField::Security);
     }
     if (input.enabled || !input.from_address.is_empty()) && !is_valid_email(input.from_address) {
