@@ -381,8 +381,9 @@ Notes for the operator:
   the password is shown as "Wachtwoord ingesteld". `admin rotate-key` re-encrypts them with the other personal fields (it reports "e-mail server
   credentials"). Addresses of
   people are encrypted in `person.email_enc`.
-- **Deliverability is yours**: set up SPF, DKIM and DMARC for the sender's domain at your mail
-  provider, or the mails land in spam. The app sends short plain-text mails (a subject, two or three
+- **Deliverability is yours**: set up SPF and DKIM (and DMARC) for the sender's domain at the
+  provider that sends the mail, also when you use a relay: the receiving servers judge the sender
+  address, not the relay. Without them the mails land in spam. The app sends short plain-text mails (a subject, two or three
   lines and a link to the app, built from `APP_ORIGIN`) without images, HTML or tracking.
 - **Providers without a password login.** Some providers switch off SMTP AUTH with a user name
   and password (for example Microsoft 365 by default from December 2026). The app deliberately
@@ -390,21 +391,19 @@ Notes for the operator:
   whose provider does this uses an SMTP relay of that provider (for example a connector restricted
   to the public IP address of this server, without a password: leave user name and password
   empty) or another standard SMTP service.
-- **Beveiliging**: "STARTTLS" (port 587) starts plain and upgrades to TLS, and refuses to send when
-  the upgrade fails; "TLS" (port 465) is encrypted from the first byte; "Geen" is only for a server
-  on this machine. There is no unencrypted option for a server over the network, and the
-  certificate must be valid for the server name.
-- **SPF and DKIM must be set for the sender domain** at the provider that sends the mail (DMARC on
-  top), also when a relay is used: the relay only accepts the mail, the receiving servers judge the
-  sender address.
 - The server name is looked up once per mail and every address that passes the checks is tried in
-  turn when no connection can be made (refused, timeout, TLS failure). A mail that the server
-  accepted or refused is never sent again to another address. The whole attempt gets 30 seconds.
-  A refused recipient (5.1.x, a full mailbox) drops that notice only; a refused sender or policy
-  (5.7.x, 5.1.7, 5.1.8) stops the run like a wrong login.
+  turn, but only when no connection can be made (refused, timeout, TLS handshake failure). Once
+  the server is reached the mail goes over that connection and its answer is final: a mail is
+  never sent again to another address. The whole attempt gets 30 seconds. What a refusal means
+  depends on the step: a refused login, sender (MAIL FROM) or policy (5.7.x) stops the run, like a
+  server that does not offer STARTTLS; a refused recipient (RCPT TO) drops only that person's
+  notice; after the message, enhanced code 5.1.x or 5.2.x (a full mailbox, 552 without a code)
+  drops that notice, every other permanent answer stops the run; a temporary answer (4xx) or an
+  unreachable server is tried again at the next run. A run in which the server refused every
+  recipient (at least three mails) logs one warning to check the settings.
 - Each notice is claimed before it is sent and goes at most once, by one channel; when the mail
-  cannot be sent the claim is given back and the next run tries again. The SMTP server gets 10
-  seconds per command. The log says only person ids and "invalid" or "failed", never an address.
+  cannot be sent the claim is given back and the next run tries again. A whole mail gets 30
+  seconds. The log says only person ids and "invalid" or "failed", never an address.
 - The server connects to the host that an admin fills in; only admins can change it.
 
 ## Key file permissions and blob format

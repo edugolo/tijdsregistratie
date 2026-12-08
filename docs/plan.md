@@ -981,7 +981,8 @@ scope: a per-person opt-out or choice of channel**; that comes with the later se
   so the next run tries again and a notice goes at most once. Without Web Push configured (no
   `VAPID_*`) the schedulers still run and every reachable person is mailed.
 - **Mail**: `server::mail`. `Mailer` trait (`SmtpMailer` over `lettre` with tokio and rustls, ring;
-  no native-tls, no OpenSSL; a fake in tests); one connection per mail, 10 seconds per command.
+  no native-tls, no OpenSSL; a fake in tests); one connection per mail (login, MAIL FROM, RCPT TO and DATA
+  driven by the app, so a refusal is classified by the step it came from), 30 seconds per mail.
   A `push::Notice` becomes the mail: the title is the subject, the text and "Open de app: {origin}{url}"
   the body, plain text only (no HTML, images or tracking). Deliveries share the existing limits
   (4 people at a time, `Deliveries`). Logs carry person ids and the outcome (`invalid` or `failed`),

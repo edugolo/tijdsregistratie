@@ -346,6 +346,7 @@ impl Deliveries {
                 Err(e) => tracing::warn!(panicked = e.is_panic(), "push delivery task failed"),
             }
         }
+        self.breaker.warn_if_all_refused();
         delivered
     }
 }
