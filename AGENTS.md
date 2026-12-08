@@ -102,6 +102,10 @@ Run the tests for what you touched; the full suite runs in CI.
 - Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`).
 - One logical change per commit; stage explicit paths.
 - Never commit `.env`, keys, database dumps or confidential source documents.
+- Every pull request into `main` is a release: it raises `version` in the root `Cargo.toml`
+  (patch for fixes, minor for features, major for breaking changes) and adds that version's
+  `CHANGELOG.md` section; CI refuses it otherwise. The merge publishes the tag, the container image
+  and the GitHub Release by itself (`docs/releasing.md`). Feature work collects on a branch first.
 - Open pull requests as drafts while you iterate: a draft runs the quick check (fmt, clippy for
   the server and the browser build, tests without a database). Mark it ready for review to run the
   full CI (database tests and browser tests) before merging.

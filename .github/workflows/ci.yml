@@ -27,6 +27,29 @@ env:
   DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
 jobs:
+  version:
+    name: version bump
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every pull request into main raises the version and has its changelog section
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${version}" --silent 2>/dev/null; then
+            echo "v${version} is already released: raise the version in Cargo.toml (patch, minor or major)" >&2
+            exit 1
+          fi
+          if ! grep -q "^## \[${version}\] - " CHANGELOG.md; then
+            echo "CHANGELOG.md has no section '## [${version}] - YYYY-MM-DD'" >&2
+            exit 1
+          fi
+          echo "This pull request releases ${version} when merged."
+
   quick:
     name: quick check
     if: github.event_name == 'pull_request' && github.event.pull_request.draft

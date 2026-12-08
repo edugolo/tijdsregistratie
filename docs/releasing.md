@@ -37,19 +37,21 @@ for operators who run their own deployment.
 
 ## Making a release
 
-1. On a fresh `main`: the full gates (fmt, clippy, all tests, browser tests) pass.
-2. Branch `release/vX.Y.Z`: set `version` in the root `Cargo.toml`, rename `## [Unreleased]` in
-   `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, add a new empty `## [Unreleased]` above it, and
-   update the compare links at the bottom.
-3. Pull request, review, merge.
-4. Tag the merge commit: `git tag -s vX.Y.Z -m "vX.Y.Z"`, push the tag.
-5. Publish a GitHub Release for the tag with that version's changelog section as its text.
+Every pull request into `main` is a release: CI (`version bump`) refuses one whose version is
+already tagged or has no changelog section.
 
-Pushing the tag starts `.github/workflows/release.yml`: it runs the gates of
-`.github/workflows/ci.yml`, builds the image from `deploy/Dockerfile`, pushes it to
-`ghcr.io/edugolo/tijdsregistratie` tagged `X.Y.Z` and `X.Y`, and drafts the GitHub Release from the
-version's changelog section. Step 5 is then: read the draft and publish it. A tag without a
-changelog section fails the release job.
+1. Branch `release/vX.Y.Z` from a fresh `main`: set `version` in the root `Cargo.toml`, rename
+   `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, add a new empty
+   `## [Unreleased]` above it, and update the compare links at the bottom.
+2. Pull request, review, merge.
+
+The merge is the release. Every push to `main` (and to a `release/X.Y` branch) runs `.github/workflows/release.yml`; when the
+version in `Cargo.toml` has no tag yet, it runs the gates of `.github/workflows/ci.yml`, builds the
+image from `deploy/Dockerfile`, pushes it to `ghcr.io/edugolo/tijdsregistratie` tagged `X.Y.Z` and
+`X.Y`, and publishes the GitHub Release `vX.Y.Z` (creating the tag on the merge commit) with that
+version's changelog section as its text. A version without a changelog section fails the release
+job before anything is published. A push that does not change the version releases nothing. If a
+run fails, fix the cause and start the workflow again from the Actions tab (`workflow_dispatch`).
 
 The same gates run on every pull request and every push to `main` (`ci.yml`), including the browser
 tests; their screenshots and traces are kept as a workflow artifact for 14 days.
