@@ -22,6 +22,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- E-mail: the SMTP server is tried on every address its name resolves to (at most 4, 5 seconds
+  each) when no connection can be made, never again once the server answered, so no duplicate
+  mails. A refused recipient (RCPT TO, or a full mailbox after the message) now drops only that
+  notice and a temporary answer about one recipient is tried again later without stopping the
+  run, while a refused login, sender or policy stops it. The log warns when a run's recipients
+  are all refused.
+  The operator guide explains SMTP relays for providers that switch off password login.
 - Settings, E-mail: the stored password shows on one line with its lock, the replace and
   remove buttons sit under it, and removing it can be undone with "Wachtwoord toch houden".
 - Removing the link of a person with a school now asks for confirmation first, naming the school.

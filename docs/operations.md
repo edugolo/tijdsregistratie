@@ -381,12 +381,36 @@ Notes for the operator:
   the password is shown as "Wachtwoord ingesteld". `admin rotate-key` re-encrypts them with the other personal fields (it reports "e-mail server
   credentials"). Addresses of
   people are encrypted in `person.email_enc`.
-- **Deliverability is yours**: set up SPF, DKIM and DMARC for the sender's domain at your mail
-  provider, or the mails land in spam. The app sends short plain-text mails (a subject, two or three
+- **Deliverability is yours**: set up SPF and DKIM (and DMARC) for the sender's domain at the
+  provider that sends the mail, also when you use a relay: the receiving servers judge the sender
+  address, not the relay. Without them the mails land in spam. The app sends short plain-text mails (a subject, two or three
   lines and a link to the app, built from `APP_ORIGIN`) without images, HTML or tracking.
+- **Providers without a password login.** Some providers switch off SMTP login with a user name
+  and password. The app deliberately supports only standard SMTP and has no provider-specific
+  login (no OAuth). An organisation whose provider does this uses an SMTP relay of that provider
+  (for example a connector restricted to the public IP address of this server, without a
+  password: leave user name and password empty) or another standard SMTP service.
+- The server name is looked up once per mail and at most 4 of the addresses that pass the checks
+  are tried in turn, but only when no connection can be made (refused, no answer in 5 seconds, TLS
+  handshake failure). Once the server is reached the mail goes over that connection and its answer
+  is final: a mail is never sent again to another address. A whole mail gets 30 seconds. What an
+  answer means depends on the step it answers:
+  - greeting, STARTTLS, login (AUTH) and sender (MAIL FROM): a permanent refusal stops the run
+    (outcome "config"; every mail would fail the same way), a temporary one (4xx) skips the rest of
+    the run and is tried again at the next run (outcome "failed"). A server that does not offer
+    STARTTLS when "STARTTLS" is chosen is a configuration problem too.
+  - recipient (RCPT TO): a permanent refusal drops only that person's notice ("invalid"), whatever
+    the code, so also 5.7.x there; a temporary one (4xx) is tried again at the next run for that
+    person only ("deferred"), the rest of the run goes on.
+  - message (DATA and the end of the message): with an enhanced status code 5.1.x or 5.2.x (a full
+    mailbox) drops that notice, except 5.1.7, 5.1.8 and 5.2.3; every other code (such as 5.3.x
+    message too big, or 5.7.x policy) stops the run. Without an enhanced code 550 to 553 drop the
+    notice and other permanent answers stop the run. A temporary answer (4xx) is "deferred".
+  A run in which the server refused every recipient (at least three mails) logs one warning to
+  check the settings.
 - Each notice is claimed before it is sent and goes at most once, by one channel; when the mail
-  cannot be sent the claim is given back and the next run tries again. The SMTP server gets 10
-  seconds per command. The log says only person ids and "invalid" or "failed", never an address.
+  cannot be sent the claim is given back and the next run tries again. A whole mail gets 30
+  seconds. The log says only person ids and the outcome ("invalid", "failed", "deferred" or "config"), never an address.
 - The server connects to the host that an admin fills in; only admins can change it.
 
 ## Key file permissions and blob format
