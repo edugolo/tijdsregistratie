@@ -1232,6 +1232,12 @@ test('7k. a manager can manage several schools and a school can have several man
   await filter.getByRole('button', { name: 'Alle vestigingen', exact: true }).click();
   await row(page, 'Mira Meester').getByRole('button').click();
   await panel.getByRole('button', { name: second, exact: true }).click();
+  // Removing a link asks first.
+  await panel
+    .getByRole('group')
+    .filter({ hasText: `Koppeling met ${second} verwijderen?` })
+    .getByRole('button', { name: 'Ja', exact: true })
+    .click();
   await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
   await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(row(page, 'Mira Meester')).toContainText('Verantwoordelijke');

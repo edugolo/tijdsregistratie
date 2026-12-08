@@ -2704,7 +2704,8 @@ mod tests {
             delete_person(&e, &s.mgr_a, s.emp_a, fresh())
                 .await
                 .unwrap_err(),
-            StaffError::NotFound
+            // A person who is gone is out of every scope; existence is not revealed.
+            StaffError::Forbidden
         );
     }
 
