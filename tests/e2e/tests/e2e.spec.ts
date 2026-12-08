@@ -1743,8 +1743,8 @@ test('7v. unsaved input asks before it is lost: nav tab, other person, then the 
   const keep = dialog.getByRole('button', { name: 'Verder bewerken', exact: true });
 
   // Nothing typed yet: tabs switch without a question.
-  await page.getByRole('link', { name: 'Vandaag', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Vandaag', exact: true })).toBeVisible();
+  await page.getByRole('link', { name: 'Uren', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Uren', exact: true })).toBeVisible();
   await page.getByRole('link', { name: 'Mensen', exact: true }).click();
   await row(page, 'Fatima Test').getByRole('button').click();
 
