@@ -811,6 +811,8 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await panel.locator('#payroll-number').fill('p-100');
   await panel.getByRole('button', { name: 'Personeelsnummer opslaan' }).click();
   await expect(panel.getByText('Dit personeelsnummer is al in gebruik.')).toBeVisible();
+  // Nothing typed stays behind: unsaved input would ask before the next page load.
+  await panel.locator('#payroll-number').fill('');
 
   // Cost centre of a school.
   await page.goto('/beheer/instellingen');
@@ -1727,6 +1729,63 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   if (await confirm.isVisible()) await confirm.click();
   await expect(refused).toBeVisible();
   await expect(row(page, 'Fatima Test')).toBeVisible();
+});
+
+test('7v. unsaved input asks before it is lost: nav tab, other person, then the browser itself', async () => {
+  const { page } = admin;
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  const week = panel.locator('#contract-day-2');
+  await expect(panel.getByRole('heading', { name: 'Contract' })).toBeVisible();
+  const saved = await week.inputValue();
+  const dialog = page.getByRole('alertdialog');
+  const keep = dialog.getByRole('button', { name: 'Verder bewerken', exact: true });
+
+  // Nothing typed yet: tabs switch without a question.
+  await page.getByRole('link', { name: 'Vandaag', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Vandaag', exact: true })).toBeVisible();
+  await page.getByRole('link', { name: 'Mensen', exact: true }).click();
+  await row(page, 'Fatima Test').getByRole('button').click();
+
+  // Typing in the contract and leaving through a tab asks first; "Verder bewerken" keeps the text.
+  await week.fill('1:23');
+  await page.getByRole('link', { name: 'Uren', exact: true }).click();
+  await expect(dialog).toContainText(
+    'Je hebt wijzigingen aangebracht die nog niet opgeslagen zijn. Wil je de pagina verlaten zonder op te slaan?',
+  );
+  await shot(page, '53-admin-unsaved-changes');
+  await keep.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveURL(/\/beheer\/mensen/);
+  await expect(week).toHaveValue('1:23');
+
+  // Another person and closing the panel ask too.
+  await row(page, 'Amira Test').getByRole('button').click();
+  await expect(dialog).toBeVisible();
+  await keep.click();
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
+  await expect(dialog).toBeVisible();
+  await keep.click();
+  await expect(week).toHaveValue('1:23');
+
+  // The browser asks before the page is reloaded.
+  const native = page.waitForEvent('dialog');
+  const reload = page.reload().catch(() => undefined);
+  const prompt = await native;
+  expect(prompt.type()).toBe('beforeunload');
+  await prompt.dismiss();
+  await reload;
+  await expect(week).toHaveValue('1:23');
+
+  // "Wijzigingen weggooien" goes on to where the person wanted to go.
+  await page.getByRole('link', { name: 'Uren', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Wijzigingen weggooien', exact: true }).click();
+  await expect(page).toHaveURL(/\/beheer\/uren/);
+  await expect(page.getByRole('heading', { name: 'Uren', exact: true })).toBeVisible();
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await expect(week).toHaveValue(saved);
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {

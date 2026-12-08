@@ -9,6 +9,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- The manager screens warn before unsaved changes are lost: typing a correction or a reason on
+  "Uren", or a contract or payroll number in the people panel, and then switching tab, person,
+  day or closing the panel asks to discard or keep editing, and leaving or reloading the page
+  shows the browser's own warning.
 - A person that was added or linked by mistake can be removed ("Verwijderen" in the people panel),
   with their roles, school links and devices. This only works while the person has no history at
   all: no registrations, corrections, messages, exports or audit entries, and no exported or
