@@ -1,22 +1,57 @@
-# On a version tag: run the gates, build the container image, push it to the GitHub Container
-# Registry as X.Y.Z and X.Y, and draft the GitHub Release from the changelog. Publishing the draft
-# and deploying stay manual (docs/releasing.md).
+# On every push to main (or a release/X.Y branch for a patch): when the version in the root Cargo.toml has no tag yet, run the gates,
+# build the container image, push it to the GitHub Container Registry as X.Y.Z and X.Y, and publish
+# the GitHub Release vX.Y.Z (which creates the tag) with that version's changelog section. A push
+# that does not change the version does nothing here. Deploying stays manual (docs/releasing.md).
 name: Release
 
 on:
   push:
-    tags: ["v*.*.*"]
+    branches: [main, "release/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    name: new version?
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      new: ${{ steps.check.outputs.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "No workspace version found in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${version}" --silent 2>/dev/null; then
+            echo "v${version} already exists: nothing to release"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
   gates:
+    needs: version
+    if: needs.version.outputs.new == 'true'
     uses: ./.github/workflows/ci.yml
 
   image:
     name: container image
-    needs: gates
+    needs: [version, gates]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -37,8 +72,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -50,8 +85,8 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    name: draft release
-    needs: image
+    name: release
+    needs: [version, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -61,9 +96,8 @@ jobs:
           persist-credentials: false
       - name: Take this version's section from the changelog
         env:
-          TAG: ${{ github.ref_name }}
+          version: ${{ needs.version.outputs.version }}
         run: |
-          version="${TAG#v}"
           awk -v v="$version" '
             $0 ~ "^## \\[" v "\\]" { found = 1; next }
             found && /^## \[/ { exit }
@@ -74,8 +108,8 @@ jobs:
             echo "CHANGELOG.md has no section for ${version}" >&2
             exit 1
           fi
-      - name: Draft the GitHub Release
+      - name: Publish the GitHub Release and its tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
