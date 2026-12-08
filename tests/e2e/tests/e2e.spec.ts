@@ -1698,28 +1698,28 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   await school.click();
   const unlink = panel.getByRole('group').filter({ hasText: 'Koppeling met Basisschool Voorbeeld verwijderen?' });
   await expect(unlink).toContainText('Registraties blijven bewaard.');
-  await expect(unlink.getByRole('button', { name: 'Nee' })).toBeFocused();
-  await unlink.getByRole('button', { name: 'Nee' }).click();
+  await expect(unlink.getByRole('button', { name: 'Nee', exact: true })).toBeFocused();
+  await unlink.getByRole('button', { name: 'Nee', exact: true }).click();
   await expect(school).toHaveAttribute('aria-pressed', 'true');
   await school.click();
-  await unlink.getByRole('button', { name: 'Ja' }).click();
+  await unlink.getByRole('button', { name: 'Ja', exact: true }).click();
   await expect(school).toHaveAttribute('aria-pressed', 'false');
 
   // Asked first, with what it means; "Nee" keeps the person.
   await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
   await expect(panel).toContainText('voorgoed verwijderd');
   await shot(page, '52-admin-delete-person-confirm');
-  await panel.getByRole('button', { name: 'Nee' }).click();
+  await panel.getByRole('button', { name: 'Nee', exact: true }).click();
   await expect(row(page, 'Fout Toegevoegd')).toBeVisible();
   await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
-  await panel.getByRole('button', { name: 'Ja' }).click();
+  await panel.getByRole('button', { name: 'Ja', exact: true }).click();
   await expect(row(page, 'Fout Toegevoegd')).toHaveCount(0);
   await expect(panel).toHaveCount(0);
 
   // Fatima has registrations: the removal is refused and she stays.
   await row(page, 'Fatima Test').getByRole('button').click();
   await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
-  await panel.getByRole('button', { name: 'Ja' }).click();
+  await panel.getByRole('button', { name: 'Ja', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'heeft al historiek in de app' })).toBeVisible();
   await expect(row(page, 'Fatima Test')).toBeVisible();
 });
