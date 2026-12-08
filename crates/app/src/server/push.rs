@@ -45,7 +45,7 @@ pub struct PushService {
 /// The transport of the application: Web Push when it is configured, otherwise nothing (the
 /// notices then only go by e-mail, see [`Sender::channels`]).
 pub enum AppTransport {
-    WebPush(WebPush),
+    WebPush(Box<WebPush>),
     Off,
 }
 
@@ -84,7 +84,7 @@ impl PushService {
         let sender = Sender::new(
             pool.clone(),
             keys.clone(),
-            Arc::new(AppTransport::WebPush(transport)),
+            Arc::new(AppTransport::WebPush(Box::new(transport))),
         )
         .with_mail(mail);
         Ok((Some(Self { public_key }), sender))
