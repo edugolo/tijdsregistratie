@@ -2,7 +2,7 @@
 //! host name, port and address. The server checks every input with these; the mailer's parser
 //! still has the last word on an address.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
