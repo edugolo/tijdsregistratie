@@ -1672,6 +1672,35 @@ test('7t. a new e-mail address is pending until its code is confirmed', async ()
   }
 });
 
+test('7u. admin removes a person added by mistake; one with registrations is kept', async () => {
+  const { page } = admin;
+  await openPeople(page);
+  await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Fout Toegevoegd');
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
+  await expect(row(page, 'Fout Toegevoegd')).toBeVisible();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('heading', { name: 'Fout Toegevoegd' })).toBeVisible();
+
+  // Asked first, with what it means; "Nee" keeps the person.
+  await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
+  await expect(panel).toContainText('voorgoed verwijderd');
+  await shot(page, '52-admin-delete-person-confirm');
+  await panel.getByRole('button', { name: 'Nee' }).click();
+  await expect(row(page, 'Fout Toegevoegd')).toBeVisible();
+  await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
+  await panel.getByRole('button', { name: 'Ja' }).click();
+  await expect(row(page, 'Fout Toegevoegd')).toHaveCount(0);
+  await expect(panel).toHaveCount(0);
+
+  // Fatima has registrations: the removal is refused and she stays.
+  await row(page, 'Fatima Test').getByRole('button').click();
+  await panel.getByRole('button', { name: 'Verwijderen', exact: true }).click();
+  await panel.getByRole('button', { name: 'Ja' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'heeft al registraties' })).toBeVisible();
+  await expect(row(page, 'Fatima Test')).toBeVisible();
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

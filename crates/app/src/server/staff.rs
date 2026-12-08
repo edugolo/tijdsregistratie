@@ -942,6 +942,27 @@ pub async fn set_person_active(
     commit(tx).await
 }
 
+/// Removes a person that was set up by mistake, with their roles, site links and devices. Only
+/// possible while nothing refers to them (no registrations, corrections, messages, ...): then
+/// the answer is a conflict and the person stays, to be deactivated instead.
+pub async fn delete_person(env: &StaffEnv<'_>, scope: &StaffScope, person_id: Uuid) -> Result<()> {
+    check_person(env, scope, person_id).await?;
+    if person_id == scope.person_id {
+        return Err(StaffError::Invalid("self"));
+    }
+    let mut tx = begin(env).await?;
+    role::lock_admin_changes(&mut tx).await?;
+    roles_for_change(env, scope, &mut tx, person_id).await?;
+    keep_one_working_admin(&mut tx, person_id).await?;
+    match person::delete_without_history(&mut tx, person_id).await? {
+        person::DeleteOutcome::Deleted => {}
+        person::DeleteOutcome::HasHistory => return Err(StaffError::Conflict("has_history")),
+        person::DeleteOutcome::NotFound => return Err(StaffError::NotFound),
+    }
+    audit(&mut *tx, scope, "person.deleted", "person", person_id, &[]).await?;
+    commit(tx).await
+}
+
 pub async fn revoke_devices(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -2581,6 +2602,111 @@ mod tests {
         set_person_active(&e, &s.admin, s.emp_b, false)
             .await
             .unwrap();
+    }
+
+    async fn rows_of(pool: &PgPool, table: &str, person_id: Uuid) -> i64 {
+        sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {table} WHERE person_id = $1"
+        ))
+        .bind(person_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_removes_a_fresh_person_and_audits(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        start_enrollment(&e, &s.mgr_a, s.emp_a, fresh())
+            .await
+            .unwrap();
+        passkey::insert(&pool, s.emp_a, b"emp-a-delete", serde_json::json!({}))
+            .await
+            .unwrap();
+        delete_person(&e, &s.mgr_a, s.emp_a).await.unwrap();
+        for table in ["role_assignment", "enrollment_token", "passkey"] {
+            assert_eq!(rows_of(&pool, table, s.emp_a).await, 0, "{table}");
+        }
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM person WHERE id = $1")
+            .bind(s.emp_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(
+            audit_actions(&pool)
+                .await
+                .ends_with(&["person.deleted".to_string()])
+        );
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, s.emp_a).await.unwrap_err(),
+            StaffError::NotFound
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_with_history_is_refused_and_changes_nothing(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        sqlx::query(
+            "INSERT INTO time_event (id, person_id, kind, server_ts, zone_status, site_id) \
+             VALUES ($1, $2, 'start', now(), 'in_zone', $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(s.emp_a)
+        .bind(s.site_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, s.emp_a).await.unwrap_err(),
+            StaffError::Conflict("has_history")
+        );
+        assert_eq!(rows_of(&pool, "role_assignment", s.emp_a).await, 1);
+        assert_eq!(rows_of(&pool, "time_event", s.emp_a).await, 1);
+        assert!(person::is_active(&pool, s.emp_a).await.unwrap());
+        assert!(
+            !audit_actions(&pool)
+                .await
+                .contains(&"person.deleted".to_string())
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_is_scoped_and_refuses_self_and_last_admin(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, s.emp_b).await.unwrap_err(),
+            StaffError::Forbidden
+        );
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, s.admin.person_id)
+                .await
+                .unwrap_err(),
+            StaffError::Forbidden
+        );
+        assert!(matches!(
+            delete_person(&e, &s.admin, s.admin.person_id).await,
+            Err(StaffError::Invalid(_))
+        ));
+        let other = mk_person(&pool, &k, "Olga Admin").await;
+        role::assign(&pool, other, Role::Admin, None, None)
+            .await
+            .unwrap();
+        passkey::insert(&pool, other, b"other-admin", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            delete_person(&e, &s.admin, other).await,
+            Err(StaffError::Invalid(_))
+        ));
+        assert_eq!(rows_of(&pool, "role_assignment", other).await, 1);
+        assert!(audit_actions(&pool).await.is_empty());
     }
 
     #[sqlx::test(migrations = "../../migrations")]

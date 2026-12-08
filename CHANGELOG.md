@@ -7,8 +7,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- A person that was added or linked by mistake can be removed ("Verwijderen" in the people panel),
+  with their roles, school links and devices. This only works while the person has no registrations
+  or other history (corrections, messages, exports); otherwise the panel says so and the person
+  is deactivated instead, so history is never wiped. Every removal is written to the audit log.
+
 ### Changed
 
+- Removing the link of a person with a school now asks for confirmation first, naming the school.
 - The start/stop screen now shows what is happening after a tap ("Locatie zoeken…", then
   "Registreren…") instead of only a spinner.
 - The employee screen fetches the day again when the app comes back to the foreground and every

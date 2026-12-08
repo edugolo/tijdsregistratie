@@ -5,7 +5,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use crypto::{BlindIndexKey, DataKeys, normalize_name};
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::Result;
@@ -486,4 +486,58 @@ pub async fn contract_type_ids<'e>(
     .await?
     .into_iter()
     .collect())
+}
+
+/// What [`delete_without_history`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    /// Something still refers to the person (registrations, corrections, messages, exports, ...):
+    /// the transaction is aborted and the caller rolls back; nothing is deleted.
+    HasHistory,
+    NotFound,
+}
+
+/// Tables with rows that only exist because the person was set up: they go with the person.
+/// Everything else that refers to a person is history, and the database refuses the delete.
+const SETUP_TABLES: [&str; 7] = [
+    "role_assignment",
+    "enrollment_token",
+    "passkey",
+    "push_subscription",
+    "push_notice_sent",
+    "work_schedule",
+    "email_verification",
+];
+
+/// Deletes a person that has no history, with their setup rows (roles and site links,
+/// enrollment tokens and codes, devices, push subscriptions, work schedule, e-mail check). The
+/// foreign keys are the guard: any other row that refers to the person makes the delete fail and
+/// the answer is [`DeleteOutcome::HasHistory`]. The transaction is then aborted: roll back.
+pub async fn delete_without_history(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
+    for table in SETUP_TABLES {
+        let deleted = sqlx::query(&format!("DELETE FROM {table} WHERE person_id = $1"))
+            .bind(id)
+            .execute(&mut *conn)
+            .await;
+        match deleted {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+                return Ok(DeleteOutcome::HasHistory);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    match sqlx::query("DELETE FROM person WHERE id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(done) if done.rows_affected() > 0 => Ok(DeleteOutcome::Deleted),
+        Ok(_) => Ok(DeleteOutcome::NotFound),
+        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+            Ok(DeleteOutcome::HasHistory)
+        }
+        Err(e) => Err(e.into()),
+    }
 }

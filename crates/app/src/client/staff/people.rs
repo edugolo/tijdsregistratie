@@ -8,7 +8,7 @@ use super::contract::ContractSection;
 use super::devices::DeviceList;
 use super::field::{Field, error_id};
 use super::flow::{
-    EnrollFlow, ErrorNotice, ReauthGate, ask_reauth, is_reauth_required, report_error,
+    EnrollFlow, ErrorNotice, ReauthGate, ask_reauth, error_code, is_reauth_required, report_error,
 };
 use super::icons::{Icon, IconKind};
 use super::impersonate::{LookAlong, can_look_along, first_name};
@@ -20,8 +20,8 @@ use super::map::{
 };
 use super::messages::{LIST_VIEW, MESSAGES_VIEW, MessagesView, is_messages_view};
 use crate::api::staff::{
-    PersonRowDto, RoleDto, SiteOption, add_member, people as fetch_people, revoke_devices,
-    set_person_active, set_person_role, set_person_sites,
+    PersonRowDto, RoleDto, SiteOption, add_member, delete_person, people as fetch_people,
+    revoke_devices, set_person_active, set_person_role, set_person_sites,
 };
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -424,6 +424,9 @@ fn AddPerson(
 enum Pending {
     Revoke,
     Deactivate,
+    Delete,
+    /// Removing the link with this site, asked before it is saved.
+    Unlink(Uuid),
 }
 
 /// Side panel on wide screens, full-screen sheet on phones (see staff.css).
@@ -620,10 +623,35 @@ fn PersonPanel(
                                 on_toggle: {
                                     let (site_id, chosen) = (site.id, chosen.clone());
                                     move |on| {
-                                        run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, on))));
+                                        if on {
+                                            run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, on))));
+                                        } else {
+                                            pending.set(Some(Pending::Unlink(site_id)));
+                                        }
                                     }
                                 },
                             }
+                        }
+                    }
+                    if let Some(Pending::Unlink(site_id)) = pending() {
+                        ConfirmBar {
+                            text: fl!(
+                                LANGUAGE_LOADER,
+                                "panel-unlink-site",
+                                site = sites
+                                    .iter()
+                                    .find(|s| s.id == site_id)
+                                    .map(|s| s.name.clone())
+                                    .unwrap_or_default()
+                            ),
+                            on_cancel: move |_| pending.set(None),
+                            on_confirm: {
+                                let chosen = chosen.clone();
+                                move |_| {
+                                    pending.set(None);
+                                    run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, false))));
+                                }
+                            },
                         }
                     }
                 }
@@ -655,6 +683,39 @@ fn PersonPanel(
                             },
                             {fl!(LANGUAGE_LOADER, "panel-activate")}
                         }
+                    }
+                    if pending() == Some(Pending::Delete) {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-delete-explain", name = person.name.as_str())} }
+                    }
+                    Confirmable {
+                        label: fl!(LANGUAGE_LOADER, "panel-delete"),
+                        asking: pending() == Some(Pending::Delete),
+                        on_ask: move |_| pending.set(Some(Pending::Delete)),
+                        on_cancel: move |_| pending.set(None),
+                        on_confirm: {
+                            let name = person.name.clone();
+                            move |_| {
+                                pending.set(None);
+                                let name = name.clone();
+                                spawn(async move {
+                                    let mut message = message;
+                                    match delete_person(id).await {
+                                        Ok(()) => {
+                                            on_changed.call(());
+                                            on_close.call(());
+                                        }
+                                        Err(e) if error_code(&e) == Some(409) => {
+                                            message.set(Some(fl!(
+                                                LANGUAGE_LOADER,
+                                                "panel-delete-has-history",
+                                                name = name.as_str()
+                                            )));
+                                        }
+                                        Err(e) => report_error(&e, message),
+                                    }
+                                });
+                            }
+                        },
                     }
                 }
             }
@@ -699,6 +760,31 @@ fn SiteToggle(name: String, on: bool, disabled: bool, on_toggle: EventHandler<bo
                 Icon { kind: IconKind::Check, size: 14 }
             }
             "{name}"
+        }
+    }
+}
+
+/// A question with "Ja" and "Nee", for a change that is asked about before it is saved.
+#[component]
+fn ConfirmBar(text: String, on_cancel: EventHandler<()>, on_confirm: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "st-notice st-notice-warn", role: "alert",
+            Icon { kind: IconKind::Alert, size: 20 }
+            p { "{text}" }
+            div { class: "st-inline",
+                button {
+                    class: "st-btn st-btn-danger",
+                    r#type: "button",
+                    onclick: move |_| on_confirm.call(()),
+                    {fl!(LANGUAGE_LOADER, "staff-confirm-yes")}
+                }
+                button {
+                    class: "st-btn st-btn-text",
+                    r#type: "button",
+                    onclick: move |_| on_cancel.call(()),
+                    {fl!(LANGUAGE_LOADER, "staff-confirm-no")}
+                }
+            }
         }
     }
 }
