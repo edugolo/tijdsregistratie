@@ -37,6 +37,9 @@ for operators who run their own deployment.
 
 ## Making a release
 
+Every pull request into `main` is a release: CI (`version bump`) refuses one whose version is
+already tagged or has no changelog section.
+
 1. Branch `release/vX.Y.Z` from a fresh `main`: set `version` in the root `Cargo.toml`, rename
    `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, add a new empty
    `## [Unreleased]` above it, and update the compare links at the bottom.
