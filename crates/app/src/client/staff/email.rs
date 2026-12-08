@@ -424,17 +424,17 @@ fn PasswordField(
                 }
             } else {
                 span { class: "st-label", {fl!(LANGUAGE_LOADER, "email-password")} }
-                p { class: "st-sub", role: "status",
+                p { class: "st-sub st-icon-text", role: "status",
                     Icon { kind: IconKind::Lock, size: 16 }
                     if remove {
-                        {fl!(LANGUAGE_LOADER, "email-password-remove")}
+                        {fl!(LANGUAGE_LOADER, "email-password-removing")}
                     } else {
                         {fl!(LANGUAGE_LOADER, "email-password-set")}
                     }
                 }
-                div { class: "st-inline",
+                div { class: "st-text-actions",
                     button {
-                        class: "btn-text",
+                        class: "st-btn st-btn-text",
                         r#type: "button",
                         onclick: move |_| {
                             saved.set(false);
@@ -445,14 +445,14 @@ fn PasswordField(
                         {fl!(LANGUAGE_LOADER, "email-password-replace")}
                     }
                     button {
-                        class: "btn-text",
+                        class: "st-btn st-btn-text",
                         r#type: "button",
                         onclick: move |_| {
                             saved.set(false);
                             form.write().remove = !remove;
                         },
                         if remove {
-                            {fl!(LANGUAGE_LOADER, "email-password-set")}
+                            {fl!(LANGUAGE_LOADER, "email-password-keep")}
                         } else {
                             {fl!(LANGUAGE_LOADER, "email-password-remove")}
                         }
