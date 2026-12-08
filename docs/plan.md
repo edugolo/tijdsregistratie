@@ -775,7 +775,7 @@ the channel: build a `push::Notice`, call `server::push::Sender::send`.
 
 ## Web Push for managers
 
-Two more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
+Three more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
 to `forgot_stop`; shared loop `push::spawn_scheduler` and delivery `push::Deliveries`). Never in a
 request: clocking does not wait for push.
 
@@ -797,6 +797,29 @@ request: clocking does not wait for push.
   is not told about their own correction. Claims are one `INSERT ... unnest ... ON CONFLICT DO
   NOTHING RETURNING` per run, and only people with a recorded stop in the last 2 hours have their
   day worked out.
+- **Forgot to stop, for managers.** When an employee's day is still open 30 minutes
+  (`MANAGER_DELAY_MINUTES`) after their own "Nog aan het werk?" notice went out without a
+  reaction, the managers of the school that decides the day get one notice per open start. For an
+  employee who cannot get notices themselves (no subscription, no usable e-mail), the 30 minutes
+  count from the moment the notice would have been due. Decision, both on a day status
+  (`staff::day_statuses`) at `now` with `forgot_stop == Some(since)` and `open_start` set:
+  an employee who is reachable (`reachable_people`) needs a `push_notice_sent` row of kind
+  `forgot-stop` for today (`notice_sent_at`) with `since <= sent_at <= now - 30 min`, so the notice
+  was sent in this very stretch (somebody who was nudged, stopped and came back past the limit is
+  not reported); an employee who is not reachable needs the status at `now` minus 30 minutes to
+  say `Some(since)` too, with `since` not after that moment (`day_statuses` looks at all events of
+  the local day, so an earlier answer is only trusted for a start that already existed then); it is
+  only asked for those with a signal now. Limit: a notice that would fall due after 23:30 local
+  time is not sent (the next day's statuses no longer see the open day; it shows as "Niet gestopt"
+  on Vandaag). Candidates are the employees of the managers' schools whose last recorded event is a
+  start of today (`time_event::people_with_open_start_since`) or who have a correction today
+  (`correction::between`, for a start added by a correction); ids only. Recipients as for stops
+  (`deciding_managers`): managers of `day_site`, else the person's current schools, never the
+  employee, not HR or admins. Claim per (manager, `DayStatus::open_start`, kind
+  `forgot-stop-manager`) in `push_event_notice`; `open_start` is the key of the effective event that
+  opened the stretch (the raw event, or the addition of a correction), released when nothing was
+  delivered, kept when the name cannot be decrypted. Payload: "Nog niet gestopt", "{name} is om
+  {start} gestart en nog niet gestopt.", tag `forgot-stop-manager-{event id}`, url `/beheer`.
 - **Follow-up period closed.** On the first day of a new period (`closed_on_eve`), from 07:00
   organisation time, per recipient: HR members (all active schools) and managers (their schools;
   somebody both is HR), per period kind among the schools' effective periods (a school's own
@@ -809,7 +832,7 @@ request: clocking does not wait for push.
   `/beheer/uren` opens the tab). Missed when the server is down the whole first day.
 - **Switch**: one per person (the existing subscription); the "Meldingen" card is shown to staff in
   Instellingen, Mijn toestellen, with the text of what they can get (`StaffContext.notices`):
-  managers (also with HR) the full text, HR only "Krijg een melding wanneer een opvolgingsperiode
+  managers (also with HR) the full text (early or late stops, forgotten stops, a closed period), HR only "Krijg een melding wanneer een opvolgingsperiode
   afloopt.", an admin without manager or HR role no card. No per-kind settings yet.
 - **Delivery limits**: all schedulers share one limit of 4 people at a time (in the `Sender`); a
   queued delivery is never cancelled when a run ends early, and an error for one person is logged

@@ -1,4 +1,4 @@
-//! Notices for managers and HR (Web Push, or e-mail for those without a subscription), see `push`. Two kinds, found by a run
+//! Notices for managers and HR (Web Push, or e-mail for those without a subscription), see `push`. Three kinds, found by a run
 //! every minute (never in a request: clocking does not wait for push):
 //!
 //! - **An early or late stop** goes to the managers of the school that decides the day (the school
@@ -9,11 +9,15 @@
 //!   stops of the last two hours are looked at, also the end of yesterday in the first minutes
 //!   after midnight; a stop made or moved by a correction is not told about, so a manager is not
 //!   told about their own correction.
+//! - **A start still open** [`MANAGER_DELAY_MINUTES`] after the employee's own "Nog aan het werk?"
+//!   notice (`forgot_stop`) went out without a reaction (for an employee who cannot get notices:
+//!   after it would have been due) goes to the managers of the school that decides the day, once
+//!   per open start. The text names the employee, decrypted at send time.
 //! - **A follow-up period that closed** goes, on the first morning of the next period, to every
 //!   manager (for their schools) and HR member (for all) with at least one person outside the
 //!   margin, with how many.
 //!
-//! Both are claimed before they are sent (`push_event_notice` per stop, `push_notice_sent` per
+//! All are claimed before they are sent (`push_event_notice` per stop or open start, `push_notice_sent` per
 //! period), so several app instances never both send one; a claim is given back when nothing could
 //! be delivered. One switch per person decides: a person with a subscription gets everything that
 //! concerns them, whatever their roles. A manager or HR member without a subscription gets the same
@@ -29,12 +33,14 @@ use push::{Notice, Transport};
 use sqlx::PgPool;
 use store::repo::push::{self as repo, Channels};
 use store::repo::role::{ScopeKind, StaffScope};
-use store::repo::{clock_note, person, settings, site, time_event};
+use store::repo::{clock_note, correction, person, settings, site, time_event};
 use uuid::Uuid;
 
 use super::follow_up::{self, closed_on_eve};
+use super::forgot_stop;
 use super::hours::{self, local_date};
 use super::push::{Deliveries, MAX_PER_RUN, Sender, spawn_scheduler};
+use super::signals;
 use super::staff::{Result, StaffEnv, StaffError, day_statuses};
 use super::state::AppState;
 use crate::client::fmt::{day_label, month_name};
@@ -42,10 +48,14 @@ use crate::client::i18n::{LANGUAGE_LOADER, format_duration};
 
 /// The kind of the stop notice in `push_event_notice`.
 const STOP_KIND: &str = "stop-deviation";
+/// The kind of the manager's "forgot to stop" notice in `push_event_notice`.
+const FORGOT_KIND: &str = "forgot-stop-manager";
 const RUN_EVERY: Duration = Duration::from_secs(60);
 const FIRST_RUN_AFTER: Duration = Duration::from_secs(45);
 /// A stop is told about this long after it happened, so its reason can be mentioned.
 const STOP_DELAY_MINUTES: i64 = 10;
+/// The managers hear about an open start this long after the employee's own notice was due.
+const MANAGER_DELAY_MINUTES: i64 = 30;
 /// Stops older than this are not looked at any more: they were told about or never will be.
 const STOP_LOOKBACK_HOURS: i64 = 2;
 /// The follow-up notice goes out from this local hour on the first day of the next period.
@@ -71,15 +81,16 @@ pub fn spawn(state: &AppState) {
     });
 }
 
-/// One run at `now`: both kinds. Returns how many notices were delivered to at least one browser.
+/// One run at `now`: all kinds. Returns how many notices were delivered to at least one browser.
 async fn run<T: Transport + 'static>(
     ctx: &StaffEnv<'_>,
     sender: &Sender<T>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
     let stops = run_stop_notices(ctx, sender, now).await;
+    let forgotten = run_forgot_stop_notices(ctx, sender, now).await;
     let follow_ups = run_follow_up_notices(ctx, sender, now).await;
-    Ok(stops? + follow_ups?)
+    Ok(stops? + forgotten? + follow_ups?)
 }
 
 // --- early or late stop ---
@@ -128,18 +139,40 @@ struct StopNews {
     deviation: StopDeviation,
 }
 
-/// Gives the claim of one stop notice back.
-async fn release_stop(pool: &PgPool, manager: Uuid, event: Uuid) {
-    if let Err(e) = repo::release_event_notice(pool, manager, event, STOP_KIND).await {
-        tracing::warn!(error = %e, "stop-deviation claim not released");
+/// Gives the claim of one event notice of `kind` back.
+async fn release_event(pool: &PgPool, kind: &str, manager: Uuid, event: Uuid) {
+    if let Err(e) = repo::release_event_notice(pool, manager, event, kind).await {
+        tracing::warn!(error = %e, kind, "event notice claim not released");
     }
 }
 
-/// Gives the claims of all `claimed` `(manager, event)` pairs back.
-async fn release_stops(pool: &PgPool, claimed: &[(Uuid, Uuid)]) {
+/// Gives the claims of all `claimed` `(manager, event)` pairs of `kind` back.
+async fn release_events(pool: &PgPool, kind: &str, claimed: &[(Uuid, Uuid)]) {
     for (manager, event) in claimed {
-        release_stop(pool, *manager, *event).await;
+        release_event(pool, kind, *manager, *event).await;
     }
+}
+
+/// The managers (of `managed`, `(manager, school)` pairs sorted by manager) who hear about
+/// `employee`'s day: those of the school that decides it (`day_site`, when the person still works
+/// there; otherwise their current schools `own`), never the employee themselves.
+fn deciding_managers(
+    managed: &[(Uuid, Uuid)],
+    employee: Uuid,
+    own: &[Uuid],
+    day_site: Option<Uuid>,
+) -> Vec<Uuid> {
+    let deciding: Vec<Uuid> = match day_site {
+        Some(site) if own.contains(&site) => vec![site],
+        _ => own.to_vec(),
+    };
+    let mut managers: Vec<Uuid> = managed
+        .iter()
+        .filter(|(manager, site)| *manager != employee && deciding.contains(site))
+        .map(|(manager, _)| *manager)
+        .collect();
+    managers.dedup();
+    managers
 }
 
 /// The names of the employees and the events that have a reason, for the claimed notices. A name
@@ -212,19 +245,8 @@ async fn run_stop_notices<T: Transport + 'static>(
             if at > settled || at < since {
                 continue;
             }
-            // The school that decides the day, when the person still works there; otherwise
-            // their current schools.
             let own = own_sites.get(employee).map_or(&[][..], Vec::as_slice);
-            let deciding: Vec<Uuid> = match status.day_site {
-                Some(site) if own.contains(&site) => vec![site],
-                _ => own.to_vec(),
-            };
-            let mut managers: Vec<Uuid> = managed
-                .iter()
-                .filter(|(manager, site)| manager != employee && deciding.contains(site))
-                .map(|(manager, _)| *manager)
-                .collect();
-            managers.dedup();
+            let managers = deciding_managers(&managed, *employee, own, status.day_site);
             news.extend(managers.into_iter().map(|manager| StopNews {
                 manager,
                 employee: *employee,
@@ -249,7 +271,7 @@ async fn run_stop_notices<T: Transport + 'static>(
     let (names, with_reason) = match stop_texts(ctx, &items).await {
         Ok(texts) => texts,
         Err(e) => {
-            release_stops(ctx.pool, &claimed).await;
+            release_events(ctx.pool, STOP_KIND, &claimed).await;
             return Err(e);
         }
     };
@@ -264,8 +286,171 @@ async fn run_stop_notices<T: Transport + 'static>(
             continue;
         };
         let pool = ctx.pool.clone();
-        let release = async move { release_stop(&pool, manager, event).await };
+        let release = async move { release_event(&pool, STOP_KIND, manager, event).await };
         let notice = stop_notice(name, item.deviation, with_reason.contains(&event), event);
+        deliveries.add(sender, manager, notice, release);
+    }
+    Ok(deliveries.finish().await)
+}
+
+// --- a start that is still open ---
+
+/// The notice that `name` started at `start` (local `HH:MM`) and has not stopped. Tapping it
+/// opens Vandaag.
+fn forgot_stop_notice(name: &str, start: &str, event: Uuid) -> Notice {
+    Notice {
+        title: fl!(LANGUAGE_LOADER, "push-forgot-stop-manager-title"),
+        body: fl!(
+            LANGUAGE_LOADER,
+            "push-forgot-stop-manager-body",
+            name = name,
+            start = start
+        ),
+        url: "/beheer".to_string(),
+        tag: format!("{FORGOT_KIND}-{event}"),
+    }
+}
+
+/// An open start to tell one manager about.
+struct ForgotNews {
+    manager: Uuid,
+    employee: Uuid,
+    /// The effective event that opened the stretch (`DayStatus::open_start`).
+    event: Uuid,
+    since: DateTime<Utc>,
+}
+
+/// The starts of today that are still open [`MANAGER_DELAY_MINUTES`] after the employee was
+/// nudged, not yet told to the managers of the school that decides the day. The day status at
+/// `now` must say "forgot to stop" about an open start (`forgot_stop` and `open_start`), and then:
+///
+/// - an employee who can get notices themselves counts from their own notice: it was sent
+///   (`push_notice_sent`, once per day) during this open stretch (not before its start) and at
+///   least the delay ago. So somebody who got their notice, stopped and came back later is not
+///   reported for a stretch they were never nudged about;
+/// - an employee who cannot get notices counts from the moment it would have been due: the day
+///   status at `now` minus the delay says "forgot to stop" about the same start too, and that start
+///   is not younger than that moment (`day_statuses` looks at all events of the local day, also
+///   those after the moment it is given, so an earlier answer is only trusted for a start that
+///   already existed then).
+///
+/// Limit: a notice that falls due after 23:30 local time is not sent; the next day's statuses no
+/// longer see the open day (it shows as "Niet gestopt" on Vandaag). At most [`MAX_PER_RUN`] claim
+/// attempts per run.
+async fn run_forgot_stop_notices<T: Transport + 'static>(
+    ctx: &StaffEnv<'_>,
+    sender: &Sender<T>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let channels = sender.channels().await;
+    // Sorted by person, so the schools of one manager follow each other.
+    let managed = repo::reachable_managers(ctx.pool, channels).await?;
+    if managed.is_empty() {
+        return Ok(0);
+    }
+    let tz = settings::get_settings(ctx.pool).await?.timezone;
+    let earlier = now - TimeDelta::minutes(MANAGER_DELAY_MINUTES);
+    let today = local_date(tz, now);
+    let (midnight, tomorrow) = hours::day_bounds(tz, today).map_err(|_| StaffError::Internal)?;
+    let mut sites: Vec<Uuid> = managed.iter().map(|(_, site)| *site).collect();
+    sites.sort();
+    sites.dedup();
+    let everyone = person::ids_for_sites(ctx.pool, &sites).await?;
+    // Only people whose last event is a start of today, or who have a correction today (a start
+    // added by a correction has no event of its own), need their day worked out.
+    let mut employees =
+        time_event::people_with_open_start_since(ctx.pool, &everyone, midnight).await?;
+    let corrected = correction::between(ctx.pool, &everyone, midnight, tomorrow).await?;
+    employees.extend(corrected.iter().map(|c| c.person_id));
+    employees.sort();
+    employees.dedup();
+    if employees.is_empty() {
+        return Ok(0);
+    }
+    let own_sites = hours::employee_sites_of(ctx.pool, &employees).await?;
+    let statuses = day_statuses(ctx, &employees, now).await?;
+    let reachable: HashSet<Uuid> = repo::reachable_people(ctx.pool, channels)
+        .await?
+        .into_iter()
+        .collect();
+    let nudged = repo::notice_sent_at(ctx.pool, &employees, forgot_stop::KIND, today).await?;
+    // Those who cannot be nudged themselves: what their day said a delay ago.
+    let silent: Vec<Uuid> = employees
+        .iter()
+        .zip(&statuses)
+        .filter(|(employee, status)| !reachable.contains(*employee) && status.forgot_stop.is_some())
+        .map(|(employee, _)| *employee)
+        .collect();
+    let silent_before: HashMap<Uuid, Option<DateTime<Utc>>> = if silent.is_empty() {
+        HashMap::new()
+    } else {
+        let before = day_statuses(ctx, &silent, earlier).await?;
+        silent
+            .iter()
+            .copied()
+            .zip(before.into_iter().map(|status| status.forgot_stop))
+            .collect()
+    };
+
+    let mut news: Vec<ForgotNews> = Vec::new();
+    for (employee, status) in employees.iter().zip(&statuses) {
+        let (Some(since), Some(event)) = (status.forgot_stop, status.open_start) else {
+            continue;
+        };
+        let due = if reachable.contains(employee) {
+            nudged
+                .get(employee)
+                .is_some_and(|sent| since <= *sent && *sent <= earlier)
+        } else {
+            since <= earlier && silent_before.get(employee) == Some(&Some(since))
+        };
+        if !due {
+            continue;
+        }
+        let own = own_sites.get(employee).map_or(&[][..], Vec::as_slice);
+        let managers = deciding_managers(&managed, *employee, own, status.day_site);
+        news.extend(managers.into_iter().map(|manager| ForgotNews {
+            manager,
+            employee: *employee,
+            event,
+            since,
+        }));
+    }
+
+    // One statement claims the pairs not claimed yet, at most MAX_PER_RUN of them.
+    let pairs: Vec<(Uuid, Uuid)> = news.iter().map(|n| (n.manager, n.event)).collect();
+    let claimed = repo::claim_event_notices(ctx.pool, &pairs, FORGOT_KIND, MAX_PER_RUN).await?;
+    if claimed.is_empty() {
+        return Ok(0);
+    }
+    let by_pair: HashMap<(Uuid, Uuid), &ForgotNews> =
+        news.iter().map(|n| ((n.manager, n.event), n)).collect();
+    let items: Vec<&ForgotNews> = claimed
+        .iter()
+        .filter_map(|pair| by_pair.get(pair).copied())
+        .collect();
+    let mut employees: Vec<Uuid> = items.iter().map(|n| n.employee).collect();
+    employees.sort();
+    employees.dedup();
+    let names = match person::display_names(ctx.pool, ctx.keys, &employees).await {
+        Ok(names) => names,
+        Err(e) => {
+            release_events(ctx.pool, FORGOT_KIND, &claimed).await;
+            return Err(e.into());
+        }
+    };
+
+    let mut deliveries = Deliveries::default();
+    for item in items {
+        let (manager, event) = (item.manager, item.event);
+        let Some(name) = names.get(&item.employee) else {
+            // A name that cannot be decrypted will not decrypt next time either: the claim stays.
+            tracing::warn!(person_id = %item.employee, "forgot-stop notice skipped: name unreadable");
+            continue;
+        };
+        let pool = ctx.pool.clone();
+        let release = async move { release_event(&pool, FORGOT_KIND, manager, event).await };
+        let notice = forgot_stop_notice(name, &signals::clock(item.since, tz), event);
         deliveries.add(sender, manager, notice, release);
     }
     Ok(deliveries.finish().await)
@@ -905,5 +1090,350 @@ mod tests {
         assert_eq!(event_claims(&pool, mailed).await, 1);
         assert_eq!(transport.endpoints().len(), 1);
         assert_eq!(run_stop_notices(&e, &sender, at(15, 32)).await.unwrap(), 0);
+    }
+
+    /// An employee of `a` who started at 07:00 UTC today (08:00 local) and has not stopped: their
+    /// own notice is due at 15:30 UTC, the managers' at 16:00 UTC.
+    async fn open_day(pool: &PgPool, f: &Fixture, a: Uuid) -> Uuid {
+        set_margin(pool, 0).await;
+        let jan = employee(pool, f, a, "Jan Peeters").await;
+        tap(pool, jan, "start", at(7, 0), a).await;
+        jan
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_open_day_of_somebody_who_cannot_get_notices_counts_from_when_it_was_due(
+        pool: PgPool,
+    ) {
+        let f = fixture();
+        let (a, b) = (
+            mk_site(&pool, &f, "School A").await,
+            mk_site(&pool, &f, "School B").await,
+        );
+        let manager_a = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let manager_b = staff(&pool, &f, "Tom Claes", Role::Manager, Some(b)).await;
+        let hr = staff(&pool, &f, "Eva Maes", Role::Hr, None).await;
+        open_day(&pool, &f, a).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+
+        // The employee's own notice is due at 15:30; 29 minutes later it is too early.
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(15, 59))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(transport.endpoints().is_empty());
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 0))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints(), vec![endpoint_of(manager_a)]);
+        let payload = &payloads(&transport)[0];
+        assert!(payload.contains("Nog niet gestopt"));
+        assert!(payload.contains("Jan Peeters is om 08:00 gestart en nog niet gestopt."));
+        assert!(payload.contains("/beheer"));
+
+        // Claimed once: later runs say nothing more, and nobody else was told.
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 1))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(17, 0))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(transport.endpoints().len(), 1);
+        assert_eq!(event_claims(&pool, manager_a).await, 1);
+        assert_eq!(event_claims(&pool, manager_b).await, 0);
+        assert_eq!(event_claims(&pool, hr).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn someone_who_stopped_is_not_told_about(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let jan = open_day(&pool, &f, a).await;
+        tap(&pool, jan, "stop", at(15, 45), a).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(
+            run_forgot_stop_notices(&env(&pool, &f), &sender, at(16, 30))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(transport.endpoints().is_empty());
+        assert_eq!(event_claims(&pool, manager).await, 0);
+    }
+
+    /// The employee's own notice of today went out at `sent`.
+    async fn nudged(pool: &PgPool, person_id: Uuid, sent: DateTime<Utc>) {
+        sqlx::query(
+            "INSERT INTO push_notice_sent (person_id, kind, day, sent_at) \
+             VALUES ($1, $2, '2026-03-10', $3)",
+        )
+        .bind(person_id)
+        .bind(forgot_stop::KIND)
+        .bind(sent)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Gives `id` a push subscription, so the employee's own notice can reach them.
+    async fn reachable(pool: &PgPool, f: &Fixture, id: Uuid) {
+        channel::subscribe(&env(pool, f), id, &endpoint_of(id), POINT, AUTH)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_open_day_counts_from_the_employees_own_notice_when_they_can_get_one(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let jan = open_day(&pool, &f, a).await;
+        reachable(&pool, &f, jan).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+
+        // Jan was never nudged: the managers wait, however late it is.
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 30))
+                .await
+                .unwrap(),
+            0
+        );
+        // His own notice went out at 15:40: 29 minutes later nothing, after 30 the managers.
+        nudged(&pool, jan, at(15, 40)).await;
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 9))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 10))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints(), vec![endpoint_of(manager)]);
+        assert!(payloads(&transport)[0].contains("Jan Peeters is om 08:00 gestart"));
+        assert_eq!(event_claims(&pool, manager).await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_restart_after_the_own_notice_is_not_reported_to_the_managers(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let jan = open_day(&pool, &f, a).await;
+        reachable(&pool, &f, jan).await;
+        // The own notice of the first stretch (07:00 to 15:50) went out at 15:35 and was never
+        // claimed again; Jan is back from 19:00 (20:00 local) for an evening, past the limit at once.
+        nudged(&pool, jan, at(15, 35)).await;
+        tap(&pool, jan, "stop", at(15, 50), a).await;
+        tap(&pool, jan, "start", at(19, 0), a).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let e = env(&pool, &f);
+        for moment in [at(19, 30), at(19, 31), at(21, 0)] {
+            assert_eq!(
+                run_forgot_stop_notices(&e, &sender, moment).await.unwrap(),
+                0
+            );
+        }
+        assert!(transport.endpoints().is_empty());
+        assert_eq!(event_claims(&pool, manager).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_start_added_by_a_correction_is_told_about_too(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        set_margin(&pool, 0).await;
+        // Jan cannot get notices himself and has no event of his own today, only an added start.
+        let jan = employee(&pool, &f, a, "Jan Peeters").await;
+        correction::append(
+            &pool,
+            &f.keys,
+            &correction::NewCorrection {
+                person_id: jan,
+                target: correction::Target::None,
+                kind: domain::EventKind::Start,
+                corrected_ts: at(7, 0),
+                voids_event: false,
+                reason: "Vergeten te starten".into(),
+                created_by: manager,
+            },
+        )
+        .await
+        .unwrap();
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(
+            run_forgot_stop_notices(&env(&pool, &f), &sender, at(16, 0))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints(), vec![endpoint_of(manager)]);
+        assert!(payloads(&transport)[0].contains("Jan Peeters is om 08:00 gestart"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_is_never_told_about_their_own_open_day(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        set_margin(&pool, 0).await;
+        let first = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        let second = staff(&pool, &f, "Tom Claes", Role::Manager, Some(a)).await;
+        // The first manager also works at the school, with a contract and a day that is open.
+        role::assign(&pool, first, Role::Employee, Some(a), None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00' WHERE id = $1")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, first, &[480, 480, 480, 480, 480, 0, 0])
+            .await
+            .unwrap();
+        drop(conn);
+        tap(&pool, first, "start", at(7, 0), a).await;
+        // The first manager is nudged themselves, so their day qualifies at 16:10.
+        nudged(&pool, first, at(15, 40)).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(
+            run_forgot_stop_notices(&env(&pool, &f), &sender, at(16, 10))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints(), vec![endpoint_of(second)]);
+        assert_eq!(event_claims(&pool, second).await, 1);
+        assert_eq!(event_claims(&pool, first).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_of_another_school_hears_nothing(pool: PgPool) {
+        let f = fixture();
+        let (a, b) = (
+            mk_site(&pool, &f, "School A").await,
+            mk_site(&pool, &f, "School B").await,
+        );
+        let manager_b = staff(&pool, &f, "Tom Claes", Role::Manager, Some(b)).await;
+        open_day(&pool, &f, a).await;
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(
+            run_forgot_stop_notices(&env(&pool, &f), &sender, at(16, 30))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(transport.endpoints().is_empty());
+        assert_eq!(event_claims(&pool, manager_b).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_without_a_subscription_is_told_by_mail_about_an_open_day(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let mailed = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        sqlx::query("DELETE FROM push_subscription WHERE person_id = $1")
+            .bind(mailed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        give_address(&pool, &f.keys, mailed, "sofie@example.org").await;
+        open_day(&pool, &f, a).await;
+        let mailer = RecordingMailer::new(Ok(()));
+        let (sender, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        let sender = sender.with_mail(mail_channel(&mailer));
+        let e = env(&pool, &f);
+
+        // Channel off: nobody can be reached.
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 0))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(mailer.recipients().is_empty());
+        assert_eq!(event_claims(&pool, mailed).await, 0);
+
+        // Channel on: one mail, and not a second one.
+        switch_on(&pool, &f.keys).await;
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 1))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(mailer.recipients(), vec!["sofie@example.org".to_string()]);
+        let mail = mailer.sent.lock().unwrap()[0].clone();
+        assert_eq!(mail.subject, "Nog niet gestopt");
+        assert!(
+            mail.body
+                .contains("Jan Peeters is om 08:00 gestart en nog niet gestopt.")
+        );
+        assert!(mail.body.contains("https://tijd.example.org/beheer"));
+        assert!(transport.endpoints().is_empty());
+        assert_eq!(
+            run_forgot_stop_notices(&e, &sender, at(16, 2))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(event_claims(&pool, mailed).await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_delivery_of_the_open_day_notice_gives_the_claim_back(pool: PgPool) {
+        let f = fixture();
+        let a = mk_site(&pool, &f, "School A").await;
+        let manager = staff(&pool, &f, "Sofie Vermeulen", Role::Manager, Some(a)).await;
+        open_day(&pool, &f, a).await;
+        let e = env(&pool, &f);
+        let (failing, _) = recording_sender(&pool, &f, Outcome::Failed);
+        assert_eq!(
+            run_forgot_stop_notices(&e, &failing, at(16, 0))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(event_claims(&pool, manager).await, 0);
+        let (working, transport) = recording_sender(&pool, &f, Outcome::Delivered);
+        assert_eq!(
+            run_forgot_stop_notices(&e, &working, at(16, 1))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(transport.endpoints().len(), 1);
+        assert_eq!(event_claims(&pool, manager).await, 1);
+    }
+
+    #[test]
+    fn the_forgot_stop_notice_is_dutch_and_names_the_start() {
+        let event = Uuid::nil();
+        let n = forgot_stop_notice("Jan Peeters", "07:42", event);
+        assert_eq!(n.title, "Nog niet gestopt");
+        assert_eq!(
+            n.body,
+            "Jan Peeters is om 07:42 gestart en nog niet gestopt."
+        );
+        assert_eq!(n.url, "/beheer");
+        assert_eq!(n.tag, format!("forgot-stop-manager-{event}"));
     }
 }

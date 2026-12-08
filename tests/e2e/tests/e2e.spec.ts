@@ -1479,7 +1479,7 @@ test('7p. staff see the notifications card in Mijn toestellen, but an admin with
   await mp.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
   await expect(mp.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
   const intro = mp.getByText(
-    'Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een opvolgingsperiode afloopt.',
+    'Krijg een melding als iemand van je vestiging vroeger of later stopt of vergeet te stoppen, en wanneer een opvolgingsperiode afloopt.',
   );
   const blocked = mp.getByText(/^Je browser blokkeert meldingen\./);
   // Headless Chromium reports notifications as denied; a browser that can still ask offers the button.

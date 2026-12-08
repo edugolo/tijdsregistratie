@@ -4,7 +4,9 @@
 //! encrypted, bound to their row. `endpoint_hash`, an HMAC with the blind index key, finds the row
 //! of a browser that subscribes again without storing the endpoint. Nothing here logs an endpoint.
 
-use chrono::{Duration, NaiveDate};
+use std::collections::HashMap;
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use crypto::{Aad, BlindIndexKey, DataKeys, Encrypted};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgExecutor, PgPool};
@@ -394,6 +396,26 @@ pub async fn claim_notice<'e>(
     Ok(done.rows_affected() == 1)
 }
 
+/// When the notice `kind` of `day` was claimed (sent) for each of `person_ids`; people without
+/// one are absent.
+pub async fn notice_sent_at<'e>(
+    db: impl PgExecutor<'e>,
+    person_ids: &[Uuid],
+    kind: &str,
+    day: NaiveDate,
+) -> Result<HashMap<Uuid, DateTime<Utc>>> {
+    let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT person_id, sent_at FROM push_notice_sent \
+         WHERE person_id = ANY($1) AND kind = $2 AND day = $3",
+    )
+    .bind(person_ids)
+    .bind(kind)
+    .bind(day)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Gives a claim back, so the next run tries again: nothing could be delivered.
 pub async fn release_notice<'e>(
     db: impl PgExecutor<'e>,
@@ -741,6 +763,27 @@ mod tests {
             claim_notice(&pool, p, "forgot-stop", day.succ_opt().unwrap())
                 .await
                 .unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_moment_a_notice_was_claimed_is_known_per_person_and_day(pool: PgPool) {
+        let f = fixture();
+        let p = person_id(&pool, &f, "Jan").await;
+        let q = person_id(&pool, &f, "Els").await;
+        let day = Utc::now().date_naive();
+        assert!(claim_notice(&pool, p, "forgot-stop", day).await.unwrap());
+        assert!(claim_notice(&pool, q, "other", day).await.unwrap());
+        let found = notice_sent_at(&pool, &[p, q], "forgot-stop", day)
+            .await
+            .unwrap();
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), vec![p]);
+        let other_day = day.succ_opt().unwrap();
+        assert!(
+            notice_sent_at(&pool, &[p, q], "forgot-stop", other_day)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 
