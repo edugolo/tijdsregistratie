@@ -2605,9 +2605,10 @@ mod tests {
     }
 
     async fn rows_of(pool: &PgPool, table: &str, person_id: Uuid) -> i64 {
-        sqlx::query_scalar(&format!(
+        // Test-only: `table` is always a literal from the test itself.
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE person_id = $1"
-        ))
+        )))
         .bind(person_id)
         .fetch_one(pool)
         .await

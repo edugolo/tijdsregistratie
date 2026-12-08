@@ -500,14 +500,14 @@ pub enum DeleteOutcome {
 
 /// Tables with rows that only exist because the person was set up: they go with the person.
 /// Everything else that refers to a person is history, and the database refuses the delete.
-const SETUP_TABLES: [&str; 7] = [
-    "role_assignment",
-    "enrollment_token",
-    "passkey",
-    "push_subscription",
-    "push_notice_sent",
-    "work_schedule",
-    "email_verification",
+const SETUP_DELETES: [&str; 7] = [
+    "DELETE FROM role_assignment WHERE person_id = $1",
+    "DELETE FROM enrollment_token WHERE person_id = $1",
+    "DELETE FROM passkey WHERE person_id = $1",
+    "DELETE FROM push_subscription WHERE person_id = $1",
+    "DELETE FROM push_notice_sent WHERE person_id = $1",
+    "DELETE FROM work_schedule WHERE person_id = $1",
+    "DELETE FROM email_verification WHERE person_id = $1",
 ];
 
 /// Deletes a person that has no history, with their setup rows (roles and site links,
@@ -515,11 +515,8 @@ const SETUP_TABLES: [&str; 7] = [
 /// foreign keys are the guard: any other row that refers to the person makes the delete fail and
 /// the answer is [`DeleteOutcome::HasHistory`]. The transaction is then aborted: roll back.
 pub async fn delete_without_history(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
-    for table in SETUP_TABLES {
-        let deleted = sqlx::query(&format!("DELETE FROM {table} WHERE person_id = $1"))
-            .bind(id)
-            .execute(&mut *conn)
-            .await;
+    for statement in SETUP_DELETES {
+        let deleted = sqlx::query(statement).bind(id).execute(&mut *conn).await;
         match deleted {
             Ok(_) => {}
             Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
