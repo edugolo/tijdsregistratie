@@ -101,12 +101,17 @@ pub fn validation_range(
     (from <= to).then_some((from, to))
 }
 
-/// Contract input: `7:18`, `07:30`, `24:00` or whole hours (`7`). At most 24 hours.
+/// Contract input: `7:18`, `07:30`, `24:00`, whole hours (`7`), or three or four digits without a
+/// colon read as hours and minutes (`0830` is `8:30`). At most 24 hours.
 pub fn parse_hhmm(text: &str) -> Option<u32> {
     let text = text.trim();
     let (hours, minutes) = match text.split_once(':') {
         Some((h, m)) if m.len() == 2 => (h, m.parse::<u32>().ok()?),
         Some(_) => return None,
+        None if (3..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()) => {
+            let (h, m) = text.split_at(text.len() - 2);
+            (h, m.parse::<u32>().ok()?)
+        }
         None => (text, 0),
     };
     if hours.is_empty() || !hours.bytes().all(|b| b.is_ascii_digit()) || minutes >= 60 {
@@ -114,6 +119,12 @@ pub fn parse_hhmm(text: &str) -> Option<u32> {
     }
     let total = hours.parse::<u32>().ok()?.checked_mul(60)? + minutes;
     (total <= MAX_CONTRACT_MINUTES).then_some(total)
+}
+
+/// The typed text in the form of [`format_hhmm`] once it can be read (`0830` becomes `8:30`);
+/// otherwise unchanged, so the error can point at what was typed.
+pub fn tidy_hhmm(text: &str) -> String {
+    parse_hhmm(text).map_or_else(|| text.to_string(), format_hhmm)
 }
 
 /// `7:18`, the form of [`parse_hhmm`].
@@ -374,6 +385,23 @@ mod tests {
         assert_eq!(format_hhmm(438), "7:18");
         assert_eq!(format_hhmm(0), "0:00");
         assert_eq!(parse_hhmm(&format_hhmm(1440)), Some(1440));
+    }
+
+    #[test]
+    fn three_or_four_digits_without_a_colon_are_hours_and_minutes() {
+        assert_eq!(parse_hhmm("0830"), Some(510));
+        assert_eq!(parse_hhmm("736"), Some(456));
+        assert_eq!(parse_hhmm("2400"), Some(1440));
+        assert_eq!(parse_hhmm("0760"), None);
+        assert_eq!(parse_hhmm("2401"), None);
+        // One or two digits stay whole hours.
+        assert_eq!(parse_hhmm("12"), Some(720));
+        assert_eq!(parse_hhmm("07"), Some(420));
+        assert_eq!(tidy_hhmm("0830"), "8:30");
+        assert_eq!(tidy_hhmm(" 7 "), "7:00");
+        // What cannot be read stays as typed, so the error can point at it.
+        assert_eq!(tidy_hhmm("7,5"), "7,5");
+        assert_eq!(tidy_hhmm(""), "");
     }
 
     #[test]

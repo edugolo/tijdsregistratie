@@ -23,6 +23,8 @@ All notable changes to this project are documented in this file. The format is b
 ### Changed
 
 - Removing the link of a person with a school now asks for confirmation first, naming the school.
+- Contract hours accept digits only: `0830` or `736` are read as 8:30 and 7:36, and the field
+  shows them that way once it is left.
 - The start/stop screen now shows what is happening after a tap ("Locatie zoeken…", then
   "Registreren…") instead of only a spinner.
 - The employee screen fetches the day again when the app comes back to the foreground and every
