@@ -279,10 +279,46 @@ pub fn refusal_needs_message(requested: EventKind, next_now: EventKind) -> bool 
     requested == next_now
 }
 
+/// Where a registration is while the big button is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockStep {
+    /// Waiting for the position fix.
+    Locating,
+    /// The server call runs.
+    Sending,
+}
+
+/// The progress line under the big button while it is busy.
+pub fn progress_text(step: ClockStep) -> String {
+    match step {
+        ClockStep::Locating => fl!(LANGUAGE_LOADER, "clock-locating"),
+        ClockStep::Sending => fl!(LANGUAGE_LOADER, "clock-sending"),
+    }
+}
+
+/// Whether the own day may be fetched again in the background: it is loaded already (the first
+/// load has its own path) and no registration is under way, whose answer would be overwritten.
+pub fn day_refresh_due(day_loaded: bool, registering: bool) -> bool {
+    day_loaded && !registering
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn each_step_says_what_is_happening() {
+        assert_eq!(progress_text(ClockStep::Locating), "Locatie zoeken\u{2026}");
+        assert_eq!(progress_text(ClockStep::Sending), "Registreren\u{2026}");
+    }
+
+    #[test]
+    fn the_day_refreshes_only_when_loaded_and_not_registering() {
+        assert!(day_refresh_due(true, false));
+        assert!(!day_refresh_due(true, true));
+        assert!(!day_refresh_due(false, false));
+    }
 
     fn server_error(code: u16, message: &str) -> ServerFnError {
         ServerFnError::ServerError {

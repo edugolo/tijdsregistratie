@@ -141,6 +141,9 @@ pub fn Home(
     #[props(default)] notice: Option<String>,
     #[props(default)] failed: bool,
     busy: bool,
+    /// What the registration is doing while `busy`; takes the place of the hint under the button.
+    #[props(default)]
+    progress: Option<String>,
     #[props(default)] install_hint: Option<InstallHint>,
     #[props(default)] on_install: EventHandler<()>,
     #[props(default)] on_install_later: EventHandler<()>,
@@ -158,7 +161,9 @@ pub fn Home(
                 StatusChip { tone: Tone::Ok, icon: "map-pin", label: site_name }
             }
             MainActionButton { kind: ActionKind::Start, busy, onclick: move |_| on_start.call(()) }
-            if !view_only {
+            if let Some(progress) = progress {
+                p { class: "text-sub", role: "status", {progress} }
+            } else if !view_only {
                 p { class: "text-sub", {fl!(LANGUAGE_LOADER, "home-start-hint")} }
             }
             Feedback { notice, failed, on_retry: on_start }
@@ -188,6 +193,9 @@ pub fn Working(
     #[props(default)] notice: Option<String>,
     #[props(default)] failed: bool,
     busy: bool,
+    /// What the registration is doing while `busy`; takes the place of the hint under the button.
+    #[props(default)]
+    progress: Option<String>,
     on_stop: EventHandler<()>,
 ) -> Element {
     let view_only = use_view_only();
@@ -205,7 +213,9 @@ pub fn Working(
                 b { class: "text-strong", {format_duration(elapsed_minutes)} }
             }
             MainActionButton { kind: ActionKind::Stop, busy, onclick: move |_| on_stop.call(()) }
-            if !view_only {
+            if let Some(progress) = progress {
+                p { class: "text-sub", role: "status", {progress} }
+            } else if !view_only {
                 p { class: "text-sub", {fl!(LANGUAGE_LOADER, "working-stop-hint")} }
             }
             Feedback { notice, failed, on_retry: on_stop }

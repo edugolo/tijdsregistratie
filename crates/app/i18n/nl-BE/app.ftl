@@ -301,6 +301,8 @@ setup-err-admin-name = Vul je naam in (maximaal 100 tekens).
 setup-err-code = Vul de installatiecode in.
 
 # Clock, passkey and generic error codes (stable codes from the server)
+clock-locating = Locatie zoeken…
+clock-sending = Registreren…
 clock-blocked = Je bent niet op de vestiging. Starten kan alleen op de vestiging.
 clock-no-location = We weten niet waar je bent. Starten kan alleen op de vestiging.
 clock-uncertain = Je locatie is niet nauwkeurig genoeg. Probeer opnieuw buiten.

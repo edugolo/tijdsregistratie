@@ -12,6 +12,9 @@ use super::timing::sleep_ms;
 /// Fast pages never show a skeleton.
 pub const SKELETON_DELAY_MS: i32 = 300;
 
+/// How often a staff page that follows the day fetches again while it is on screen.
+pub const REFRESH_MS: u32 = 60_000;
+
 /// The latest successful result of a server call. A refresh keeps the previous value until the
 /// new one arrives. Made by [`use_loaded`], which sends a signed-out person to sign-in, or by
 /// [`use_loaded_quiet`], which never navigates.
