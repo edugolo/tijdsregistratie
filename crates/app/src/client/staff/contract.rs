@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
-use super::hours_fmt::{format_hhmm, parse_hhmm};
+use super::hours_fmt::{format_hhmm, parse_hhmm, tidy_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
 use super::unsaved::{text_changed, texts_changed, use_unsaved};
@@ -274,6 +274,11 @@ fn ContractForm(
                             aria_invalid: week_problem() && parse_hhmm(&texts.read()[index]).is_none() && !texts.read()[index].trim().is_empty(),
                             value: "{texts.read()[index]}",
                             oninput: move |e| texts.write()[index] = e.value(),
+                            // `0830` reads as `8:30` once the field is left.
+                            onblur: move |_| {
+                                let tidy = tidy_hhmm(&texts.read()[index]);
+                                texts.write()[index] = tidy;
+                            },
                         }
                     }
                 }

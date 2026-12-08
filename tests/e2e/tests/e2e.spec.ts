@@ -787,7 +787,10 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await panel.locator('#contract-day-1').fill('x');
   await panel.getByRole('button', { name: 'Contract opslaan' }).click();
   await expect(panel.getByText('Gebruik uren en minuten, bijvoorbeeld 7:36.')).toBeVisible();
-  await panel.locator('#contract-day-1').fill('7:36');
+  // Digits only are hours and minutes: 0736 becomes 7:36 when the field is left.
+  await panel.locator('#contract-day-1').fill('0736');
+  await panel.locator('#contract-day-1').blur();
+  await expect(panel.locator('#contract-day-1')).toHaveValue('7:36');
   await panel.getByRole('button', { name: 'Contract opslaan' }).click();
   await expect(panel.getByText('Opgeslagen')).toBeVisible();
 
