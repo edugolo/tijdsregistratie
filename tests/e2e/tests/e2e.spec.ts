@@ -764,7 +764,8 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
   await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
-  await expect(bar.getByText('1 dag niet op de vestiging')).toBeVisible();
+  // Jonas started outside the zone (4) and Mila with a too inaccurate location (5b).
+  await expect(bar.getByText('2 dagen niet op de vestiging')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
   await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
   await expect(card('Amira Test').getByText('Gevalideerd', { exact: true })).toBeVisible();
