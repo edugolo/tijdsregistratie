@@ -1916,7 +1916,10 @@ async fn openapi_lists_hours_periods_exports_and_the_people_upsert(pool: PgPool)
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(params, ["profile", "from", "to", "site", "basis"]);
+    assert_eq!(
+        params,
+        ["profile", "from", "to", "site", "basis", "steering_groups"]
+    );
     let put = &spec["paths"]["/api/v1/people/{external_id}"]["put"];
     assert!(put["requestBody"].is_object());
     assert!(put["responses"]["201"].is_object() && put["responses"]["200"].is_object());
