@@ -3,9 +3,7 @@
 import { expect, test } from '@playwright/test';
 import * as fs from 'node:fs';
 import { Device, SCREENS, newDevice, shot } from '../harness/device';
-import { MISSING_FILE,
-  capture,
-} from '../harness/screens';
+import { MISSING_FILE, capture } from '../harness/screens';
 
 test.describe.configure({ mode: 'default' });
 test.skip(!SCREENS, 'screens run only (SCREENS=1)');

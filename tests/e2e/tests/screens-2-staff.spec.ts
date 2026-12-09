@@ -39,6 +39,15 @@ let hr: Device;
 const others: Device[] = [];
 const ids: Record<string, string> = {};
 
+// A click or navigation that hangs must fail inside its capture(), before the test times out:
+// a timed-out test restarts the worker, which loses every signed-in device below.
+test.use({ actionTimeout: 15_000, navigationTimeout: 20_000 });
+test.beforeEach(async ({ browser }, info) => {
+  test.setTimeout(240_000);
+  // After a restart anyway, sign the administrator in again so later states still get their shots.
+  if (!adm && !info.title.startsWith('s')) adm = await adminDevice(browser);
+});
+
 test.afterAll(async () => {
   for (const d of [adm, mgr, grp, hr, ...others]) await d?.context.close().catch(() => undefined);
 });
@@ -341,7 +350,7 @@ test('02c. an enrollment code that has expired', async ({ browser }) => {
     // The list may still be filling up when the row is clicked: click until the panel is Nele's.
     await expect(async () => {
       await row(page, NELE).getByRole('button').click();
-      await expect(panelOf(page).getByText(NELE)).toBeVisible({ timeout: 2000 });
+      await expect(panelOf(page).getByText(NELE).first()).toBeVisible({ timeout: 2000 });
     }).toPass({ timeout: PAGE_TIMEOUT });
     await page.getByRole('button', { name: 'Toestel koppelen' }).click();
     await stepUp(page, QR(page));
