@@ -317,6 +317,31 @@ test('5. location denied: start is kept, "we weten niet waar je bent"', async ({
   expect(await countEvents()).toBe(before + 1);
 });
 
+test('5b. coarse location: start is kept and the employee is told how to get an exact one', async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  // About 3 km accuracy, as an iPhone with "Exacte locatie" off reports. The app waits up to
+  // 10 s for a better reading before it sends this one.
+  const coarse = { ...AT_SCHOOL, accuracy: 3000 };
+  const mila = await enrollEmployee(browser, 'Mila Test', coarse);
+  early.push(mila);
+  const before = await countEvents();
+  await mila.page.getByRole('button', { name: 'Start je dag' }).click();
+  await expect(mila.page.getByRole('heading', { name: 'We weten niet waar je bent' })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(mila.page.getByText('Je locatie is maar tot op 3,0 km nauwkeurig.')).toBeVisible();
+  // Headless Chromium is not an iPhone: the text for other phones.
+  await expect(
+    mila.page.getByText(
+      'Geef je browser toegang tot je exacte locatie (niet ‘bij benadering’) in de instellingen van je toestel.',
+    ),
+  ).toBeVisible();
+  await shot(mila.page, '54-employee-coarse-location');
+  expect(await countEvents()).toBe(before + 1);
+});
+
 test('6. login with the passkey after the session is gone', async () => {
   const { page, context } = fatima;
   await context.clearCookies();
@@ -739,7 +764,8 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
   await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
-  await expect(bar.getByText('1 dag niet op de vestiging')).toBeVisible();
+  // Jonas started outside the zone (4) and Mila with a too inaccurate location (5b).
+  await expect(bar.getByText('2 dagen niet op de vestiging')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
   await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
   await expect(card('Amira Test').getByText('Gevalideerd', { exact: true })).toBeVisible();

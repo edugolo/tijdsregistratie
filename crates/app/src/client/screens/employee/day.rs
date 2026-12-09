@@ -310,6 +310,10 @@ pub fn OutOfZone(
     person_name: String,
     saved_time: String,
     #[props(default)] no_location: bool,
+    /// For a reading that was too coarse: what its accuracy was, and how to get a precise one.
+    #[props(default)]
+    inaccurate: Option<String>,
+    #[props(default)] howto: Option<String>,
     #[props(default)] stopped: bool,
     #[props(default)] deviation: Option<StopDeviation>,
     #[props(default)] note: NoteState,
@@ -335,6 +339,12 @@ pub fn OutOfZone(
             div { class: "icon-tile warn", Icon { name: "alert-triangle", size: 36 } }
             h1 { {title} }
             p { class: "text-sub", {saved} }
+            if let Some(inaccurate) = inaccurate {
+                p { class: "text-sub", {inaccurate} }
+            }
+            if let Some(howto) = howto {
+                p { class: "text-sub", {howto} }
+            }
             if let Some(deviation) = deviation {
                 p { class: "text-sub", {deviation_line(deviation)} }
             }

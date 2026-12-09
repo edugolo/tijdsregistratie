@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::env::PasskeyError;
 use crate::api::auth::Me;
-use crate::client::i18n::{LANGUAGE_LOADER, format_time};
+use crate::client::i18n::{LANGUAGE_LOADER, format_distance, format_time};
 use i18n_embed_fl::fl;
 
 /// The enrollment code in a URL fragment (`#<code>`); `None` when there is none. The code lives
@@ -37,16 +37,48 @@ pub fn local_text(at: DateTime<Utc>) -> String {
 pub enum ZoneNotice {
     OutOfZone,
     NoLocation,
+    /// A reading came, but too coarse to tell where the person is.
+    Inaccurate {
+        /// The accuracy radius of the reading that was sent, in whole metres.
+        accuracy_m: u32,
+    },
 }
 
-/// `None` when the person was in the zone. A reading that is too inaccurate counts as "we do not
-/// know where you are".
-pub fn zone_notice(status: ZoneStatus) -> Option<ZoneNotice> {
+/// `None` when the person was in the zone. `accuracy_m` is the accuracy of the reading the app
+/// sent: a coarse reading says so (with the how-to), no reading at all is "we do not know where
+/// you are".
+pub fn zone_notice(status: ZoneStatus, accuracy_m: Option<f64>) -> Option<ZoneNotice> {
     match status {
         ZoneStatus::InZone => None,
         ZoneStatus::OutOfZone => Some(ZoneNotice::OutOfZone),
-        ZoneStatus::Uncertain | ZoneStatus::NoLocation => Some(ZoneNotice::NoLocation),
+        ZoneStatus::Uncertain => Some(match accuracy_m {
+            // The cast saturates: a negative or NaN accuracy becomes 0.
+            Some(accuracy) => ZoneNotice::Inaccurate {
+                accuracy_m: accuracy.round() as u32,
+            },
+            None => ZoneNotice::NoLocation,
+        }),
+        ZoneStatus::NoLocation => Some(ZoneNotice::NoLocation),
     }
+}
+
+/// How to get a precise reading: on an iPhone through the Safari-websites setting, elsewhere in
+/// the device settings.
+pub fn locate_howto(ios: bool) -> String {
+    if ios {
+        fl!(LANGUAGE_LOADER, "locate-howto-ios")
+    } else {
+        fl!(LANGUAGE_LOADER, "locate-howto")
+    }
+}
+
+/// "Je locatie is maar tot op 3,0 km nauwkeurig."
+pub fn inaccurate_text(accuracy_m: u32) -> String {
+    fl!(
+        LANGUAGE_LOADER,
+        "zone-inaccurate",
+        accuracy = format_distance(accuracy_m)
+    )
 }
 
 /// Where to go after signing in or enrolling.
@@ -166,6 +198,16 @@ pub fn server_message(code: &str) -> String {
     }
 }
 
+/// [`server_message`] for a refused tap: a location that is too coarse comes with the how-to for
+/// this device.
+pub fn refusal_message(code: &str, ios: bool) -> String {
+    if code == "clock-uncertain" && ios {
+        fl!(LANGUAGE_LOADER, "clock-uncertain-ios")
+    } else {
+        server_message(code)
+    }
+}
+
 /// Text for a failed server call: the translated code it carries, or the generic text when the
 /// call never reached the server's error handling.
 pub fn server_error_message(error: &ServerFnError) -> String {
@@ -249,10 +291,11 @@ pub enum Aftermath {
 pub fn after_accepted(
     kind: EventKind,
     zone: ZoneStatus,
+    accuracy_m: Option<f64>,
     deviation: Option<StopDeviation>,
     at: DateTime<Utc>,
 ) -> Aftermath {
-    let notice = zone_notice(zone);
+    let notice = zone_notice(zone, accuracy_m);
     if notice.is_none() && deviation.is_none() {
         return after_zone_ok(kind, at);
     }
@@ -364,18 +407,64 @@ mod tests {
 
     #[test]
     fn zone_notice_picks_the_message() {
-        assert_eq!(zone_notice(ZoneStatus::InZone), None);
+        assert_eq!(zone_notice(ZoneStatus::InZone, Some(10.0)), None);
         assert_eq!(
-            zone_notice(ZoneStatus::OutOfZone),
+            zone_notice(ZoneStatus::OutOfZone, Some(10.0)),
             Some(ZoneNotice::OutOfZone)
         );
         assert_eq!(
-            zone_notice(ZoneStatus::NoLocation),
+            zone_notice(ZoneStatus::NoLocation, None),
             Some(ZoneNotice::NoLocation)
         );
         assert_eq!(
-            zone_notice(ZoneStatus::Uncertain),
+            zone_notice(ZoneStatus::Uncertain, None),
             Some(ZoneNotice::NoLocation)
+        );
+    }
+
+    #[test]
+    fn a_coarse_reading_gets_its_own_notice_with_the_accuracy() {
+        assert_eq!(
+            zone_notice(ZoneStatus::Uncertain, Some(3000.0)),
+            Some(ZoneNotice::Inaccurate { accuracy_m: 3000 })
+        );
+        assert_eq!(
+            zone_notice(ZoneStatus::Uncertain, Some(449.6)),
+            Some(ZoneNotice::Inaccurate { accuracy_m: 450 })
+        );
+    }
+
+    #[test]
+    fn the_inaccurate_text_names_the_accuracy() {
+        assert_eq!(
+            inaccurate_text(3000),
+            "Je locatie is maar tot op 3,0 km nauwkeurig."
+        );
+        assert_eq!(
+            inaccurate_text(450),
+            "Je locatie is maar tot op 450 m nauwkeurig."
+        );
+    }
+
+    #[test]
+    fn the_howto_depends_on_the_platform() {
+        assert!(locate_howto(true).starts_with("Zet ‘Exacte locatie’ aan"));
+        assert!(locate_howto(false).starts_with("Geef je browser toegang"));
+    }
+
+    #[test]
+    fn a_refused_coarse_location_gets_the_guidance_of_the_device() {
+        assert_eq!(
+            refusal_message("clock-uncertain", true),
+            "Je locatie is niet nauwkeurig genoeg. Zet ‘Exacte locatie’ aan: Instellingen > Privacy en beveiliging > Locatievoorzieningen > Safari-websites."
+        );
+        assert_eq!(
+            refusal_message("clock-uncertain", false),
+            server_message("clock-uncertain")
+        );
+        assert_eq!(
+            refusal_message("clock-blocked", true),
+            server_message("clock-blocked")
         );
     }
 
@@ -529,7 +618,7 @@ mod tests {
         );
         assert_eq!(
             server_message("clock-uncertain"),
-            "Je locatie is niet nauwkeurig genoeg. Probeer opnieuw buiten."
+            "Je locatie is niet nauwkeurig genoeg. Geef je browser toegang tot je exacte locatie (niet ‘bij benadering’) in de instellingen van je toestel."
         );
         assert_eq!(server_message("clock-already-started"), "Je dag loopt al.");
         assert_eq!(
@@ -558,7 +647,7 @@ mod tests {
     #[test]
     fn accepted_in_zone_start_returns_home() {
         assert_eq!(
-            after_accepted(EventKind::Start, ZoneStatus::InZone, None, at(7, 42)),
+            after_accepted(EventKind::Start, ZoneStatus::InZone, None, None, at(7, 42)),
             Aftermath::Ready
         );
     }
@@ -566,7 +655,7 @@ mod tests {
     #[test]
     fn accepted_in_zone_stop_shows_summary() {
         assert_eq!(
-            after_accepted(EventKind::Stop, ZoneStatus::InZone, None, at(15, 30)),
+            after_accepted(EventKind::Stop, ZoneStatus::InZone, None, None, at(15, 30)),
             Aftermath::Summary {
                 stopped: at(15, 30)
             }
@@ -576,7 +665,13 @@ mod tests {
     #[test]
     fn out_of_zone_shows_warning_first() {
         assert_eq!(
-            after_accepted(EventKind::Start, ZoneStatus::OutOfZone, None, at(7, 42)),
+            after_accepted(
+                EventKind::Start,
+                ZoneStatus::OutOfZone,
+                Some(10.0),
+                None,
+                at(7, 42)
+            ),
             Aftermath::Zone {
                 notice: Some(ZoneNotice::OutOfZone),
                 deviation: None,
@@ -599,6 +694,7 @@ mod tests {
             after_accepted(
                 EventKind::Stop,
                 ZoneStatus::InZone,
+                None,
                 Some(StopDeviation::Early(25)),
                 at(15, 5)
             ),
@@ -617,6 +713,7 @@ mod tests {
             after_accepted(
                 EventKind::Stop,
                 ZoneStatus::OutOfZone,
+                None,
                 Some(StopDeviation::Late(40)),
                 at(17, 0)
             ),
