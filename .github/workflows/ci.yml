@@ -3,12 +3,18 @@
 # gates: database tests and the browser tests. A push to main runs no CI of its own: the release
 # workflow calls these gates once, and only when the merged code was not already tested in its pull
 # request (the same code is never tested twice).
+#
+# The screens run is manual (workflow_dispatch: "Run workflow" on the CI workflow): it runs only the
+# browser tests, with SCREENS=1, and captures every screen and state of the app (also dark and at
+# phone width) as the `screens` artifact for the design file. It is slow, so it never runs on a
+# pull request or a push.
 name: CI
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -80,7 +86,7 @@ jobs:
 
   gates:
     name: fmt, clippy, tests
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -119,7 +125,8 @@ jobs:
     name: browser tests
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    # The manual screens run photographs every state in light, dark and at 390px: it takes longer.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 150 || 75 }}
     services:
       postgres:
         image: postgres:18
@@ -132,6 +139,8 @@ jobs:
     env:
       # Chrome ships with the runner image; Playwright's own browser download is not used.
       E2E_CHROMIUM: /usr/bin/google-chrome
+      # A manual run also captures every screen and state (see tests/e2e/README.md).
+      SCREENS: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,4 +173,12 @@ jobs:
           name: e2e-artifacts
           path: tests/e2e/artifacts
           retention-days: 14
+          if-no-files-found: ignore
+      - name: Keep the screens for the design file
+        if: always() && env.SCREENS == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screens
+          path: tests/e2e/artifacts
+          retention-days: 30
           if-no-files-found: ignore

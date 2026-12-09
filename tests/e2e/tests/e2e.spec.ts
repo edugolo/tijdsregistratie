@@ -7,12 +7,14 @@ import {
   Device,
   FAR_AWAY,
   SCHOOL,
+  SCREENS,
   newDevice,
   origin,
   qrFitsContainer,
   readQrLink,
   shot,
 } from '../harness/device';
+import { saveAdminCredentials } from '../harness/screens';
 
 test.describe.configure({ mode: 'default' });
 
@@ -149,6 +151,8 @@ async function linkDeviceAndEnroll(
 }
 
 test.afterAll(async () => {
+  // The screens specs run next, on this installation, and sign in as this admin.
+  if (SCREENS && admin) await saveAdminCredentials(admin).catch(() => undefined);
   for (const d of [admin, fatima, ...early]) await d?.context.close().catch(() => undefined);
 });
 
@@ -165,6 +169,7 @@ test('1. first-run setup creates the organisation and the admin', async ({ brows
   await page.getByLabel('Installatiecode').fill('XXXX-XXXX-XXXX');
   await page.getByRole('button', { name: 'Volgende' }).click();
   await expect(page.getByRole('alert')).toBeVisible();
+  if (SCREENS) await shot(page, '01c3-setup-code-wrong');
 
   await page.getByLabel('Installatiecode').fill(process.env.E2E_SETUP_CODE!);
   await page.getByRole('button', { name: 'Volgende' }).click();
@@ -184,6 +189,7 @@ test('1. first-run setup creates the organisation and the admin', async ({ brows
   await page.getByRole('button', { name: 'Volgende' }).click();
 
   await expect(page.getByRole('heading', { name: 'Over jou' })).toBeVisible();
+  if (SCREENS) await shot(page, '01c2-setup-about');
   await page.getByLabel('Je naam').fill('Beheerder Test');
   await expect(page.getByLabel('Ik ben ook verantwoordelijke van deze vestiging')).toBeChecked();
   await page.getByRole('button', { name: 'Volgende' }).click();

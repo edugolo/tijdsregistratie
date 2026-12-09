@@ -37,3 +37,10 @@ Nothing secret is printed; the retained server log (`artifacts/server.log`) has 
   QR svg from the page and decoding it (jsQR), so they follow whatever link format the app produces.
 - The dx debug build injects an `@import` of fonts.googleapis.com that the CSP blocks. It is ignored
   in the CSP assertion but listed in the console annotation of scenario 8.
+
+## Screens run
+
+`SCREENS=1 npx playwright test` (in CI: run the CI workflow by hand, "Run workflow") also captures every
+screen and state of the app for the design file: `tests/screens-*.spec.ts` run after `e2e.spec.ts` on
+its installation (they skip without `SCREENS`), and `shot()` adds `<name>-dark.png` and, for wide pages,
+`<name>-390.png`. The result is the `screens` artifact (30 days). It is slow, so it never runs on a pull request.

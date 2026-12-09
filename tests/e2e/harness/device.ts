@@ -6,6 +6,16 @@ import { PNG } from 'pngjs';
 
 export const ARTIFACTS = path.resolve(__dirname, '../artifacts');
 
+/**
+ * The screens run (`SCREENS=1`, the manual CI workflow): every screen and state is captured for
+ * the design file, and `shot` adds a dark and a phone-width variant. Off in normal runs.
+ */
+export const SCREENS = process.env.SCREENS === '1';
+/** Phone viewport of the extra `-390` screenshot of a screens run. */
+const PHONE_VIEWPORT = { width: 390, height: 844 };
+/** Pages up to this width are phone layouts already: they get no `-390` variant. */
+const PHONE_MAX_WIDTH = 600;
+
 export const SCHOOL = { lat: 50.85, lng: 4.35 };
 /** About 5 km north of the school. */
 export const FAR_AWAY = { latitude: 50.895, longitude: 4.35, accuracy: 10 };
@@ -28,6 +38,8 @@ export interface Device {
 
 export interface DeviceOptions {
   mobile?: boolean;
+  /** Overrides the user agent of the whole context (iPhone Safari, Android Chrome). */
+  userAgent?: string;
   /** Undefined: no geolocation permission (a "denied" device). */
   geolocation?: { latitude: number; longitude: number; accuracy: number };
 }
@@ -36,6 +48,7 @@ export interface DeviceOptions {
 export async function newDevice(browser: Browser, opts: DeviceOptions = {}): Promise<Device> {
   const context = await browser.newContext({
     baseURL: origin(),
+    ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
     ...(opts.mobile
       ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }
       : { viewport: { width: 1100, height: 800 }, deviceScaleFactor: 2 }),
@@ -69,9 +82,44 @@ export async function newDevice(browser: Browser, opts: DeviceOptions = {}): Pro
   return { context, page, cdp, authenticatorId, console: consoleMessages };
 }
 
+/** Lets styles and layout settle after a theme or viewport change. */
+async function settle(page: Page): Promise<void> {
+  await page.evaluate(
+    () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+  );
+  await page.waitForTimeout(150);
+}
+
+/**
+ * Screenshot of the whole page into the artifacts folder. In a screens run (`SCREENS=1`) it also
+ * writes `<name>-dark.png` (the app's own `data-theme="dark"` on the root element, restored
+ * afterwards) and, for a page wider than a phone, `<name>-390.png` (a 390 x 844 viewport, restored).
+ */
 export async function shot(page: Page, name: string): Promise<void> {
   fs.mkdirSync(ARTIFACTS, { recursive: true });
-  await page.screenshot({ path: path.join(ARTIFACTS, `${name}.png`), fullPage: true });
+  const take = (file: string) => page.screenshot({ path: path.join(ARTIFACTS, `${file}.png`), fullPage: true });
+  await take(name);
+  if (!SCREENS) return;
+
+  const theme = await page.evaluate(() => document.documentElement.dataset.theme ?? null);
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'dark';
+  });
+  await settle(page);
+  await take(`${name}-dark`);
+  await page.evaluate((previous) => {
+    if (previous === null) delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = previous;
+  }, theme);
+
+  const viewport = page.viewportSize();
+  if (viewport && viewport.width > PHONE_MAX_WIDTH) {
+    await page.setViewportSize(PHONE_VIEWPORT);
+    await settle(page);
+    await take(`${name}-390`);
+    await page.setViewportSize(viewport);
+    await settle(page);
+  }
 }
 
 /**
