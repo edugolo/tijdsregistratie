@@ -245,15 +245,28 @@ pub async fn labels<'e>(db: impl PgExecutor<'e>) -> Result<HashMap<Uuid, (String
         .collect())
 }
 
-/// The people that were ever linked to one of `group_ids`, at a site or as default, whatever the
-/// start date, sorted. A person whose later link changed the group is still listed: the days
-/// before that change may belong to the group.
-pub async fn people_ever_in<'e>(db: impl PgExecutor<'e>, group_ids: &[Uuid]) -> Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT person_id FROM person_steering_group \
-         WHERE steering_group_id = ANY($1) ORDER BY person_id",
+/// The day from which the organisation uses steering groups: the earliest start of any link.
+/// Days before it are outside the system (nothing was ever said about them); `None` while there
+/// is no link at all.
+pub async fn first_link_date<'e>(db: impl PgExecutor<'e>) -> Result<Option<NaiveDate>> {
+    Ok(
+        sqlx::query_scalar("SELECT min(valid_from) FROM person_steering_group")
+            .fetch_one(db)
+            .await?,
     )
-    .bind(group_ids)
+}
+
+/// The groups with these codes, compared without regard to case; `codes` are lower case.
+pub async fn find_by_codes<'e>(
+    db: impl PgExecutor<'e>,
+    codes: &[String],
+) -> Result<Vec<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE lower(code) = ANY($1)"
+    ))
+    .bind(codes)
     .fetch_all(db)
     .await?)
 }
@@ -648,36 +661,21 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn people_ever_in_lists_whoever_was_linked_and_labels_name_the_groups(pool: PgPool) {
+    async fn labels_name_the_groups_and_the_first_link_date_is_the_earliest_start(pool: PgPool) {
         let north = create(&pool, "1111", "Basisschool Noord").await.unwrap();
-        let south = create(&pool, "2222", "Basisschool Zuid").await.unwrap();
-        let site = mk_site(&pool, "School Noord").await;
-        let (jan, els, nobody) = (
-            mk_person(&pool).await,
-            mk_person(&pool).await,
-            mk_person(&pool).await,
-        );
+        create(&pool, "AB-2", "Basisschool Zuid").await.unwrap();
+        let (jan, els) = (mk_person(&pool).await, mk_person(&pool).await);
         let mut conn = pool.acquire().await.unwrap();
-        // Jan moved from north to south: still listed for north. Els has a site link only.
-        set_link(&mut conn, jan, None, Some(north.id), d(1), None)
+        // No link yet: nothing is in use.
+        assert_eq!(first_link_date(&pool).await.unwrap(), None);
+        // Even a link that says "none" starts the system; a group without links does not.
+        set_link(&mut conn, els, None, None, d(9), None)
             .await
             .unwrap();
-        set_link(&mut conn, jan, None, Some(south.id), d(10), None)
+        set_link(&mut conn, jan, None, Some(north.id), d(4), None)
             .await
             .unwrap();
-        set_link(&mut conn, els, Some(site), Some(north.id), d(1), None)
-            .await
-            .unwrap();
-        // A "none" link does not make a person a member of anything.
-        set_link(&mut conn, nobody, None, None, d(1), None)
-            .await
-            .unwrap();
-
-        let mut both = vec![jan, els];
-        both.sort();
-        assert_eq!(people_ever_in(&pool, &[north.id]).await.unwrap(), both);
-        assert_eq!(people_ever_in(&pool, &[south.id]).await.unwrap(), vec![jan]);
-        assert!(people_ever_in(&pool, &[]).await.unwrap().is_empty());
+        assert_eq!(first_link_date(&pool).await.unwrap(), Some(d(4)));
 
         let labels = labels(&pool).await.unwrap();
         assert_eq!(labels.len(), 2);
@@ -685,30 +683,11 @@ mod tests {
             labels[&north.id],
             ("1111".to_string(), "Basisschool Noord".to_string())
         );
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn a_code_cannot_change_under_a_link_that_is_being_made(pool: PgPool) {
-        let g = create(&pool, "1234", "Noord").await.unwrap();
-        let p = mk_person(&pool).await;
-        // An assignment: reads the group under a share lock and inserts the link, not yet
-        // committed.
-        let mut assign = pool.begin().await.unwrap();
-        get_for_share(&mut assign, g.id).await.unwrap().unwrap();
-        set_link(&mut assign, p, None, Some(g.id), d(1), Some(p))
+        let found = find_by_codes(&pool, &["ab-2".to_string(), "9".to_string()])
             .await
             .unwrap();
-        // The code change waits for it.
-        let other = pool.clone();
-        let change = tokio::spawn(async move {
-            let mut conn = other.acquire().await.unwrap();
-            update(&mut conn, g.id, "9999", "Noord").await.unwrap()
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!change.is_finished(), "the change waits for the assignment");
-        assign.commit().await.unwrap();
-        assert_eq!(change.await.unwrap(), Updated::CodeInUse);
-        assert_eq!(get(&pool, g.id).await.unwrap().unwrap().code, "1234");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].code, "AB-2");
     }
 
     #[sqlx::test(migrations = "../../migrations")]

@@ -853,12 +853,13 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        // From today: allowed (today is never validated). From a validated day: refused, nothing
-        // written.
+        // From today: allowed (today is never validated). From a date that reaches her day at B
+        // (validated there): refused, nothing written. B's validation only concerns Anna on the
+        // day she worked there, so a start after that day is checked against site A only.
         set_person_steering_group(&e, &admin, anna, None, Some(group), None, now)
             .await
             .unwrap();
-        for from in [tenth, fifth, today - Duration::days(8)] {
+        for from in [tenth, today - Duration::days(8), today - Duration::days(7)] {
             assert_eq!(
                 set_person_steering_group(&e, &admin, anna, None, Some(group), Some(from), now)
                     .await,

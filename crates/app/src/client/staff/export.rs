@@ -599,75 +599,45 @@ fn Problems(
                         }
                     }
                 }
-                if !missing.is_empty() {
-                    p { {fl!(LANGUAGE_LOADER, "export-problem-missing-payroll")} }
-                    ul { class: "st-issues",
-                        for (index, view) in missing.into_iter().enumerate() {
-                            if let ProblemView::MissingPayroll { person_id, name } = view {
-                                li { key: "{index}",
-                                    button {
-                                        class: "st-link",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            navigator()
-                                                .push(Route::StaffPeoplePage {
-                                                    open: person_id.to_string(),
-                                                    view: None,
-                                                    to: None,
-                                                });
-                                        },
-                                        "{name}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !no_group.is_empty() {
-                    p { {fl!(LANGUAGE_LOADER, "export-problem-missing-steering-group")} }
-                    ul { class: "st-issues",
-                        for (index, view) in no_group.into_iter().enumerate() {
-                            if let ProblemView::MissingSteeringGroup { person_id, name } = view {
-                                li { key: "{index}",
-                                    button {
-                                        class: "st-link",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            navigator()
-                                                .push(Route::StaffPeoplePage {
-                                                    open: person_id.to_string(),
-                                                    view: None,
-                                                    to: None,
-                                                });
-                                        },
-                                        "{name}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !unencodable.is_empty() {
-                    p { {fl!(LANGUAGE_LOADER, "export-problem-unencodable")} }
-                    ul { class: "st-issues",
-                        for (index, view) in unencodable.into_iter().enumerate() {
-                            if let ProblemView::Unencodable { person_id, name } = view {
-                                li { key: "{index}",
-                                    button {
-                                        class: "st-link",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            navigator()
-                                                .push(Route::StaffPeoplePage {
-                                                    open: person_id.to_string(),
-                                                    view: None,
-                                                    to: None,
-                                                });
-                                        },
-                                        "{name}"
-                                    }
-                                }
-                            }
+                PersonProblemList { intro: fl!(LANGUAGE_LOADER, "export-problem-missing-payroll"), views: missing }
+                PersonProblemList { intro: fl!(LANGUAGE_LOADER, "export-problem-missing-steering-group"), views: no_group }
+                PersonProblemList { intro: fl!(LANGUAGE_LOADER, "export-problem-unencodable"), views: unencodable }
+            }
+        }
+    }
+}
+
+/// A sentence and the people it is about, each name opening the person panel. Nothing is shown
+/// without people.
+#[component]
+fn PersonProblemList(intro: String, views: Vec<ProblemView>) -> Element {
+    let people: Vec<(Uuid, String)> = views
+        .into_iter()
+        .filter_map(|view| match view {
+            ProblemView::MissingPayroll { person_id, name }
+            | ProblemView::MissingSteeringGroup { person_id, name }
+            | ProblemView::Unencodable { person_id, name } => Some((person_id, name)),
+            ProblemView::Unvalidated { .. } => None,
+        })
+        .collect();
+    rsx! {
+        if !people.is_empty() {
+            p { "{intro}" }
+            ul { class: "st-issues",
+                for (index, (person_id, name)) in people.into_iter().enumerate() {
+                    li { key: "{index}",
+                        button {
+                            class: "st-link",
+                            r#type: "button",
+                            onclick: move |_| {
+                                navigator()
+                                    .push(Route::StaffPeoplePage {
+                                        open: person_id.to_string(),
+                                        view: None,
+                                        to: None,
+                                    });
+                            },
+                            "{name}"
                         }
                     }
                 }
@@ -679,18 +649,27 @@ fn Problems(
 /// The history entry of an export per steering group: their codes, or how many when they are
 /// gone.
 fn steering_history_text(batch: &ExportBatchDto) -> String {
-    if batch.steering_group_codes.is_empty() {
-        fl!(
+    let gone = batch
+        .steering_group_ids
+        .len()
+        .saturating_sub(batch.steering_group_codes.len());
+    match (batch.steering_group_codes.is_empty(), gone) {
+        (true, _) => fl!(
             LANGUAGE_LOADER,
             "export-history-steering-count",
             count = batch.steering_group_ids.len()
-        )
-    } else {
-        fl!(
+        ),
+        (false, 0) => fl!(
             LANGUAGE_LOADER,
             "export-history-steering",
             codes = batch.steering_group_codes.join(", ")
-        )
+        ),
+        (false, gone) => fl!(
+            LANGUAGE_LOADER,
+            "export-history-steering-gone",
+            codes = batch.steering_group_codes.join(", "),
+            count = gone
+        ),
     }
 }
 

@@ -14,8 +14,8 @@ use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MAX_BREAK_MINUTES,
     MissingSignal, SignalOverrides, SignalSettings, SteeringLink, StopDeviation, ZoneStatus,
     apply_corrections, bearing_and_distance, contract_minutes_on, correction_history,
-    day_steering_group, free_text, margined_deviation, missing_signal, personal_break_on,
-    single_line_allowed, summarize_day,
+    day_steering_group, free_text, has_link_in_force, margined_deviation, missing_signal,
+    personal_break_on, single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
@@ -420,6 +420,8 @@ struct Computed {
     contract_minutes: u32,
     /// The label of the day off this day is for the person, if any.
     day_off: Option<String>,
+    /// The site that decides the day ([`signals::day_site`] of the events given).
+    site: Option<Uuid>,
 }
 
 /// The sum of day differences, saturating at the `i32` range.
@@ -539,6 +541,7 @@ fn compute_day(
         deviation_minutes,
         contract_minutes,
         day_off,
+        site,
     }
 }
 
@@ -922,6 +925,12 @@ pub(super) struct DayFacts {
     pub(super) day_site: Option<Uuid>,
     /// The steering group the day's hours belong to for payroll, from the same full day.
     pub(super) steering_group_id: Option<Uuid>,
+    /// The day lies on or after the day the organisation started to use steering groups (the
+    /// earliest link of anybody). Before it, a missing group means nothing.
+    pub(super) steering_applies: bool,
+    /// The day applies and nobody ever said anything about the person's group for it: no link in
+    /// force at all. A day put in no group on purpose is not missing.
+    pub(super) steering_missing: bool,
 }
 
 /// The overview line of a day. `labels` are the code and name of every steering group.
@@ -996,6 +1005,8 @@ pub(super) struct PersonDays {
     pub(super) person_id: Uuid,
     has_contract: bool,
     pub(super) days: Vec<DayFacts>,
+    /// The person's employee sites, whatever the restriction, ordered by id.
+    pub(super) own_sites: Vec<Uuid>,
 }
 
 /// The days of each person in `ids` over `[from, to]`, in that order and without the people who
@@ -1032,6 +1043,7 @@ pub(super) async fn day_facts(
     let personal_breaks = contract::breaks(env.pool, ids).await?;
     let days_off = DaysOff::load(env.pool, from, to).await?;
     let steering_links = steering_group::links_of(env.pool, ids).await?;
+    let steering_from = steering_group::first_link_date(env.pool).await?;
     let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
     let corrections = correction::between(env.pool, ids, from_utc, to_utc).await?;
     let all_site_ids: Vec<Uuid> = events
@@ -1072,8 +1084,14 @@ pub(super) async fn day_facts(
             let full = buckets.remove(&(*id, date));
             // The day's site and group come from everything recorded that day, before a
             // restriction hides part of it: the group of a day never depends on who asks.
-            let day_site = full.as_ref().and_then(full_day_site);
-            let steering_group_id = day_steering_group(links, date, day_site, all_own);
+            // A restriction or a reach filter needs the site before the day is computed;
+            // otherwise `compute_day` finds the same site.
+            let needs_site_first = restrict.is_some() || matches!(filter, DayFilter::Reach { .. });
+            let site_first = if needs_site_first {
+                full.as_ref().and_then(full_day_site)
+            } else {
+                None
+            };
             let in_reach = match filter {
                 DayFilter::All | DayFilter::Events(_) => true,
                 DayFilter::Reach { sites, groups } => {
@@ -1081,7 +1099,8 @@ pub(super) async fn day_facts(
                         b.events
                             .iter()
                             .any(|e| e.site_id.is_some_and(|s| sites.contains(&s)))
-                    }) || steering_group_id.is_some_and(|g| groups.contains(&g))
+                    }) || day_steering_group(links, date, site_first, all_own)
+                        .is_some_and(|g| groups.contains(&g))
                 }
             };
             let bucket = full.map(|b| match restrict {
@@ -1124,6 +1143,13 @@ pub(super) async fn day_facts(
                 flags.validated = validations.iter().any(|v| {
                     relevant.contains(&v.site_id) && v.period_start <= date && date <= v.period_end
                 });
+                let day_site = if needs_site_first {
+                    site_first
+                } else {
+                    computed.site
+                };
+                let steering_group_id = day_steering_group(links, date, day_site, all_own);
+                let steering_applies = steering_from.is_some_and(|from| date >= from);
                 days.push(DayFacts {
                     date,
                     summary: computed.summary,
@@ -1134,6 +1160,9 @@ pub(super) async fn day_facts(
                     outside: computed.outside,
                     day_site,
                     steering_group_id,
+                    steering_applies,
+                    steering_missing: steering_applies
+                        && !has_link_in_force(links, date, day_site, all_own),
                 });
             }
             date = date.succ_opt().ok_or(HoursError::Internal)?;
@@ -1145,6 +1174,7 @@ pub(super) async fn day_facts(
             person_id: *id,
             has_contract: schedule.is_some(),
             days,
+            own_sites: all_own.to_vec(),
         });
     }
     Ok(out)
@@ -6656,5 +6686,73 @@ mod tests {
                 .contains(&format!("removed_sg:{}", f.g2))
         );
         assert!(role::scope_from_roles(mia, &role::roles_of(&pool, mia).await.unwrap()).is_none());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_misses_a_group_only_from_the_first_link_and_when_no_link_is_in_force(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let one = steering_group::create(&pool, "1111", "Sturing Een")
+            .await
+            .unwrap()
+            .id;
+        let z = ZoneStatus::InZone;
+        for (who, site, day) in [
+            (s.emp_a, s.site_a, 2),
+            (s.emp_a, s.site_a, 5),
+            (s.emp_b, s.site_b, 4),
+        ] {
+            clock(&pool, &k, who, site, EventKind::Start, at(day, 7, 0), z).await;
+            clock(&pool, &k, who, site, EventKind::Stop, at(day, 15, 0), z).await;
+        }
+        let state = |out: &[PersonDays], who: Uuid, day: u32| {
+            let found = out
+                .iter()
+                .find(|p| p.person_id == who)
+                .and_then(|p| p.days.iter().find(|x| x.date == d(day)))
+                .map(|x| (x.steering_applies, x.steering_missing, x.steering_group_id));
+            found.unwrap()
+        };
+        let facts = |ids: Vec<Uuid>| {
+            let e = &e;
+            async move {
+                day_facts(e, BRU, &ids, d(1), d(7), now(), &DayFilters::all())
+                    .await
+                    .unwrap()
+            }
+        };
+        // No link anywhere: the system is not in use, nothing is missing.
+        let out = facts(vec![s.emp_a, s.emp_b]).await;
+        assert_eq!(state(&out, s.emp_a, 2), (false, false, None));
+        // Eva's group starts on the 3rd: that is the first day of the system for everybody.
+        let mut conn = pool.acquire().await.unwrap();
+        steering_group::set_link(&mut conn, s.emp_a, None, Some(one), d(3), None)
+            .await
+            .unwrap();
+        let out = facts(vec![s.emp_a, s.emp_b]).await;
+        assert_eq!(
+            state(&out, s.emp_a, 2),
+            (false, false, None),
+            "before the first link"
+        );
+        assert_eq!(state(&out, s.emp_a, 5), (true, false, Some(one)));
+        assert_eq!(
+            state(&out, s.emp_b, 4),
+            (true, true, None),
+            "nobody said anything"
+        );
+        // A link that says "none" is something said: not missing, just without a group.
+        steering_group::set_link(&mut conn, s.emp_a, None, None, d(5), None)
+            .await
+            .unwrap();
+        steering_group::set_link(&mut conn, s.emp_b, None, None, d(4), None)
+            .await
+            .unwrap();
+        let out = facts(vec![s.emp_a, s.emp_b]).await;
+        assert_eq!(state(&out, s.emp_a, 5), (true, false, None));
+        assert_eq!(state(&out, s.emp_b, 4), (true, false, None));
     }
 }

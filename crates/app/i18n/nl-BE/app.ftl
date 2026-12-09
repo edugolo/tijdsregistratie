@@ -522,6 +522,7 @@ export-history-schools = { $count ->
     *[other] { $count } vestigingen
 }
 export-history-steering = Sturingsgroepen: { $codes }
+export-history-steering-gone = Sturingsgroepen: { $codes } en { $count } verwijderde
 export-history-steering-count = { $count ->
     [one] Eén sturingsgroep
     *[other] { $count } sturingsgroepen

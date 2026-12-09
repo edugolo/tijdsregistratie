@@ -32,8 +32,10 @@ All notable changes to this project are documented in this file. The format is b
   group; the shipped `generic-csv` and `generic-xlsx` profiles end with them, so `verify` is false
   for their older batches), and HR and admins can export per steering group under Export ›
   Sturingsgroepen: only the days of those groups, each validated at the school where it started.
-  Days without a steering group block such an export, and any export with a steering group column
-  once the organisation has steering groups; a preview of another profile only counts them. The
+  From the day the organisation first links anybody, a day without any link blocks such an export
+  and any export with a steering group column (a person put in no group on purpose does not); a
+  preview of another profile only counts the days without group. An export per group without rows
+  is refused (`409 empty_export` in the API). The
   history names the groups of a batch. API v1: `steering_group` on the days of `GET /hours` and
   `?steering_groups=1111,2222` on `GET /exports/{profile}` (not for keys restricted to sites).
 - A personal fixed break per weekday: in the Contract block of a person, HR and admins can give
