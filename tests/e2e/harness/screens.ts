@@ -3,16 +3,16 @@
  * installation that `e2e.spec.ts` set up, people added through the UI, enrollment links and the
  * employee phones that follow them.
  *
- * The screens specs run after `e2e.spec.ts` in the same worker and database. That spec's admin
- * passkey is saved when it finishes (`saveAdminCredentials`) and put into a new virtual
- * authenticator here (`getAdmin`), so the screens specs sign in as the same admin.
+ * The screens specs run after `e2e.spec.ts` in the same database. The admin gets a new passkey
+ * through an enrollment token that is put in the database (`newAdminDevice`): a saved passkey
+ * cannot be reused, because its signature counter is out of date once it has signed in.
  */
 import { Browser, Page, expect } from '@playwright/test';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { Client } from 'pg';
-import { Device, newDevice, qrFitsContainer, readQrLink } from './device';
+import { ARTIFACTS, Device, newDevice, qrFitsContainer, readQrLink } from './device';
 
 export const IOS_SAFARI =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
@@ -23,16 +23,56 @@ const PAGE_TIMEOUT = 20_000;
 
 type Geolocation = { latitude: number; longitude: number; accuracy: number };
 
-function credentialsFile(): string {
-  return path.join(os.tmpdir(), `tijd-e2e-admin-${process.env.E2E_PORT}.json`);
+/** The file that lists every state of the screens run that could not be photographed. */
+export const MISSING_FILE = path.join(ARTIFACTS, 'screens-missing.txt');
+
+/**
+ * Runs one independent state of the screens run. A failure is written to `screens-missing.txt`
+ * (and, with `pageOf`, photographed as `<label>-FAILED`) and never rethrown: one broken state must
+ * not fail the test, because Playwright would restart the worker and lose the other states.
+ */
+export async function capture(
+  label: string,
+  fn: () => Promise<void>,
+  pageOf?: () => Page | undefined,
+): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    const first = String(error instanceof Error ? error.message : error).split('\n')[0];
+    fs.mkdirSync(ARTIFACTS, { recursive: true });
+    fs.appendFileSync(MISSING_FILE, `MISSING ${label}: ${first}\n`);
+    const page = pageOf?.();
+    if (page && !page.isClosed()) {
+      await page
+        .screenshot({ path: path.join(ARTIFACTS, `${label.replace(/\W+/g, '_')}-FAILED.png`), fullPage: true })
+        .catch(() => undefined);
+    }
+  }
 }
 
-/** Keeps the passkey of the admin for the screens specs (a throwaway key of a throwaway install). */
-export async function saveAdminCredentials(admin: Device): Promise<void> {
-  const { credentials } = await admin.cdp.send('WebAuthn.getCredentials', {
-    authenticatorId: admin.authenticatorId,
+/** A new desktop device that is signed in as the administrator of the installation, with a fresh passkey. */
+export async function newAdminDevice(browser: Browser): Promise<Device> {
+  const device = await newDevice(browser);
+  // A new passkey for the existing administrator, through an enrollment token whose only stored
+  // form is its hash (as for every token).
+  const raw = randomBytes(32).toString('base64url');
+  await withDb(async (db) => {
+    const { rows } = await db.query(
+      `SELECT person_id FROM role_assignment WHERE role = 'admin' ORDER BY created_at LIMIT 1`,
+    );
+    if (rows.length === 0) throw new Error('The installation has no administrator: run e2e.spec.ts first');
+    await db.query(
+      `INSERT INTO enrollment_token (token_hash, person_id, issued_by, expires_at)
+       VALUES ($1, $2, $2, now() + interval '1 hour')`,
+      [createHash('sha256').update(raw).digest(), rows[0].person_id],
+    );
   });
-  fs.writeFileSync(credentialsFile(), JSON.stringify(credentials), { mode: 0o600 });
+  await device.page.goto(`/koppel#${raw}`);
+  await device.page.getByRole('button', { name: 'Verder' }).click();
+  await device.page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await expect(device.page).toHaveURL(/\/beheer/, { timeout: PAGE_TIMEOUT });
+  return device;
 }
 
 let adminDevice: Device | undefined;
@@ -40,22 +80,8 @@ let adminDevice: Device | undefined;
 /** The admin of the installation, signed in on a desktop browser; one per worker, reused by every test. */
 export async function getAdmin(browser: Browser): Promise<Device> {
   if (adminDevice && !adminDevice.page.isClosed()) return adminDevice;
-  const file = credentialsFile();
-  if (!fs.existsSync(file)) {
-    throw new Error('No admin passkey saved: run e2e.spec.ts first (it saves it when it finishes)');
-  }
-  const device = await newDevice(browser);
-  for (const credential of JSON.parse(fs.readFileSync(file, 'utf8'))) {
-    await device.cdp.send('WebAuthn.addCredential', {
-      authenticatorId: device.authenticatorId,
-      credential,
-    });
-  }
-  await device.page.goto('/aanmelden');
-  await device.page.getByRole('button', { name: 'Aanmelden' }).click();
-  await expect(device.page).toHaveURL(/\/beheer/, { timeout: PAGE_TIMEOUT });
-  adminDevice = device;
-  return device;
+  adminDevice = await newAdminDevice(browser);
+  return adminDevice;
 }
 
 /** Runs `work` with a connection to the throwaway database. */

@@ -14,7 +14,6 @@ import {
   readQrLink,
   shot,
 } from '../harness/device';
-import { saveAdminCredentials } from '../harness/screens';
 
 test.describe.configure({ mode: 'default' });
 
@@ -151,8 +150,6 @@ async function linkDeviceAndEnroll(
 }
 
 test.afterAll(async () => {
-  // The screens specs run next, on this installation, and sign in as this admin.
-  if (SCREENS && admin) await saveAdminCredentials(admin).catch(() => undefined);
   for (const d of [admin, fatima, ...early]) await d?.context.close().catch(() => undefined);
 });
 
