@@ -1965,14 +1965,29 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   }
 });
 
-test('7x. admin exports per steering group: days without a group block, the chosen group previews and is recorded', async () => {
+test('7x. admin exports per steering group: days without a link block, the chosen group previews and is recorded', async () => {
   const { page } = admin;
   const preview = page.getByRole('button', { name: 'Voorbeeld', exact: true });
   const download = page.getByRole('button', { name: 'Downloaden', exact: true });
   const problems = page.getByRole('alert').filter({ hasText: 'Dit moet eerst nog in orde' });
+  const sql = async (statement: string) => {
+    const db = new Client({ connectionString: process.env.E2E_DB_URL });
+    await db.connect();
+    try {
+      await db.query(statement);
+    } finally {
+      await db.end();
+    }
+  };
 
-  // The groups of 7w are in use: people without one block an export per school, and a profile
-  // with a steering group column (the generic ones) names them.
+  // The groups of 7w start today: yesterday is from before the organisation used them, so nothing
+  // is missing there. HR back-dates the first link (here: the database does it) and yesterday
+  // counts: everybody without any link now blocks an export that needs a group.
+  await openExportForYesterday(page);
+  await preview.click();
+  await expect(page.getByRole('heading', { name: 'Voorbeeld', exact: true })).toBeVisible();
+  await expect(problems).toHaveCount(0);
+  await sql('UPDATE person_steering_group SET valid_from = valid_from - 10');
   await openExportForYesterday(page);
   const choice = page.getByRole('group', { name: 'Sturingsgroepen', exact: true });
   await expect(choice).toBeVisible();
@@ -1981,35 +1996,44 @@ test('7x. admin exports per steering group: days without a group block, the chos
   await expect(download).toBeDisabled();
   await shot(page, '58-admin-export-missing-steering-group');
 
-  // One steering group instead of schools: only Fatima's days belong to it.
+  // Everybody gets the group (the people panel does this one by one); an export per group then
+  // holds all of yesterday's days, and an export per school the same, with the group column.
+  await sql(`INSERT INTO person_steering_group (person_id, site_id, steering_group_id, valid_from)
+    SELECT p.id, NULL, g.id, current_date - 10 FROM person p, steering_group g
+    WHERE g.code = '1234'
+      AND NOT EXISTS (SELECT 1 FROM person_steering_group l WHERE l.person_id = p.id)`);
+  await openExportForYesterday(page);
+  await preview.click();
+  await expect(page.getByRole('heading', { name: 'Voorbeeld', exact: true })).toBeVisible();
+  await expect(problems).toHaveCount(0);
   await choice.getByRole('button', { name: /1234 · Basisschool Noord/ }).click();
   await expect(choice.getByRole('button', { name: /1234 · Basisschool Noord/ })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('button', { name: 'Alle vestigingen' })).toHaveAttribute('aria-pressed', 'false');
   await preview.click();
-  await expect(problems).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Voorbeeld', exact: true })).toBeVisible();
+  await expect(problems).toHaveCount(0);
+  await expect(page.locator('table.st-table-preview tbody tr').first()).toBeVisible();
+  await expect(download).toBeEnabled();
   await shot(page, '59-admin-export-steering-group');
 
-  // With rows the file is made and the history names the group.
-  if (await download.isEnabled()) {
-    const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
-    expect(file.suggestedFilename()).toMatch(/^[^/\\]+\.(csv|xlsx)$/);
-    const history = page.locator('table').last();
-    await expect(history.locator('tbody tr').first()).toContainText('Sturingsgroepen: 1234');
-    await shot(page, '60-admin-export-history-steering-group');
-  }
+  const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
+  expect(file.suggestedFilename()).toMatch(/^[^/\\]+\.(csv|xlsx)$/);
+  const history = page.locator('table').last();
+  await expect(history.locator('tbody tr').first()).toContainText('Sturingsgroepen: 1234');
+  await shot(page, '60-admin-export-history-steering-group');
 
   // Choosing a school again leaves the steering group.
   await page.getByRole('button', { name: 'Alle vestigingen' }).click();
   await expect(choice.getByRole('button', { name: /1234 · Basisschool Noord/ })).toHaveAttribute('aria-pressed', 'false');
 
-  // Uren shows the group on the days that have one.
+  // Uren shows the group on the days of that period.
   await page.goto('/beheer/uren');
-  const fatima = page.locator('section.st-hours-person').filter({ hasText: 'Fatima Test' });
-  if ((await fatima.count()) > 0) {
-    await expect(fatima.locator('.st-chip', { hasText: '1234' }).first()).toBeVisible();
-    await shot(page, '61-admin-hours-steering-group');
-  }
+  await page.getByRole('button', { name: 'Andere periode', exact: true }).click();
+  const yesterday = await orgYesterday(page);
+  await page.locator('#hours-from').fill(yesterday);
+  await page.locator('#hours-to').fill(yesterday);
+  await expect(page.locator('.st-chip', { hasText: '1234' }).first()).toBeVisible();
+  await shot(page, '61-admin-hours-steering-group');
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {

@@ -1093,14 +1093,40 @@ async fn hours_show_the_steering_group_and_exports_can_be_made_per_group(pool: P
     let group = steering_group::create(&pool, "1111", "Sturing Een")
         .await
         .unwrap();
-    steering_group::create(&pool, "2222", "Sturing Twee")
+    let two = steering_group::create(&pool, "2222", "Sturing Twee")
         .await
         .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     steering_group::set_link(&mut conn, f.anna, None, Some(group.id), date(1), None)
         .await
         .unwrap();
+    steering_group::set_link(&mut conn, f.bram, None, Some(two.id), date(1), None)
+        .await
+        .unwrap();
     drop(conn);
+    // Bram worked Tuesday at school B, which is validated too.
+    person::set_payroll_number(&pool, &f.state.keys, &f.state.blind, f.bram, Some("P002"))
+        .await
+        .unwrap();
+    for (kind, hour) in [(domain::EventKind::Start, 7), (domain::EventKind::Stop, 14)] {
+        store::repo::time_event::append(
+            &pool,
+            &f.state.keys,
+            store::repo::time_event::NewEvent {
+                person_id: f.bram,
+                kind,
+                server_ts: at(3, hour),
+                client_ts: None,
+                site_id: Some(f.site_b),
+                location: None,
+                zone_status: domain::ZoneStatus::InZone,
+                source: "personal",
+            },
+        )
+        .await
+        .unwrap();
+    }
+    validate(&pool, f.site_b, &f).await;
     let q = "from=2026-03-01&to=2026-03-07";
     let k = key(&pool, &[ApiScope::HoursRead, ApiScope::ExportRead], None).await;
 
@@ -1136,7 +1162,7 @@ async fn hours_show_the_steering_group_and_exports_can_be_made_per_group(pool: P
     .await
     .unwrap();
     assert_eq!(batch, (Vec::new(), Some(vec![group.id])));
-    // Another group has no days of Anna: an empty file, not an error.
+    // Another group holds the day of somebody else, and none of Anna's.
     let res = bearer(
         &app,
         &format!("/api/v1/exports/generic-csv?{q}&steering_groups=2222"),
@@ -1144,7 +1170,9 @@ async fn hours_show_the_steering_group_and_exports_can_be_made_per_group(pool: P
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(!text(res).await.contains("P001"));
+    let body = text(res).await;
+    assert!(body.contains("P002;Bram Voorbeeld;;2026-03-03"), "{body}");
+    assert!(!body.contains("P001"), "{body}");
 
     // Not for a key restricted to sites; not together with a site; unknown codes are invalid.
     let res = bearer(
@@ -1168,6 +1196,39 @@ async fn hours_show_the_steering_group_and_exports_can_be_made_per_group(pool: P
         .await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
     }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_export_per_steering_group_without_rows_is_refused_with_its_own_code(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = hours_fixture(&pool).await;
+    let app = router(&f, 100);
+    let group = steering_group::create(&pool, "1111", "Sturing Een")
+        .await
+        .unwrap();
+    steering_group::create(&pool, "3333", "Sturing Drie")
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    steering_group::set_link(&mut conn, f.anna, None, Some(group.id), date(1), None)
+        .await
+        .unwrap();
+    drop(conn);
+    let k = key(&pool, &[ApiScope::ExportRead], None).await;
+    // Group 3333 has nobody: nothing to export, nothing recorded.
+    let res = bearer(
+        &app,
+        "/api/v1/exports/generic-csv?from=2026-03-01&to=2026-03-07&steering_groups=3333",
+        &k.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "empty_export");
+    let batches: i64 = sqlx::query_scalar("SELECT count(*) FROM export_batch")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(batches, 0);
 }
 
 fn upsert_body(name: &str, role: &str, sites: &[Uuid], active: bool) -> Value {

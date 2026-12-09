@@ -80,15 +80,16 @@ async fn steering_group_ids(state: &AppState, codes: &str) -> Result<Vec<Uuid>, 
     if codes.is_empty() || codes.len() > MAX_STEERING_GROUPS || codes.contains(&"") {
         return Err(ExportError::Invalid("steering_groups").into());
     }
-    let mut ids = Vec::with_capacity(codes.len());
-    for code in codes {
-        let found = steering_group::find_by_code(&state.pool, code)
-            .await
-            .map_err(ExportError::from)?
-            .ok_or(ExportError::Invalid("steering_groups"))?;
-        ids.push(found.id);
+    let mut lower: Vec<String> = codes.iter().map(|c| c.to_lowercase()).collect();
+    lower.sort();
+    lower.dedup();
+    let found = steering_group::find_by_codes(&state.pool, &lower)
+        .await
+        .map_err(ExportError::from)?;
+    if found.len() != lower.len() {
+        return Err(ExportError::Invalid("steering_groups").into());
     }
-    Ok(ids)
+    Ok(found.into_iter().map(|g| g.id).collect())
 }
 
 /// The export of `profile` for the days in `[from, to]`, as a file download. Records an export
@@ -166,7 +167,7 @@ pub async fn export(
         (status = 401, description = "Missing, unknown, revoked or expired key", body = ErrorBody),
         (status = 403, description = "Scope missing or site not allowed for this key", body = ErrorBody),
         (status = 404, description = "Unknown or inactive profile or unknown site", body = ErrorBody),
-        (status = 409, description = "Not every site is validated for the whole period, someone has no payroll number or a value the file encoding cannot hold, or the profile cannot be applied", body = ErrorBody),
+        (status = 409, description = "Not every site is validated for the whole period, someone has no payroll number or a value the file encoding cannot hold, or the profile cannot be applied (`conflict`); an export per steering group without a single row (`empty_export`)", body = ErrorBody),
         (status = 429, description = "Rate limit exceeded (10 exports per minute per key) or the server is busy with other exports", body = ErrorBody),
     )
 )]

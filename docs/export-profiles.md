@@ -97,12 +97,18 @@ Excel number format; `%Y %y %m %d %b %B` are supported, anything else falls back
 
 A day belongs to the steering group of the school where it started (see "Steering groups" in
 `docs/plan.md`); `steering_group_code` and `steering_group_name` hold it. The shipped profiles
-`generic-csv` and `generic-xlsx` end with these two columns. Once the organisation has steering
-groups, a profile with such a column cannot be exported while a day has no group (nothing is
-produced; the staff app lists the people). An export can also be made per steering group (Export
+`generic-csv` and `generic-xlsx` end with these two columns. From the day the organisation first
+links anybody to a steering group, a profile with such a column cannot be exported while a day has
+no link at all (nothing is produced; the staff app lists the people). A person put in no group on
+purpose does not block: the columns stay empty. Days before that first link never block. An export can also be made per steering group (Export
 screen, or `steering_groups` on the API): it then holds the days that belong to the chosen groups
-only, whichever school they were worked at, and each of those days must be validated at the school
-where it started.
+only, whichever school they were worked at, and every school where somebody worked on those days
+must be validated for them. Everybody with a day in the period without any link blocks it, and an
+export without a single row is refused.
+
+Limits: changing a person's employee sites can move the group of past days without registrations,
+and renaming a steering group changes the output of profiles that include `steering_group_name`,
+so `verify` of older batches is then false.
 
 ## Spreadsheet formula injection
 

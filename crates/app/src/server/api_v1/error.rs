@@ -15,6 +15,8 @@ pub enum ApiError {
     /// The request is valid but the state of the data forbids it (an export of unvalidated
     /// days, a payroll number that belongs to someone with a role that the API cannot change).
     Conflict,
+    /// An export that would hold no row (per steering group): nothing to download.
+    EmptyExport,
     RateLimited,
     InvalidRequest,
     Internal,
@@ -23,7 +25,7 @@ pub enum ApiError {
 /// Error body of every non-2xx response.
 #[derive(Serialize, ToSchema)]
 pub struct ErrorBody {
-    /// Stable code: `unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`,
+    /// Stable code: `unauthorized`, `forbidden`, `not_found`, `conflict`, `empty_export`, `rate_limited`,
     /// `invalid_request` or `internal`.
     #[schema(example = "forbidden")]
     pub error: String,
@@ -35,7 +37,7 @@ impl ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::Conflict => StatusCode::CONFLICT,
+            Self::Conflict | Self::EmptyExport => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -48,6 +50,7 @@ impl ApiError {
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
+            Self::EmptyExport => "empty_export",
             Self::RateLimited => "rate_limited",
             Self::InvalidRequest => "invalid_request",
             Self::Internal => "internal",
@@ -66,6 +69,7 @@ impl From<crate::server::export::ExportError> for ApiError {
             E::Busy => Self::RateLimited,
             // Nothing is produced; GET /periods says which sites and days are not validated.
             E::Blocked(_) | E::ProfileInvalid(_) => Self::Conflict,
+            E::Empty => Self::EmptyExport,
             E::Internal => Self::Internal,
         }
     }
