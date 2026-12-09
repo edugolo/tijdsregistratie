@@ -214,6 +214,9 @@
 .st-form > .st-status:empty { margin-bottom: -12px; }
 .st-inline { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .st-inline > .st-input { flex: 1 1 220px; width: auto; }
+/* A short status with its icon on one line, and text buttons aligned with the label above. */
+.st-icon-text { display: flex; align-items: center; gap: 6px; }
+.st-text-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-left: -12px; }
 .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 /* Signal settings: a time next to "Uit", or a select next to the school's own value. */
 .st-signals { display: flex; flex-direction: column; gap: 12px; }
@@ -296,6 +299,9 @@
 .st-notice { display: flex; gap: 10px; align-items: flex-start; padding: 12px 16px; border-radius: 12px; }
 .st-notice p { margin: 0; }
 .st-notice-ok { background: var(--st-ok-container); color: var(--st-on-ok-container); align-items: center; }
+/* The question to discard unsaved changes: above the panels, which are sheets on phones. */
+.st-discard { position: fixed; z-index: 30; left: 12px; right: 12px; bottom: 16px; max-width: 520px; margin: 0 auto; }
+.st-discard .st-notice { box-shadow: 0 4px 24px rgb(0 0 0 / 0.25); }
 .st-notice-warn { background: var(--st-warn-container); color: var(--st-on-warn-container); }
 
 /* Uren: a card per person with a row per day, the validation bar and the day panel */

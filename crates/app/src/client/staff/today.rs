@@ -7,12 +7,13 @@ use super::free_text::{FreeText, note_label};
 use super::hours_fmt::stop_chip;
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
-use super::load::{Skeleton, use_loaded};
+use super::load::{REFRESH_MS, Skeleton, use_loaded};
 use super::map::started_at;
 use super::timing::today_label;
 use crate::api::staff::{
     TodayOverviewDto, TodayRowDto, TodayStatusDto, today_overview, today_overview_group,
 };
+use crate::client::employee::{foreground, use_visible_interval};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
@@ -114,6 +115,13 @@ pub fn StaffTodayPage() -> Element {
                 SiteFilter::Site(id) => today_overview(Some(id)).await,
                 SiteFilter::Group(id) => today_overview_group(id).await,
             }
+        }
+    });
+    // Shown data stays until the new data arrives: a reload never empties it.
+    use_visible_interval(REFRESH_MS, move || overview.reload());
+    use_effect(move || {
+        if foreground() > 0 {
+            overview.reload();
         }
     });
     let mut date = use_signal(String::new);

@@ -8,11 +8,14 @@ use domain::{EventKind, StopDeviation};
 use uuid::Uuid;
 
 use super::logic::{
-    Aftermath, Cards, Destination, InstallHint, ZoneNotice, after_accepted, after_zone_ok,
-    card_after_read, destination_for, elapsed_minutes, install_hint, install_offer, local_text,
-    message_cards, refusal_needs_message, server_message,
+    Aftermath, Cards, ClockStep, Destination, InstallHint, ZoneNotice, after_accepted,
+    after_zone_ok, card_after_read, day_refresh_due, destination_for, elapsed_minutes,
+    install_hint, install_offer, local_text, message_cards, progress_text, refusal_needs_message,
+    server_message,
 };
-use super::{InstallState, Notifications, env, go, use_install_state, use_org_name};
+use super::{
+    InstallState, Notifications, env, go, use_install_state, use_org_name, use_visible_interval,
+};
 use crate::api::auth::{Me, me};
 use crate::api::clock::{ClockResult, TodayDto, add_clock_note, clock, my_today};
 use crate::api::messages::{InboxMessageDto, mark_messages_read, my_unread_messages};
@@ -30,6 +33,8 @@ use crate::client::staff::timing::{date_label, set_org_timezone, time_label};
 use i18n_embed_fl::fl;
 
 const TICK_MS: u32 = 30_000;
+/// How often the day is fetched again while the page is on screen.
+const REFRESH_MS: u32 = 120_000;
 const FIX_TIMEOUT_MS: u32 = 10_000;
 const VIBRATE_MS: u32 = 30;
 /// Where focus goes after the install hint closes or the last message card went away: the START
@@ -69,7 +74,8 @@ enum Phase {
     Loading,
     LoadFailed,
     Ready {
-        busy: bool,
+        /// Set while a registration is under way.
+        step: Option<ClockStep>,
         notice: Option<String>,
         failed: bool,
     },
@@ -88,16 +94,21 @@ enum Phase {
 }
 
 impl Phase {
-    fn ready(busy: bool, notice: Option<String>, failed: bool) -> Self {
+    fn ready(step: Option<ClockStep>, notice: Option<String>, failed: bool) -> Self {
         Self::Ready {
-            busy,
+            step,
             notice,
             failed,
         }
     }
 
     fn idle() -> Self {
-        Self::ready(false, None, false)
+        Self::ready(None, None, false)
+    }
+
+    /// A registration is under way.
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::Ready { step: Some(_), .. })
     }
 
     fn from_aftermath(aftermath: Aftermath, event_id: Option<Uuid>) -> Self {
@@ -197,7 +208,7 @@ async fn settle(
     today: Signal<Option<TodayDto>>,
 ) -> Phase {
     let Ok(result) = result else {
-        return Phase::ready(false, None, true);
+        return Phase::ready(None, None, true);
     };
     let loaded = load(today).await;
     if result.accepted {
@@ -212,7 +223,7 @@ async fn settle(
         .is_some_and(|next| refusal_needs_message(kind, next))
         .then_some(result.code.as_deref().map(server_message))
         .flatten();
-    Phase::ready(false, notice, !loaded)
+    Phase::ready(None, notice, !loaded)
 }
 
 /// Sets the note state while the warning screen is still showing; a late answer after "OK"
@@ -242,6 +253,10 @@ fn Clocking(me: Me) -> Element {
     let mut ios_steps = use_signal(|| false);
     // Counts the times the hint closed, to move focus after the DOM has changed.
     let mut hint_closed = use_signal(|| 0u32);
+    // Background fetches of the day: one at a time, and a registration makes the ones under way
+    // stale (counted like the inbox loads).
+    let mut refreshing = use_signal(|| false);
+    let mut day_loads = use_signal(|| 0u32);
 
     // The hint's button, decided again at tap time: the browser's install dialog while one is
     // waiting, else the iPhone steps on iOS Safari; Android and desktop browsers, where the
@@ -308,6 +323,27 @@ fn Clocking(me: Me) -> Element {
         });
     });
 
+    // Fetches the day again without touching what the screen is doing: a warning or the summary
+    // stays, a START/STOP screen follows the day. Not during a registration, which loads it itself.
+    let mut refresh_day = move || {
+        if *refreshing.peek() || !day_refresh_due(today.peek().is_some(), phase.peek().is_busy()) {
+            return;
+        }
+        refreshing.set(true);
+        day_loads += 1;
+        let ticket = *day_loads.peek();
+        spawn(async move {
+            if let Ok(loaded) = my_today().await
+                && *day_loads.peek() == ticket
+            {
+                let mut today = today;
+                today.set(Some(loaded));
+            }
+            refreshing.set(false);
+        });
+    };
+    use_visible_interval(REFRESH_MS, refresh_day);
+
     // After "Niet nu", and after "Klaar" on the iPhone steps, focus moves on from the button
     // that disappeared: to START, or on the day summary to the heading. The effect runs once the
     // DOM change is applied.
@@ -322,21 +358,26 @@ fn Clocking(me: Me) -> Element {
         }
     });
 
-    // Back from the background: a manager may have sent something meanwhile. The first run only
-    // subscribes; the day load brings the first messages.
+    // Back from the background: the day may have changed (another device) and a manager may have
+    // sent something meanwhile. The first run only subscribes; the day load brings the first
+    // messages.
     use_effect(move || {
         if env::foreground() > 0 && today.peek().is_some() {
+            refresh_day();
             spawn(async move { inbox.load().await });
         }
     });
 
     let mut tap = move |kind: EventKind| {
-        if matches!(phase(), Phase::Ready { busy: true, .. }) {
+        if phase().is_busy() {
             return;
         }
-        phase.set(Phase::ready(true, None, false));
+        // Whatever a background fetch brings from before this registration is stale.
+        day_loads += 1;
+        phase.set(Phase::ready(Some(ClockStep::Locating), None, false));
         spawn(async move {
             let fix = env::current_fix(FIX_TIMEOUT_MS).await;
+            phase.set(Phase::ready(Some(ClockStep::Sending), None, false));
             let result = clock(kind, fix, Some(Utc::now())).await;
             phase.set(settle(kind, result, today).await);
             // After every registration, so a message that came in while working shows.
@@ -473,42 +514,48 @@ fn Clocking(me: Me) -> Element {
             }
         },
         Phase::Ready {
-            busy,
+            step,
             notice,
             failed,
-        } => match day.next {
-            EventKind::Start => rsx! {
-                Home {
-                    org_name,
-                    person_name,
-                    site_name: day.site_name,
-                    messages,
-                    notice,
-                    failed,
-                    busy,
-                    // Not while a tap is being processed.
-                    install_hint: hint.filter(|_| !busy),
-                    on_install: install,
-                    on_install_later: install_later,
-                    notifications: Some(rsx! { Notifications {} }),
-                    on_start: move |_| tap(EventKind::Start),
-                }
-            },
-            EventKind::Stop => rsx! {
-                Working {
-                    org_name,
-                    person_name,
-                    started_time: day.started_at.map(local_text).unwrap_or_default(),
-                    elapsed_minutes: day.started_at.map_or(0, |s| elapsed_minutes(s, now())),
-                    break_rule_minutes: day.break_rule_minutes,
-                    break_after_minutes: day.break_after_minutes,
-                    messages,
-                    notice,
-                    failed,
-                    busy,
-                    on_stop: move |_| tap(EventKind::Stop),
-                }
-            },
-        },
+        } => {
+            let busy = step.is_some();
+            let progress = step.map(progress_text);
+            match day.next {
+                EventKind::Start => rsx! {
+                    Home {
+                        org_name,
+                        person_name,
+                        site_name: day.site_name,
+                        messages,
+                        notice,
+                        failed,
+                        busy,
+                        progress,
+                        // Not while a tap is being processed.
+                        install_hint: hint.filter(|_| !busy),
+                        on_install: install,
+                        on_install_later: install_later,
+                        notifications: Some(rsx! { Notifications {} }),
+                        on_start: move |_| tap(EventKind::Start),
+                    }
+                },
+                EventKind::Stop => rsx! {
+                    Working {
+                        org_name,
+                        person_name,
+                        started_time: day.started_at.map(local_text).unwrap_or_default(),
+                        elapsed_minutes: day.started_at.map_or(0, |s| elapsed_minutes(s, now())),
+                        break_rule_minutes: day.break_rule_minutes,
+                        break_after_minutes: day.break_after_minutes,
+                        messages,
+                        notice,
+                        failed,
+                        busy,
+                        progress,
+                        on_stop: move |_| tap(EventKind::Stop),
+                    }
+                },
+            }
+        }
     }
 }

@@ -7,6 +7,47 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### Added
+
+- Managers get a notice "Nog niet gestopt" when somebody of their school is still at work 30
+  minutes after that person's own "Nog aan het werk?" reminder went out (for somebody who cannot
+  get notices: 30 minutes after it would have been due). It is sent once per open start to the
+  managers of the school that decides the day, by Web Push or, without a subscription, by
+  e-mail. A notice that would fall due after 23:30 is not sent.
+- The manager screens warn before unsaved changes are lost: typing a correction or a reason on
+  "Uren", or a contract or payroll number in the people panel, and then switching tab, person,
+  day or closing the panel asks to discard or keep editing, and leaving or reloading the page
+  shows the browser's own warning.
+- A person that was added or linked by mistake can be removed ("Verwijderen" in the people panel),
+  with their roles, school links and devices. This only works while the person has no history at
+  all: no registrations, corrections, messages, exports or audit entries, and no exported or
+  validated period of their school that covers them. Otherwise the panel says so and the person
+  is deactivated instead; history is never wiped. Removing someone with a device or a staff role
+  asks for a recent passkey check, and every removal is written to the audit log.
+
+### Changed
+
+- E-mail: the SMTP server is tried on every address its name resolves to (at most 4, 5 seconds
+  each) when no connection can be made, never again once the server answered, so no duplicate
+  mails. A refused recipient (RCPT TO, or a full mailbox after the message) now drops only that
+  notice and a temporary answer about one recipient is tried again later without stopping the
+  run, while a refused login, sender or policy stops it. The log warns when a run's recipients
+  are all refused.
+  The operator guide explains SMTP relays for providers that switch off password login.
+- Settings, E-mail: the stored password shows on one line with its lock, the replace and
+  remove buttons sit under it, and removing it can be undone with "Wachtwoord toch houden".
+- Removing the link of a person with a school now asks for confirmation first, naming the school.
+- Contract hours accept digits only: `0830` or `736` are read as 8:30 and 7:36, and the field
+  shows them that way once it is left.
+- The start/stop screen now shows what is happening after a tap ("Locatie zoeken…", then
+  "Registreren…") instead of only a spinner.
+- The employee screen fetches the day again when the app comes back to the foreground and every
+  two minutes while it is open, so a start made on another device or while the phone was locked
+  shows without reloading. The manager overview "Vandaag" and its signal badge refresh every
+  minute and when the tab returns to the foreground, without a loading flash.
+
 ## [0.2.0] - 2026-12-08
 
 ### Upgrade notes
@@ -184,7 +225,8 @@ passkeys, roles, hours, corrections, period validation, payroll export and the A
 - Clearer export feedback: why downloading is disabled, no empty exports, and the file name and
   row count after a download.
 
-[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/edugolo/tijdsregistratie/releases/tag/v0.0.1

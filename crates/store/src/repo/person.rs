@@ -5,7 +5,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use crypto::{BlindIndexKey, DataKeys, normalize_name};
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::Result;
@@ -486,4 +486,79 @@ pub async fn contract_type_ids<'e>(
     .await?
     .into_iter()
     .collect())
+}
+
+/// What [`delete_without_history`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    /// Something still refers to the person (registrations, corrections, messages, exports, ...):
+    /// the transaction is aborted and the caller rolls back; nothing is deleted.
+    HasHistory,
+    NotFound,
+}
+
+/// Tables with rows that only exist because the person was set up: they go with the person.
+/// Everything else that refers to a person is history, and the database refuses the delete.
+const SETUP_DELETES: [&str; 7] = [
+    "DELETE FROM role_assignment WHERE person_id = $1",
+    "DELETE FROM enrollment_token WHERE person_id = $1",
+    "DELETE FROM passkey WHERE person_id = $1",
+    "DELETE FROM push_subscription WHERE person_id = $1",
+    "DELETE FROM push_notice_sent WHERE person_id = $1",
+    "DELETE FROM work_schedule WHERE person_id = $1",
+    "DELETE FROM email_verification WHERE person_id = $1",
+];
+
+/// Things that refer to a person without a foreign key: the audit trail they acted in, and the
+/// payroll periods (exported, or validated and not reopened) of the sites they are linked to that
+/// end on or after the day they were created: such a period may list them, with contract time.
+const HAS_UNLINKED_HISTORY: &str = "\
+    SELECT EXISTS (SELECT 1 FROM audit_log WHERE actor_id = $1) \
+    OR EXISTS (\
+        SELECT 1 FROM export_batch b JOIN person p ON p.id = $1 \
+        WHERE b.period_to >= p.created_at::date \
+          AND b.site_ids && ARRAY(SELECT site_id FROM role_assignment \
+                                  WHERE person_id = $1 AND site_id IS NOT NULL)) \
+    OR EXISTS (\
+        SELECT 1 FROM period_validation v JOIN person p ON p.id = $1 \
+        WHERE v.reopened_at IS NULL AND v.period_end >= p.created_at::date \
+          AND v.site_id IN (SELECT site_id FROM role_assignment \
+                            WHERE person_id = $1 AND site_id IS NOT NULL))";
+
+/// Deletes a person that has no history, with their setup rows (roles and site links,
+/// enrollment tokens and codes, devices, push subscriptions, work schedule, e-mail check). The
+/// foreign keys are the guard: any other row that refers to the person makes the delete fail and
+/// the answer is [`DeleteOutcome::HasHistory`], as it is for the unlinked history above. The transaction is then aborted: roll back.
+pub async fn delete_without_history(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
+    let unlinked: bool = sqlx::query_scalar(HAS_UNLINKED_HISTORY)
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if unlinked {
+        return Ok(DeleteOutcome::HasHistory);
+    }
+    for statement in SETUP_DELETES {
+        let deleted = sqlx::query(statement).bind(id).execute(&mut *conn).await;
+        match deleted {
+            Ok(_) => {}
+            // Deliberate guard: a table added later that refers to a person blocks the delete.
+            Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+                return Ok(DeleteOutcome::HasHistory);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    match sqlx::query("DELETE FROM person WHERE id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(done) if done.rows_affected() > 0 => Ok(DeleteOutcome::Deleted),
+        Ok(_) => Ok(DeleteOutcome::NotFound),
+        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+            Ok(DeleteOutcome::HasHistory)
+        }
+        Err(e) => Err(e.into()),
+    }
 }

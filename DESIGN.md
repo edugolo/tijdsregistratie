@@ -222,13 +222,14 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
   opens the app.
 - Staff get the same card in Instellingen, "Mijn toestellen", under the device list, left-aligned
   and as wide as the settings cards, the button at its own width. Managers (also with HR) read
-  "Krijg een melding als iemand van je vestiging vroeger of later stopt, en wanneer een
-  opvolgingsperiode afloopt."; HR only "Krijg een melding wanneer een opvolgingsperiode afloopt.";
+  "Krijg een melding als iemand van je vestiging vroeger of later stopt of vergeet te stoppen, en
+  wanneer een opvolgingsperiode afloopt."; HR only "Krijg een melding wanneer een opvolgingsperiode afloopt.";
   somebody who is both reads the manager text ending "... afloopt voor alle vestigingen."; an
   admin without a manager or HR role gets no card (no notices). It is the same subscription
   whatever the roles, one switch per person. The notices read "Vroeger gestopt" / "Later gestopt" with "Jan Peeters
   stopte 25 min vroeger dan het contract." (plus "Er is een reden." when there is one) and open
-  Vandaag, and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
+  Vandaag, "Nog niet gestopt" with "Jan Peeters is om 07:42 gestart en nog niet gestopt." (30
+  minutes after the employee's own "Nog aan het werk?" went out; opens Vandaag), and "Opvolging klaar" with "3 mensen werkten te veel of te weinig in de week van ma 2 mrt
   tot zo 8 mrt." which opens Uren, Opvolging (`/beheer/uren?tab=opvolging`).
 - When the admin switched the e-mail channel on, the "Meldingen" area gets a second compact card
   "E-mailadres voor meldingen" (same look; on E4 under "Meldingen", for staff in Instellingen, Mijn

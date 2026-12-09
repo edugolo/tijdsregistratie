@@ -42,24 +42,6 @@ audited.
   whether a personal agreement needs a second approval); whether a higher level can lock a setting
   so it cannot be overridden below.
 
-### Forgot to stop: manager notice
-
-The employee gets "Nog aan het werk?" when the day runs past the contract plus margin plus 30
-minutes. Still to do: tell the manager too when the employee does not react.
-
-### E-mail follow-ups
-
-- **Mail servers without basic authentication.** Some providers turn SMTP AUTH with a user name and
-  password off (Microsoft 365 by default from December 2026). The app stays vendor neutral: no
-  provider-specific login such as OAuth. Such an organisation uses an SMTP relay of its provider
-  (for example a connector restricted to the server's address) or any other standard SMTP service.
-  Document this for operators.
-- **Sharper error classification.** The SMTP library does not say which command a 5xx answer
-  belongs to: read the enhanced status code (5.1.x for the recipient, 5.7.x for the sender or a
-  policy) so a refused sender stops the run instead of dropping notices, and a full mailbox (552)
-  does not stop mail for everyone else. Try every checked address of the mail server in turn
-  instead of only the first.
-
 ### Open questions for the organisation
 
 - **Days off in the payroll export.** Today a day off (public holiday, collective closure, bridge

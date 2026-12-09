@@ -23,6 +23,7 @@ use super::location_hint::LocationHint;
 use super::map::matches_query;
 use super::people::Confirmable;
 use super::timing::{date_label, local_ms, time_label, today_date};
+use super::unsaved::{text_changed, use_unsaved, use_unsaved_guard};
 use crate::api::hours::{
     CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayHoursDto,
     EffectiveEventDto, ExportedBatchDto, PersonHoursDto, ValidationDto, correct, day_detail, hours,
@@ -91,6 +92,7 @@ pub fn StaffHoursPage(tab: Option<String>) -> Element {
         HoursTab::Overview
     };
     let mut tab = use_signal(move || first);
+    let guard = use_unsaved_guard();
     let mut focus = use_signal(|| None::<Focus>);
     // The server refuses the export for managers; the tab is not rendered for them either.
     let current = if can_export || tab() != HoursTab::Export {
@@ -119,7 +121,7 @@ pub fn StaffHoursPage(tab: Option<String>) -> Element {
                     r#type: "button",
                     class: if option == current { "st-filter st-filter-active" } else { "st-filter" },
                     aria_current: if option == current { "page" } else { "false" },
-                    onclick: move |_| tab.set(option),
+                    onclick: move |_| guard.run(move || tab.set(option)),
                     "{label}"
                 }
             }
@@ -179,6 +181,7 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
     let generation = use_signal(|| 0u32);
     let mut query = use_signal(String::new);
     let mut selected = use_signal(|| None::<(Uuid, NaiveDate)>);
+    let guard = use_unsaved_guard();
 
     let range = move || match preset() {
         Preset::Custom => parse_date(&custom_from())
@@ -378,7 +381,11 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                                             (id == person.person_id).then_some(date)
                                         }),
                                         person,
-                                        on_open: move |target| selected.set(Some(target)),
+                                        on_open: move |target| {
+                                            if selected() != Some(target) {
+                                                guard.run(move || selected.set(Some(target)));
+                                            }
+                                        },
                                     }
                                 }
                             }
@@ -398,7 +405,7 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                         site: site(),
                         generation,
                         can_reopen: ctx.can_view_all_sites(),
-                        on_close: move |_| selected.set(None),
+                        on_close: move |_| guard.run(move || selected.set(None)),
                         on_changed: move |_| reload(),
                     }
                 }
@@ -634,6 +641,9 @@ fn ValidationBar(
     let mut forcing = use_signal(|| false);
     let mut reason = use_signal(String::new);
     let mut reason_problem = use_signal(|| None::<&'static str>);
+    use_unsaved("reopen-reason", move || {
+        forcing() && !reason.read().trim().is_empty()
+    });
     let range = validation_range(from, to, today);
     let spans: Vec<(NaiveDate, NaiveDate)> = validations.iter().map(|v| (v.from, v.to)).collect();
     let state = range.map_or(Coverage::None, |(a, b)| coverage(&spans, a, b));
@@ -947,6 +957,7 @@ fn DayPanel(
         day_detail(person_id, date)
     });
     let mut action = use_signal(|| None::<Action>);
+    let guard = use_unsaved_guard();
     let mut reopening = use_signal(|| false);
     let message = use_signal(|| None::<String>);
     let refresh = move || on_changed.call(());
@@ -975,7 +986,11 @@ fn DayPanel(
                             action: action(),
                             reopening: reopening(),
                             can_reopen: can_reopen && reopen_site.is_some(),
-                            on_action: move |next| action.set(next),
+                            on_action: move |next| match next {
+                                // Another form replaces the one that is open; closing it is a cancel.
+                                Some(_) => guard.run(move || action.set(next)),
+                                None => action.set(None),
+                            },
                             on_ask_reopen: move |ask| reopening.set(ask),
                             on_reopen: move |_| {
                                 let Some(site_id) = reopen_site else { return };
@@ -1222,9 +1237,15 @@ fn CorrectionForm(
         }
         Action::Add => None,
     };
-    let mut time = use_signal(|| target.map(|e| time_label(e.at)).unwrap_or_default());
+    let initial_time = target.map(|e| time_label(e.at)).unwrap_or_default();
+    let mut time = use_signal(|| initial_time.clone());
     let mut kind = use_signal(|| EventKind::Stop);
     let mut reason = use_signal(String::new);
+    use_unsaved("correction", move || {
+        text_changed(&time.read(), &initial_time)
+            || kind() != EventKind::Stop
+            || !reason.read().trim().is_empty()
+    });
     let mut problem = use_signal(|| None::<&'static str>);
     let mut busy = use_signal(|| false);
     let message = use_signal(|| None::<String>);

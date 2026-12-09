@@ -137,6 +137,18 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
   The scope is `StaffScope { kind: Admin | Hr | Manager, site_ids }` with `can_view_all_sites()`,
   `can_manage_settings()` and `can_grant_role(role)`; future hour views and exports for all sites
   check `can_view_all_sites()`.
+- Removing a person (decided 2026-12-08): `delete_person` deletes a person that was added or linked
+  by mistake, with their setup rows only (role assignments and site links, enrollment tokens and
+  codes, passkeys, push subscriptions, work schedule, e-mail check), in one transaction under the
+  admin-change lock, with the same scope checks as deactivating, plus a recent passkey check when
+  the person is staff or has a device; not yourself, not the last working admin. Everything else that refers to a person is history (time events, notes,
+  corrections, validations, messages, exports, API keys, days off, impersonation, event notices):
+  the foreign key refuses the delete and the answer is 409, so a table added later can never be
+  wiped by accident. Two kinds of history have no foreign key and are checked explicitly: audit
+  rows with the person as actor, and an exported batch or active validation of one of their
+  schools that ends on or after the day they were created (such a period lists them). The
+  person is then deactivated instead. The audit row `person.deleted`
+  holds ids only (audit_log has no foreign key to person). Unlinking a school asks first.
 - Every server function checks scope on the server.
 - Every manager/admin mutation writes an audit row (who, what, when; ids only, no plaintext personal data).
   Role and site changes record the new role (`role:<name>`) and the added/removed site ids
@@ -763,7 +775,7 @@ the channel: build a `push::Notice`, call `server::push::Sender::send`.
 
 ## Web Push for managers
 
-Two more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
+Three more notices on the same channel (`server::staff_notices`, scheduler every minute, started next
 to `forgot_stop`; shared loop `push::spawn_scheduler` and delivery `push::Deliveries`). Never in a
 request: clocking does not wait for push.
 
@@ -785,6 +797,29 @@ request: clocking does not wait for push.
   is not told about their own correction. Claims are one `INSERT ... unnest ... ON CONFLICT DO
   NOTHING RETURNING` per run, and only people with a recorded stop in the last 2 hours have their
   day worked out.
+- **Forgot to stop, for managers.** When an employee's day is still open 30 minutes
+  (`MANAGER_DELAY_MINUTES`) after their own "Nog aan het werk?" notice went out without a
+  reaction, the managers of the school that decides the day get one notice per open start. For an
+  employee who cannot get notices themselves (no subscription, no usable e-mail), the 30 minutes
+  count from the moment the notice would have been due. Decision, both on a day status
+  (`staff::day_statuses`) at `now` with `forgot_stop == Some(since)` and `open_start` set:
+  an employee who is reachable (`reachable_people`) needs a `push_notice_sent` row of kind
+  `forgot-stop` for today (`notice_sent_at`) with `since <= sent_at <= now - 30 min`, so the notice
+  was sent in this very stretch (somebody who was nudged, stopped and came back past the limit is
+  not reported); an employee who is not reachable needs the status at `now` minus 30 minutes to
+  say `Some(since)` too, with `since` not after that moment (`day_statuses` looks at all events of
+  the local day, so an earlier answer is only trusted for a start that already existed then); it is
+  only asked for those with a signal now. Limit: a notice that would fall due after 23:30 local
+  time is not sent (the next day's statuses no longer see the open day; it shows as "Niet gestopt"
+  on Vandaag). Candidates are the employees of the managers' schools whose last recorded event is a
+  start of today (`time_event::people_with_open_start_since`) or who have a correction today
+  (`correction::between`, for a start added by a correction); ids only. Recipients as for stops
+  (`deciding_managers`): managers of `day_site`, else the person's current schools, never the
+  employee, not HR or admins. Claim per (manager, `DayStatus::open_start`, kind
+  `forgot-stop-manager`) in `push_event_notice`; `open_start` is the key of the effective event that
+  opened the stretch (the raw event, or the addition of a correction), released when nothing was
+  delivered, kept when the name cannot be decrypted. Payload: "Nog niet gestopt", "{name} is om
+  {start} gestart en nog niet gestopt.", tag `forgot-stop-manager-{event id}`, url `/beheer`.
 - **Follow-up period closed.** On the first day of a new period (`closed_on_eve`), from 07:00
   organisation time, per recipient: HR members (all active schools) and managers (their schools;
   somebody both is HR), per period kind among the schools' effective periods (a school's own
@@ -797,7 +832,7 @@ request: clocking does not wait for push.
   `/beheer/uren` opens the tab). Missed when the server is down the whole first day.
 - **Switch**: one per person (the existing subscription); the "Meldingen" card is shown to staff in
   Instellingen, Mijn toestellen, with the text of what they can get (`StaffContext.notices`):
-  managers (also with HR) the full text, HR only "Krijg een melding wanneer een opvolgingsperiode
+  managers (also with HR) the full text (early or late stops, forgotten stops, a closed period), HR only "Krijg een melding wanneer een opvolgingsperiode
   afloopt.", an admin without manager or HR role no card. No per-kind settings yet.
 - **Delivery limits**: all schedulers share one limit of 4 people at a time (in the `Sender`); a
   queued delivery is never cancelled when a run ends early, and an error for one person is logged
@@ -969,7 +1004,8 @@ scope: a per-person opt-out or choice of channel**; that comes with the later se
   so the next run tries again and a notice goes at most once. Without Web Push configured (no
   `VAPID_*`) the schedulers still run and every reachable person is mailed.
 - **Mail**: `server::mail`. `Mailer` trait (`SmtpMailer` over `lettre` with tokio and rustls, ring;
-  no native-tls, no OpenSSL; a fake in tests); one connection per mail, 10 seconds per command.
+  no native-tls, no OpenSSL; a fake in tests); one connection per mail (login, MAIL FROM, RCPT TO and DATA
+  driven by the app, so a refusal is classified by the step it came from), 30 seconds per mail.
   A `push::Notice` becomes the mail: the title is the subject, the text and "Open de app: {origin}{url}"
   the body, plain text only (no HTML, images or tracking). Deliveries share the existing limits
   (4 people at a time, `Deliveries`). Logs carry person ids and the outcome (`invalid` or `failed`),

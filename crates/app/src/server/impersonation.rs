@@ -127,6 +127,7 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/staff/enrollment/status",
     "/api/staff/members/add",
     "/api/staff/people/active",
+    "/api/staff/people/delete",
     "/api/staff/people/role",
     "/api/staff/people/sites",
 ];

@@ -10,6 +10,7 @@ use super::signals::{
     FollowUpSelect, INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput,
     StopAfterInput, validate_school,
 };
+use super::unsaved::DiscardNotice;
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -577,25 +578,9 @@ fn SiteEditorPanel(
                 }
             }
             if state.pending().is_some() {
-                div { class: "st-notice st-notice-warn", role: "alertdialog", aria_label: fl!(LANGUAGE_LOADER, "sites-discard-title"),
-                    Icon { kind: IconKind::Alert, size: 20 }
-                    div { class: "st-form",
-                        p { {fl!(LANGUAGE_LOADER, "sites-discard-body")} }
-                        div { class: "st-inline",
-                            button {
-                                class: "st-btn st-btn-danger",
-                                r#type: "button",
-                                onclick: move |_| on_switch.call(()),
-                                {fl!(LANGUAGE_LOADER, "sites-discard-confirm")}
-                            }
-                            button {
-                                class: "st-btn st-btn-ghost",
-                                r#type: "button",
-                                onclick: move |_| editor.write().keep_editing(),
-                                {fl!(LANGUAGE_LOADER, "sites-discard-keep")}
-                            }
-                        }
-                    }
+                DiscardNotice {
+                    on_discard: move |_| on_switch.call(()),
+                    on_keep: move |_| editor.write().keep_editing(),
                 }
             }
             form {

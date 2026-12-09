@@ -1,6 +1,6 @@
 //! Platform detection and PWA install helpers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use dioxus::core::Runtime;
 use js_sys::{Function, Reflect};
@@ -146,6 +146,19 @@ pub fn page_is_visible(visibility_state: Option<&str>) -> bool {
     visibility_state == Some("visible")
 }
 
+/// What `document.visibilityState` says; `None` when it cannot be read.
+fn visibility_state(document: &web_sys::Document) -> Option<String> {
+    Reflect::get(document.as_ref(), &"visibilityState".into())
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
+/// Whether the page is on screen right now.
+pub fn is_page_visible() -> bool {
+    let document = web_sys::window().and_then(|w| w.document());
+    page_is_visible(document.as_ref().and_then(visibility_state).as_deref())
+}
+
 /// Calls `on_visible` whenever the page becomes visible again (the app returns to the
 /// foreground). Call it once, early, from inside the Dioxus runtime: the callback then runs
 /// there too, through `Runtime::wrap_closure`. Listens for as long as the page lives.
@@ -155,11 +168,7 @@ pub fn on_visible(on_visible: impl Fn() + 'static) {
     };
     let page = document.clone();
     let on_change = Runtime::wrap_closure(move |_: web_sys::Event| {
-        let state: String = Reflect::get(page.as_ref(), &"visibilityState".into())
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_default();
-        if page_is_visible(Some(state.as_str())) {
+        if page_is_visible(visibility_state(&page).as_deref()) {
             on_visible();
         }
     });
@@ -174,6 +183,9 @@ thread_local! {
     /// The deferred `beforeinstallprompt` event, once captured.
     static INSTALL_EVENT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
     static LISTENING: RefCell<bool> = const { RefCell::new(false) };
+    /// Whether a screen has changes that are not saved yet.
+    static UNSAVED_CHANGES: Cell<bool> = const { Cell::new(false) };
+    static UNLOAD_GUARDED: Cell<bool> = const { Cell::new(false) };
     /// The `(display-mode: standalone)` query, kept alive for its change listener.
     static STANDALONE_QUERY: RefCell<Option<web_sys::MediaQueryList>> = const { RefCell::new(None) };
     /// The one listener of [`on_install_change`].
@@ -236,6 +248,38 @@ pub fn init_install_prompt() {
     }
 }
 
+/// Says whether a screen has changes that are not saved yet; the browser asks before the page
+/// is left or reloaded for as long as this is true (see [`init_before_unload`]).
+pub fn set_unsaved_changes(on: bool) {
+    UNSAVED_CHANGES.with(|flag| flag.set(on));
+}
+
+pub fn has_unsaved_changes() -> bool {
+    UNSAVED_CHANGES.with(Cell::get)
+}
+
+/// Makes the browser ask before the page is left or reloaded while [`has_unsaved_changes`]. The
+/// browser shows its own text. Call once, early; repeated calls are no-ops.
+pub fn init_before_unload() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    if UNLOAD_GUARDED.with(|guarded| guarded.replace(true)) {
+        return;
+    }
+    let on_unload = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        if has_unsaved_changes() {
+            event.prevent_default();
+            // Older browsers ask only when this is set.
+            let _ = Reflect::set(&event, &"returnValue".into(), &"".into());
+        }
+    });
+    let _ =
+        window.add_event_listener_with_callback("beforeunload", on_unload.as_ref().unchecked_ref());
+    // Lives for the whole page.
+    on_unload.forget();
+}
+
 /// True when a captured install prompt is available (Android Chrome and similar).
 pub fn can_prompt_install() -> bool {
     INSTALL_EVENT.with(|e| e.borrow().is_some())
@@ -296,6 +340,15 @@ mod tests {
         assert!(!page_is_visible(Some("hidden")));
         assert!(!page_is_visible(Some("prerender")));
         assert!(!page_is_visible(None));
+    }
+
+    #[test]
+    fn unsaved_changes_are_remembered_until_cleared() {
+        assert!(!has_unsaved_changes());
+        set_unsaved_changes(true);
+        assert!(has_unsaved_changes());
+        set_unsaved_changes(false);
+        assert!(!has_unsaved_changes());
     }
 
     #[test]

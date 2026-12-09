@@ -6,11 +6,12 @@
 use dioxus::prelude::*;
 
 use super::flow::SIGN_IN;
-use super::load::{Loaded, Skeleton, use_loaded, use_loaded_quiet};
+use super::load::{Loaded, REFRESH_MS, Skeleton, use_loaded, use_loaded_quiet};
+use super::unsaved::{GuardDialog, use_unsaved_guard_provider};
 use crate::api::auth::logout;
 use crate::api::staff::{StaffContext, staff_context, today_signal_count};
 use crate::client::Route;
-use crate::client::employee::use_org_name;
+use crate::client::employee::{foreground, use_org_name, use_visible_interval};
 use crate::client::i18n::LANGUAGE_LOADER;
 use crate::client::impersonation::{ImpersonationBanner, ImpersonationCtx};
 use i18n_embed_fl::fl;
@@ -71,6 +72,7 @@ pub fn nav_items() -> Vec<StaffNav> {
 pub fn StaffLayout() -> Element {
     let context = use_loaded(staff_context);
     use_context_provider(|| StaffReload(context));
+    let guard = use_unsaved_guard_provider();
     let ctx = context.get();
     let active = StaffNav::of(&use_route::<Route>());
     let items = nav_items();
@@ -98,6 +100,13 @@ pub fn StaffLayout() -> Element {
         today_signal_count()
     });
     let signals = count.get().unwrap_or(0);
+    // The badge follows the day: again every minute on screen and when the app comes back.
+    use_visible_interval(REFRESH_MS, move || count.reload());
+    use_effect(move || {
+        if foreground() > 0 {
+            count.reload();
+        }
+    });
     rsx! {
         document::Stylesheet { href: STAFF_CSS }
         div { class: "st-shell",
@@ -109,9 +118,20 @@ pub fn StaffLayout() -> Element {
                 }
                 nav { class: "st-nav", aria_label: fl!(LANGUAGE_LOADER, "staff-nav-label"),
                     for item in items {
-                        Link {
+                        a {
                             key: "{item.label()}",
-                            to: item.path(),
+                            href: item.path(),
+                            // Leaving with unsaved changes asks first.
+                            onclick: move |e: MouseEvent| {
+                                // Ctrl, Cmd or Shift: the browser opens a new tab or window.
+                                if !e.modifiers().is_empty() {
+                                    return;
+                                }
+                                e.prevent_default();
+                                guard.run(move || {
+                                    navigator().push(item.path());
+                                });
+                            },
                             class: if Some(item) == active { "st-tab st-tab-active" } else { "st-tab" },
                             "aria-current": if Some(item) == active { "page" } else { "false" },
                             // A label on the link itself: hidden text inside it gets a stray
@@ -148,6 +168,7 @@ pub fn StaffLayout() -> Element {
                     }
                 }
             }
+            GuardDialog {}
             main { class: "st-main",
                 match ctx {
                     Some(ctx) => rsx! {

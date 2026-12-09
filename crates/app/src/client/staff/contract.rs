@@ -6,9 +6,10 @@ use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
-use super::hours_fmt::{format_hhmm, parse_hhmm};
+use super::hours_fmt::{format_hhmm, parse_hhmm, tidy_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
+use super::unsaved::{text_changed, texts_changed, use_unsaved};
 use crate::api::hours::{
     ContractDto, ContractTypeDto, contract_types, person_contract, set_contract,
     set_payroll_number, set_person_contract_type,
@@ -158,6 +159,15 @@ fn ContractForm(
         .unwrap_or_default();
     let mut texts = use_signal(|| week.map(format_hhmm));
     let mut payroll = use_signal(|| contract.payroll_number.clone().unwrap_or_default());
+    // What the server has, to tell unsaved input from saved.
+    let mut saved_texts = use_signal(|| week.map(format_hhmm));
+    let mut saved_payroll = use_signal(|| contract.payroll_number.clone().unwrap_or_default());
+    use_unsaved("contract-week", move || {
+        texts_changed(&texts.read()[..], &saved_texts.read()[..])
+    });
+    use_unsaved("contract-payroll", move || {
+        text_changed(&payroll.read(), &saved_payroll.read())
+    });
     let mut revealed = use_signal(|| false);
     let mut week_problem = use_signal(|| false);
     let mut payroll_problem = use_signal(|| None::<String>);
@@ -238,9 +248,13 @@ fn ContractForm(
                     return;
                 };
                 week_problem.set(false);
+                let typed = texts.read().clone();
                 spawn(async move {
                     match set_contract(person_id, minutes).await {
-                        Ok(()) => saved.set(Some("contract")),
+                        Ok(()) => {
+                            saved_texts.set(typed);
+                            saved.set(Some("contract"));
+                        }
                         Err(e) => report_error(&e, message),
                     }
                 });
@@ -260,6 +274,11 @@ fn ContractForm(
                             aria_invalid: week_problem() && parse_hhmm(&texts.read()[index]).is_none() && !texts.read()[index].trim().is_empty(),
                             value: "{texts.read()[index]}",
                             oninput: move |e| texts.write()[index] = e.value(),
+                            // `0830` reads as `8:30` once the field is left.
+                            onblur: move |_| {
+                                let tidy = tidy_hhmm(&texts.read()[index]);
+                                texts.write()[index] = tidy;
+                            },
                         }
                     }
                 }
@@ -291,10 +310,14 @@ fn ContractForm(
                     return;
                 };
                 payroll_problem.set(None);
+                let typed = payroll.read().clone();
                 spawn(async move {
                     let mut payroll_problem = payroll_problem;
                     match set_payroll_number(person_id, number).await {
-                        Ok(()) => saved.set(Some("payroll")),
+                        Ok(()) => {
+                            saved_payroll.set(typed);
+                            saved.set(Some("payroll"));
+                        }
                         Err(e) if error_code(&e) == Some(409) => {
                             payroll_problem.set(Some(fl!(LANGUAGE_LOADER, "contract-err-taken")));
                         }

@@ -187,6 +187,10 @@ pub struct DayStatus {
     /// The start that is still open when this person should be nudged to stop (see
     /// [`domain::forgot_stop_since`]); filled in by [`day_statuses`].
     pub forgot_stop: Option<DateTime<Utc>>,
+    /// The id of the effective event (the raw event, or the addition of a correction) that opened
+    /// the stretch `forgot_stop` is about; filled in by [`day_statuses`], `Some` exactly when
+    /// `forgot_stop` is.
+    pub open_start: Option<Uuid>,
     /// When the stop that `stop` is about was recorded; filled in by [`day_statuses`]. `None` when
     /// a correction made or moved that stop: a manager is not told about their own correction.
     pub stop_at: Option<DateTime<Utc>>,
@@ -212,6 +216,7 @@ pub fn day_status(
             flagged: None,
             stop: None,
             forgot_stop: None,
+            open_start: None,
             stop_at: None,
             day_site: None,
         };
@@ -231,6 +236,7 @@ pub fn day_status(
         flagged,
         stop: None,
         forgot_stop: None,
+        open_start: None,
         stop_at: None,
         day_site: None,
     }
@@ -724,6 +730,12 @@ pub(super) async fn day_statuses(
                 FORGOT_STOP_GRACE_MINUTES,
                 now,
             );
+            let open_start = forgot_stop.and_then(|since| {
+                t.effective
+                    .iter()
+                    .find(|e| e.event.kind == EventKind::Start && e.event.at == since)
+                    .map(|e| e.key)
+            });
             let stop_at = stop
                 .and(t.effective.last())
                 .filter(|last| !last.corrected)
@@ -733,6 +745,7 @@ pub(super) async fn day_statuses(
                 flagged,
                 stop,
                 forgot_stop,
+                open_start,
                 stop_at,
                 day_site: site,
             }
@@ -939,6 +952,39 @@ pub async fn set_person_active(
     if !person::set_active(&mut *tx, person_id, active).await? {
         return Err(StaffError::NotFound);
     }
+    commit(tx).await
+}
+
+/// Removes a person that was set up by mistake, with their roles, site links and devices. Only
+/// possible while nothing refers to them (no registrations, corrections, messages, ...): then
+/// the answer is a conflict and the person stays, to be deactivated instead.
+/// Staff, and anyone with a device, need a recent passkey check of the caller first.
+pub async fn delete_person(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+    reauth: Reauth,
+) -> Result<()> {
+    check_person(env, scope, person_id).await?;
+    if person_id == scope.person_id {
+        return Err(StaffError::Invalid("self"));
+    }
+    let roles = role::roles_of(env.pool, person_id).await?;
+    if role::scope_from_roles(person_id, &roles).is_some()
+        || passkey::count_active(env.pool, person_id).await? > 0
+    {
+        require_reauth(reauth)?;
+    }
+    let mut tx = begin(env).await?;
+    role::lock_admin_changes(&mut tx).await?;
+    roles_for_change(env, scope, &mut tx, person_id).await?;
+    keep_one_working_admin(&mut tx, person_id).await?;
+    match person::delete_without_history(&mut tx, person_id).await? {
+        person::DeleteOutcome::Deleted => {}
+        person::DeleteOutcome::HasHistory => return Err(StaffError::Conflict("has_history")),
+        person::DeleteOutcome::NotFound => return Err(StaffError::NotFound),
+    }
+    audit(&mut *tx, scope, "person.deleted", "person", person_id, &[]).await?;
     commit(tx).await
 }
 
@@ -2581,6 +2627,314 @@ mod tests {
         set_person_active(&e, &s.admin, s.emp_b, false)
             .await
             .unwrap();
+    }
+
+    async fn rows_of(pool: &PgPool, table: &str, person_id: Uuid) -> i64 {
+        // Test-only: `table` is always a literal from the test itself.
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE person_id = $1"
+        )))
+        .bind(person_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn person_exists(pool: &PgPool, id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM person WHERE id = $1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Everything that is only there because the person was set up.
+    const SETUP_TABLES: [&str; 7] = [
+        "role_assignment",
+        "enrollment_token",
+        "passkey",
+        "push_subscription",
+        "push_notice_sent",
+        "work_schedule",
+        "email_verification",
+    ];
+
+    async fn give_setup_rows(pool: &PgPool, e: &StaffEnv<'_>, s: &Seed, person_id: Uuid) {
+        start_enrollment(e, &s.admin, person_id, fresh())
+            .await
+            .unwrap();
+        passkey::insert(pool, person_id, b"setup-passkey", serde_json::json!({}))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO push_subscription (person_id, endpoint_enc, keys_enc, endpoint_hash) \
+             VALUES ($1, '\\x01', '\\x02', '\\x03')",
+        )
+        .bind(person_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO push_notice_sent (person_id, kind, day) VALUES ($1, 'x', now())")
+            .bind(person_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO work_schedule (person_id, weekday, minutes) VALUES ($1, 1, 480)")
+            .bind(person_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO email_verification (person_id, code_hmac, expires_at, issued_on, issued_today) \
+             VALUES ($1, '\\x01', now(), now(), 1)",
+        )
+        .bind(person_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_removes_a_fresh_person_with_all_setup_rows_and_audits(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        give_setup_rows(&pool, &e, &s, s.emp_a).await;
+        for table in SETUP_TABLES {
+            assert_eq!(rows_of(&pool, table, s.emp_a).await, 1, "{table} before");
+        }
+        delete_person(&e, &s.mgr_a, s.emp_a, fresh()).await.unwrap();
+        for table in SETUP_TABLES {
+            assert_eq!(rows_of(&pool, table, s.emp_a).await, 0, "{table}");
+        }
+        assert!(!person_exists(&pool, s.emp_a).await);
+        assert!(
+            audit_actions(&pool)
+                .await
+                .ends_with(&["person.deleted".to_string()])
+        );
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, s.emp_a, fresh())
+                .await
+                .unwrap_err(),
+            // A person who is gone is out of every scope; existence is not revealed.
+            StaffError::Forbidden
+        );
+    }
+
+    /// The person stays complete: the refusal changes nothing, not even their setup rows.
+    async fn assert_kept(pool: &PgPool, e: &StaffEnv<'_>, scope: &StaffScope, person_id: Uuid) {
+        assert_eq!(
+            delete_person(e, scope, person_id, fresh())
+                .await
+                .unwrap_err(),
+            StaffError::Conflict("has_history")
+        );
+        assert!(person_exists(pool, person_id).await);
+        assert!(person::is_active(pool, person_id).await.unwrap());
+        assert_eq!(rows_of(pool, "role_assignment", person_id).await, 1);
+        assert!(
+            !audit_actions(pool)
+                .await
+                .contains(&"person.deleted".to_string())
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_with_a_registration_is_refused(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        sqlx::query(
+            "INSERT INTO time_event (id, person_id, kind, server_ts, zone_status, site_id) \
+             VALUES ($1, $2, 'start', now(), 'in_zone', $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(s.emp_a)
+        .bind(s.site_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
+        assert_eq!(rows_of(&pool, "time_event", s.emp_a).await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_with_other_history_is_refused(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Authored a message.
+        sqlx::query("INSERT INTO message (author_id, audience) VALUES ($1, 'organisation')")
+            .bind(s.emp_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
+        // Created another person.
+        let made = mk_person(&pool, &k, "Gemaakt Door").await;
+        sqlx::query("UPDATE person SET created_by = $1 WHERE id = $2")
+            .bind(s.emp_b)
+            .bind(made)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_kept(&pool, &e, &s.admin, s.emp_b).await;
+        // Acted in the audit trail, which has no foreign key.
+        let actor = mk_person(&pool, &k, "Actor Persoon").await;
+        role::assign(&pool, actor, Role::Employee, Some(s.site_a), None)
+            .await
+            .unwrap();
+        audit::record(&pool, Some(actor), "x.y", "person", None, &[])
+            .await
+            .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, actor).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_in_an_exported_period_of_their_school_is_refused(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        sqlx::query(
+            "INSERT INTO export_batch (profile, profile_sha256, period_from, period_to, \
+             site_ids, time_basis, row_count, sha256) \
+             VALUES ('generic-csv', repeat('a', 64), '2026-01-01', current_date, $1, \
+             'registered', 0, repeat('b', 64))",
+        )
+        .bind(vec![s.site_a])
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
+        // An export of another school does not concern a person of this one.
+        delete_person(&e, &s.admin, s.emp_b, fresh()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_in_a_validated_period_is_refused_until_it_is_reopened(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        sqlx::query(
+            "INSERT INTO period_validation (site_id, period_start, period_end, validated_by) \
+             VALUES ($1, '2026-01-01', current_date, $2)",
+        )
+        .bind(s.site_a)
+        .bind(s.mgr_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
+        sqlx::query("UPDATE period_validation SET reopened_by = $1, reopened_at = now()")
+            .bind(s.mgr_a_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        delete_person(&e, &s.mgr_a, s.emp_a, fresh()).await.unwrap();
+        assert!(!person_exists(&pool, s.emp_a).await);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_is_scoped(pool: PgPool) {
+        let k = keys();
+        let w = world(&pool, &k).await;
+        let e = env(&pool, &k);
+        let s = &w.s;
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, s.emp_b, fresh())
+                .await
+                .unwrap_err(),
+            StaffError::Forbidden
+        );
+        // Linked to a school in scope and one out of scope.
+        let both = mk_person(&pool, &k, "Beide Scholen").await;
+        for site in [s.site_a, s.site_b] {
+            role::assign(&pool, both, Role::Employee, Some(site), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, both, fresh())
+                .await
+                .unwrap_err(),
+            StaffError::Forbidden
+        );
+        // A manager does not delete a manager or an admin, HR does not delete HR or an admin.
+        let manager = fresh_target(&pool, &k, &w, Target::Manager).await;
+        assert_eq!(
+            delete_person(&e, &s.mgr_a, manager, fresh())
+                .await
+                .unwrap_err(),
+            StaffError::Forbidden
+        );
+        for kind in [Target::Hr, Target::Admin] {
+            let target = fresh_target(&pool, &k, &w, kind).await;
+            assert_eq!(
+                delete_person(&e, &w.hr, target, fresh()).await.unwrap_err(),
+                StaffError::Forbidden
+            );
+            assert!(person_exists(&pool, target).await);
+        }
+        for id in [s.emp_b, both, manager] {
+            assert!(person_exists(&pool, id).await);
+        }
+        assert!(audit_actions(&pool).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_refuses_self_and_last_admin(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        assert!(matches!(
+            delete_person(&e, &s.admin, s.admin.person_id, fresh()).await,
+            Err(StaffError::Invalid(_))
+        ));
+        let other = mk_person(&pool, &k, "Olga Admin").await;
+        role::assign(&pool, other, Role::Admin, None, None)
+            .await
+            .unwrap();
+        passkey::insert(&pool, other, b"other-admin", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            delete_person(&e, &s.admin, other, fresh()).await,
+            Err(StaffError::Invalid(_))
+        ));
+        assert_eq!(rows_of(&pool, "role_assignment", other).await, 1);
+        assert!(audit_actions(&pool).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_needs_a_passkey_check_for_staff_and_devices(pool: PgPool) {
+        let k = keys();
+        let w = world(&pool, &k).await;
+        let e = env(&pool, &k);
+        let s = &w.s;
+        let manager = fresh_target(&pool, &k, &w, Target::Manager).await;
+        passkey::insert(&pool, s.emp_a, b"emp-a", serde_json::json!({}))
+            .await
+            .unwrap();
+        for reauth in unfresh() {
+            assert_eq!(
+                delete_person(&e, &s.admin, manager, reauth)
+                    .await
+                    .unwrap_err(),
+                StaffError::ReauthRequired
+            );
+            assert_eq!(
+                delete_person(&e, &s.mgr_a, s.emp_a, reauth)
+                    .await
+                    .unwrap_err(),
+                StaffError::ReauthRequired
+            );
+        }
+        // An employee without a device needs no check.
+        let [stale, _] = unfresh();
+        let nobody = fresh_target(&pool, &k, &w, Target::Employee).await;
+        delete_person(&e, &s.mgr_a, nobody, stale).await.unwrap();
+        assert!(person_exists(&pool, manager).await && person_exists(&pool, s.emp_a).await);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
