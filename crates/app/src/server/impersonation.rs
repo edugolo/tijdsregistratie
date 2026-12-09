@@ -58,6 +58,7 @@ pub const VIEW_ONLY_ALLOWED: &[&str] = &[
     "/api/hours/contract-types",
     "/api/hours/contract/get",
     "/api/hours/period-status",
+    "/api/staff/people/steering-groups",
 ];
 
 /// Every other server function: refused while looking along. Only so that the audit row names
@@ -70,6 +71,10 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/admin/signals",
     "/api/admin/site-groups",
     "/api/admin/site-groups/delete",
+    "/api/admin/steering-groups",
+    "/api/admin/steering-groups/active",
+    "/api/admin/steering-groups/delete",
+    "/api/admin/steering-groups/save",
     "/api/admin/site-groups/save",
     "/api/admin/sites",
     "/api/admin/sites/group",
@@ -130,6 +135,7 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/staff/people/delete",
     "/api/staff/people/role",
     "/api/staff/people/sites",
+    "/api/staff/people/steering-groups/set",
 ];
 
 /// The banner polls this one; it is not audited per request.
@@ -618,6 +624,7 @@ mod tests {
         "push",
         "setup",
         "staff",
+        "steering_groups",
     );
 
     /// Every server function route declared under `src/api`.
