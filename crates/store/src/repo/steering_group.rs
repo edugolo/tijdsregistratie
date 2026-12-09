@@ -233,6 +233,19 @@ pub async fn delete_unused(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOu
     }
 }
 
+/// The people that were ever linked to one of `group_ids`, at a site or as default, whatever the
+/// start date, sorted. A person whose later link changed the group is still listed: the days
+/// before that change may belong to the group.
+pub async fn people_ever_in<'e>(db: impl PgExecutor<'e>, group_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT person_id FROM person_steering_group \
+         WHERE steering_group_id = ANY($1) ORDER BY person_id",
+    )
+    .bind(group_ids)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The code and name of every group by id, deleted groups excepted.
 pub async fn labels<'e>(db: impl PgExecutor<'e>) -> Result<HashMap<Uuid, (String, String)>> {
     let rows: Vec<(Uuid, String, String)> =
