@@ -7,6 +7,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+
+- CI tests the same code once: a push to `main` no longer runs the CI workflow next to the
+  release workflow, and the release skips the gates when the merged code is exactly what its pull
+  request already passed. Release pull requests use a `wip/release-X.Y.Z` branch, because a
+  `release/...` branch starts the release workflow before the merge.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added
