@@ -13,16 +13,15 @@
 
 /* Icons inside fields (the dropdown chevron, the clock and calendar of time and date fields)
    sit as far from the right edge as from the top and bottom, in every staff (.st-input) and
-   setup (.su-input) field. A field is 48px high: a 6px-high chevron leaves 21px above and below,
-   a 16px picker icon 16px. */
+   setup (.su-input) field. The chevron is Lucide's chevron-down in the theme's
+   on-surface-variant colour (--md-select-chevron, from /theme.css); a 20px icon whose 10x5
+   stroke sits 16px + 5px from the right edge and centred in the 48px field. */
 select.st-input, select.su-input {
   appearance: none;
   padding-right: 48px;
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--md-on-surface-variant) 50%),
-    linear-gradient(135deg, var(--md-on-surface-variant) 50%, transparent 50%);
-  background-position: calc(100% - 27px) 50%, calc(100% - 21px) 50%;
-  background-size: 6px 6px;
+  background-image: var(--md-select-chevron);
+  background-position: right 16px center;
+  background-size: 20px 20px;
   background-repeat: no-repeat;
 }
 :is(.st-input, .su-input):is([type="time"], [type="date"]) { padding-right: 16px; }
