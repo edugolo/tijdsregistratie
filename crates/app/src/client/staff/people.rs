@@ -64,12 +64,24 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
             Link {
                 class: if messages_view { "st-filter" } else { "st-filter st-filter-active" },
                 to: LIST_VIEW,
+                onclick_only: true,
+                onclick: move |_| {
+                    guard.run(move || {
+                        navigator().push(LIST_VIEW);
+                    });
+                },
                 "aria-current": if messages_view { "false" } else { "page" },
                 {fl!(LANGUAGE_LOADER, "people-tab-overview")}
             }
             Link {
                 class: if messages_view { "st-filter st-filter-active" } else { "st-filter" },
                 to: MESSAGES_VIEW,
+                onclick_only: true,
+                onclick: move |_| {
+                    guard.run(move || {
+                        navigator().push(MESSAGES_VIEW);
+                    });
+                },
                 "aria-current": if messages_view { "page" } else { "false" },
                 {fl!(LANGUAGE_LOADER, "msg-view")}
             }
@@ -864,7 +876,7 @@ pub(super) fn ConfirmBar(
 #[component]
 fn YesNo(on_confirm: EventHandler<()>, on_cancel: EventHandler<()>, focus_no: bool) -> Element {
     rsx! {
-        div { class: "st-inline",
+        div { class: "st-inline st-confirm",
             button {
                 class: "st-btn st-btn-danger",
                 r#type: "button",
@@ -906,7 +918,7 @@ pub(super) fn Confirmable(
         };
     }
     rsx! {
-        div { class: "st-inline",
+        div { class: "st-inline st-confirm",
             span { class: "st-sub", {fl!(LANGUAGE_LOADER, "staff-confirm")} }
             YesNo { on_confirm, on_cancel, focus_no: false }
         }

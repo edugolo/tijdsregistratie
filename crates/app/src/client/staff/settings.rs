@@ -19,6 +19,7 @@ use super::signals::SignalsCard;
 use super::sites::{SaveRequest, SiteRow, SitesPage};
 use super::steering_groups::SteeringGroupsSection;
 use super::timing::{date_label, time_label};
+use super::unsaved::use_unsaved_guard;
 use crate::api::hours::set_site_cost_centre;
 use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_status};
 use crate::api::staff::{
@@ -91,6 +92,7 @@ pub fn StaffSettingsPage() -> Element {
     let ctx = use_staff_context();
     let available = Section::available(ctx.is_admin, ctx.is_hr);
     let mut section = use_signal(|| available[0]);
+    let guard = use_unsaved_guard();
     // The server refuses the other sections; they are also never rendered for this role.
     let current = if available.contains(&section()) {
         section()
@@ -108,7 +110,7 @@ pub fn StaffSettingsPage() -> Element {
                             r#type: "button",
                             class: if item == current { "st-filter st-filter-active" } else { "st-filter" },
                             aria_current: if item == current { "page" } else { "false" },
-                            onclick: move |_| section.set(item),
+                            onclick: move |_| guard.run(move || section.set(item)),
                             {item.label()}
                         }
                     }

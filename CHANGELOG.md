@@ -7,6 +7,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-09
+
+### Fixed
+
+- A selected or hovered row in a list stays inside the card's rounded corners.
+- The person panel lines up with the list next to it and has the same look as the other cards.
+- Secondary lines in lists (addresses, details) are no longer bold.
+- The manager label stays visible on a selected person.
+- "Zeker?" is centred on its Ja and Nee buttons; the red confirm button has readable text in
+  every theme.
+- Typed input in Instellingen is no longer lost without a question: switching sections or the
+  Mensen tabs asks first, for every settings form.
+
 ## [0.3.2] - 2026-12-09
 
 ### Fixed
@@ -305,7 +318,8 @@ passkeys, roles, hours, corrections, period validation, payroll export and the A
 - Clearer export feedback: why downloading is disabled, no empty exports, and the file name and
   row count after a download.
 
-[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/edugolo/tijdsregistratie/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/edugolo/tijdsregistratie/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/edugolo/tijdsregistratie/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.1...v0.3.0

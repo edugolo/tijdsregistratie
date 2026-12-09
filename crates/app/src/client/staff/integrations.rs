@@ -13,6 +13,7 @@ use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::people::Confirmable;
 use super::timing::{date_label, now_ms};
+use super::unsaved::{text_changed, use_unsaved};
 use crate::api::integrations::{
     ApiKeyDto, CreatedKeyDto, api_keys, create_api_key, revoke_api_key,
 };
@@ -313,6 +314,11 @@ fn KeyForm(
     let mut scopes = use_signal(Vec::<String>::new);
     let mut chosen_sites = use_signal(Vec::<Uuid>::new);
     let mut expiry = use_signal(|| Expiry::Days90);
+    use_unsaved("api-key-form", move || {
+        text_changed(&name.read(), "")
+            || !scopes.read().is_empty()
+            || !chosen_sites.read().is_empty()
+    });
     let mut problem = use_signal(|| None::<KeyFormError>);
     let mut busy = use_signal(|| false);
     let message = use_signal(|| None::<String>);

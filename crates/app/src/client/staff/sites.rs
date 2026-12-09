@@ -10,7 +10,7 @@ use super::signals::{
     FollowUpSelect, INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput,
     StopAfterInput, validate_school,
 };
-use super::unsaved::DiscardNotice;
+use super::unsaved::{DiscardNotice, use_unsaved};
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -550,6 +550,7 @@ fn SiteEditorPanel(
             .form()
             .is_none_or(|f| f.lat.trim().is_empty() && f.lng.trim().is_empty())
     });
+    use_unsaved("site-editor", move || editor.read().is_dirty());
     let state = editor.read().clone();
     let Some(raw) = state.form().cloned() else {
         return rsx! {};

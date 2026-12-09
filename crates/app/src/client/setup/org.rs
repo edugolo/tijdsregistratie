@@ -8,6 +8,7 @@ use super::{SETUP_CSS, field_error, org_input, platform};
 use crate::api::setup::{OrgSettingsInput, org_settings, save_org_settings};
 use crate::client::components::{Icon, PrimaryButton};
 use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::staff::unsaved::use_unsaved;
 use i18n_embed_fl::fl;
 
 /// `/beheer/organisatie`: edits the organisation fields of the setup wizard.
@@ -33,6 +34,11 @@ fn OrgForm(initial: OrgSettingsInput) -> Element {
     let short = use_signal(|| initial.short_name.clone());
     let color = use_signal(|| initial.brand_color.clone());
     let tz = use_signal(|| initial.timezone.clone());
+    // What the server has, to tell unsaved input from saved.
+    let mut stored = use_signal(|| initial.clone());
+    use_unsaved("org-settings", move || {
+        org_input(&name(), &short(), &color(), &tz()) != *stored.read()
+    });
     let mut busy = use_signal(|| false);
     let mut saved = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -47,8 +53,9 @@ fn OrgForm(initial: OrgSettingsInput) -> Element {
         error.set(None);
         busy.set(true);
         spawn(async move {
-            match save_org_settings(input).await {
+            match save_org_settings(input.clone()).await {
                 Ok(()) => {
+                    stored.set(input);
                     platform::reload_theme();
                     saved.set(true);
                 }

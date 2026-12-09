@@ -11,6 +11,7 @@ use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
 use super::people::Confirmable;
 use super::sites::MAX_COST_CENTRE_CHARS;
+use super::unsaved::{text_changed, use_unsaved};
 use crate::api::staff::{SiteGroupDto, SiteGroupFormDto, delete_site_group, save_site_group};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -191,6 +192,12 @@ fn GroupForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<(
     let id = draft.id;
     let mut name = use_signal(|| draft.name.clone());
     let mut cost_centre = use_signal(|| draft.cost_centre.clone());
+    let saved_name = draft.name.clone();
+    let saved_cost_centre = draft.cost_centre.clone();
+    use_unsaved("group-form", move || {
+        text_changed(&name.read(), &saved_name)
+            || text_changed(&cost_centre.read(), &saved_cost_centre)
+    });
     let mut problem = use_signal(|| None::<GroupFormError>);
     let mut taken = use_signal(|| false);
     let mut busy = use_signal(|| false);

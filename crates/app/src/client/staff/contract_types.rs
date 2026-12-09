@@ -10,6 +10,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::{Loaded, Skeleton, use_loaded};
+use super::unsaved::{text_changed, use_unsaved};
 use crate::api::hours::{
     ContractTypeDto, contract_types, create_contract_type, set_contract_type_active,
     update_contract_type,
@@ -191,6 +192,11 @@ fn TypeForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<()
     let id = draft.id;
     let mut code = use_signal(|| draft.code.clone());
     let mut label = use_signal(|| draft.label.clone());
+    let saved_code = draft.code.clone();
+    let saved_label = draft.label.clone();
+    use_unsaved("contract-type-form", move || {
+        text_changed(&code.read(), &saved_code) || text_changed(&label.read(), &saved_label)
+    });
     let mut problem = use_signal(|| None::<TypeFormError>);
     let mut taken = use_signal(|| false);
     let mut busy = use_signal(|| false);

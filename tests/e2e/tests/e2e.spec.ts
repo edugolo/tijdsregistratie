@@ -1833,6 +1833,35 @@ test('7v. unsaved input asks before it is lost: nav tab, other person, then the 
   await expect(week).toHaveValue(saved);
 });
 
+test('7v2. a typed settings form asks before another settings section opens', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Sturingsgroepen', exact: true }).click();
+  await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
+  const name = page.getByLabel('Naam', { exact: true });
+  const dialog = page.getByRole('alertdialog');
+
+  // Nothing typed yet: the section switches without a question.
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Vestigingen', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Sturingsgroepen', exact: true }).click();
+  await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
+
+  // Typed: the other section asks first; "Verder bewerken" keeps the text.
+  await name.fill('Nog niet bewaard');
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await expect(dialog).toContainText('Je hebt wijzigingen aangebracht die nog niet opgeslagen zijn.');
+  await dialog.getByRole('button', { name: 'Verder bewerken', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(name).toHaveValue('Nog niet bewaard');
+
+  // Discarding goes on to the section that was asked for.
+  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Wijzigingen weggooien', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Vestigingen', exact: true })).toBeVisible();
+  await expect(name).toHaveCount(0);
+});
+
 test('7w. admin sets up steering groups and links Fatima: a confirmation each time, the API shows the codes', async ({
   request,
 }) => {

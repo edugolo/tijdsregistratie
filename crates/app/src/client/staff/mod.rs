@@ -37,7 +37,7 @@ pub(crate) mod timing;
 pub mod today;
 #[cfg(any(feature = "web", test))]
 mod tz;
-mod unsaved;
+pub(crate) mod unsaved;
 
 pub use hours::StaffHoursPage;
 pub use layout::StaffLayout;
