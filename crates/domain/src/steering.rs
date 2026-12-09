@@ -96,6 +96,27 @@ pub fn day_steering_group(
     groups.all(|g| g == Some(first)).then_some(first)
 }
 
+/// Whether any link is in force for the day: a row of the day's site and the default, or for a
+/// day without a site, the default and a row of any of `person_sites`. A link that says "none" is
+/// in force; only a person nobody ever said anything about has no link. Such a day is "missing a
+/// steering group", unlike a day that was put in no group on purpose.
+pub fn has_link_in_force(
+    links: &[SteeringLink],
+    date: NaiveDate,
+    day_site: Option<Uuid>,
+    person_sites: &[Uuid],
+) -> bool {
+    if link_in_force(links, date, None).is_some() {
+        return true;
+    }
+    match day_site {
+        Some(site) => link_in_force(links, date, Some(site)).is_some(),
+        None => person_sites
+            .iter()
+            .any(|site| link_in_force(links, date, Some(*site)).is_some()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +279,29 @@ mod tests {
         let later = [link(Some(1), Some(200), 3), link(Some(2), Some(200), 3)];
         assert_eq!(day_steering_group(&later, d(2), None, &sites), None);
         assert_eq!(day_steering_group(&agree, d(5), None, &[]), None);
+    }
+
+    #[test]
+    fn a_day_has_a_link_in_force_unless_nobody_said_anything() {
+        let sites = [id(1), id(2)];
+        // No links at all, or links that only start later.
+        assert!(!has_link_in_force(&[], d(10), Some(id(1)), &sites));
+        assert!(!has_link_in_force(
+            &[link(None, Some(100), 12)],
+            d(10),
+            None,
+            &sites
+        ));
+        // The default is in force for every day, also when it says "none".
+        let none = [link(None, None, 1)];
+        assert!(has_link_in_force(&none, d(10), Some(id(1)), &sites));
+        assert!(has_link_in_force(&none, d(10), None, &sites));
+        // A row of another site does not cover a day at this site.
+        let other = [link(Some(2), Some(100), 1)];
+        assert!(!has_link_in_force(&other, d(10), Some(id(1)), &sites));
+        assert!(has_link_in_force(&other, d(10), Some(id(2)), &sites));
+        // A day without a site counts the rows of the person's sites.
+        assert!(has_link_in_force(&other, d(10), None, &sites));
+        assert!(!has_link_in_force(&other, d(10), None, &[id(1)]));
     }
 }

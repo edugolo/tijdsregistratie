@@ -161,7 +161,8 @@ at most 62 days), optionally for one site. Names are not included: use `person_i
         "worked_minutes": 480,
         "contract_minutes": 456,
         "validated": true,
-        "corrected": false
+        "corrected": false,
+        "steering_group": "1111"
       }
     ]
   }
@@ -169,7 +170,10 @@ at most 62 days), optionally for one site. Names are not included: use `person_i
 ```
 
 Hours are the effective values after corrections. `validated` says whether the day lies in a
-validated period; unvalidated days are returned too (they may still change).
+validated period; unvalidated days are returned too (they may still change). `steering_group` is
+the code of the steering group the day belongs to (`null` without one): the group of the school
+where the day started, from everything recorded that day, so a key restricted to some sites sees
+the same code as an unrestricted one.
 
 ### `GET /api/v1/periods?from=&to=&site=`
 
@@ -193,13 +197,21 @@ can be exported. `group_name` and `group_cost_centre` are those of the group the
 ]
 ```
 
-### `GET /api/v1/exports/{profile}?from=&to=&site=&basis=`
+### `GET /api/v1/exports/{profile}?from=&to=&site=&basis=&steering_groups=`
 
 Scope `export:read`. Downloads the payroll export as a file (`Content-Disposition: attachment`).
 `profile` is a shipped profile id (`generic-csv`, `generic-xlsx`) or the uuid of
 an active custom profile (see `docs/export-profiles.md`). `site` limits to one site (default: every
 site with employees that the key may see); `basis` (`registered` or `contract`) overrides the
 profile's time basis. At most 366 days and 200 000 rows.
+
+`steering_groups` (codes, separated by commas, at most 50) exports the days of those steering
+groups instead of the people of sites: whichever school they were worked at, each such day needs the
+validation of every school where somebody worked on those days (the days without events: the
+person's first school). It is `400` together with `site` or for an unknown code, and `403` for a
+key restricted to sites. Everyone with a day in the period without any steering group link blocks it
+(`409 conflict`, from the day the organisation first linked anybody), and an export without a
+single row is `409 empty_export`. The batch records the groups instead of sites.
 
 Only **finished, validated days** are exported:
 
@@ -215,7 +227,8 @@ recorded batch). The same inputs give the same bytes and checksum, also compared
 download in the app.
 
 Nothing is produced (`409 conflict`) when a requested site is not validated for the whole period,
-when anyone with hours has no payroll number, when a name, payroll number or cost centre holds a
+when anyone with hours has no payroll number, when a profile with a steering group column meets a
+day without any steering group link (from the first link of the organisation), when a name, payroll number or cost centre holds a
 character that the profile's file encoding (`windows-1252`) cannot represent, or when the profile
 cannot be applied; check `GET /periods` first. The answer names nobody; the staff app lists the
 persons so HR can fix the data.
@@ -270,6 +283,7 @@ Every error is JSON, `{ "error": "<code>" }`:
 | 403 | `forbidden` | the key lacks the scope or may not see that site |
 | 404 | `not_found` | unknown path or object |
 | 409 | `conflict` | the data does not allow it (export of unvalidated days, without payroll numbers or with unencodable values) |
+| 409 | `empty_export` | an export per steering group without a single row |
 | 429 | `rate_limited` | rate limit exceeded, or the server is busy generating other exports |
 | 500 | `internal` | server error, details only in the server log |
 

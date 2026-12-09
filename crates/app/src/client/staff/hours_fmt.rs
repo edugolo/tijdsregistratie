@@ -513,6 +513,8 @@ mod tests {
                 out_of_zone,
                 ..DayFlagsDto::default()
             },
+            steering_group_code: None,
+            steering_group_name: None,
         };
         let person = |days| PersonHoursDto {
             person_id: Uuid::nil(),

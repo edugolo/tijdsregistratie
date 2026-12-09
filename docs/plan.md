@@ -329,6 +329,10 @@ Encrypted columns marked 🔒.
   key refuses deleting a group in use), valid_from (date), created_by (nullable: NULL for an API key), created_at;
   `UNIQUE NULLS NOT DISTINCT (person_id, site_id, valid_from)` (PostgreSQL 15 or later). Ids and
   dates only. The links of a person without history go with them (`SETUP_DELETES`).
+- `export_batch.steering_group_ids` — uuid[], NULL for an export per site; a batch per steering
+  group has an empty `site_ids` (the check is `cardinality(site_ids) > 0 OR steering_group_ids`
+  non-empty) and keeps the sites it relied on in `validated_site_ids`, so a reopen of such a
+  site supersedes it like any other batch.
 - `export_batch_supersession` — id, batch_id (unique, references `export_batch`), superseded_at,
   superseded_by, reason_enc 🔒 (`Encrypted<String>`, associated data `export_batch_supersession ||
   reason || id`); **append-only**, no `TRUNCATE`. A period that was exported is locked: HR's reopen
@@ -706,8 +710,8 @@ A steering group ("sturingsgroep") says to which school the hours of a day belon
 processing, for example the code of the social secretariat (tables `steering_group` and
 `person_steering_group`; migration `steering_group`). It is separate from `site.cost_centre` and
 `site_group.cost_centre`, which belong to a place and keep their export fields. Built in three
-steps; this is the first: configuration and the links of people. **Nothing else uses the links
-yet**: hours, export, validation and manager scope are unchanged.
+steps; the first is the configuration and the links of people, the second the group per day in
+hours, export and API (below). Validation and manager scope are unchanged.
 
 Decisions:
 
@@ -751,8 +755,49 @@ today, a restricted key only its own sites), optional `steering_group` and `site
 in the `PUT /people` body (changes start today, an unknown or deactivated code is 400) and
 `GET /steering-groups` (`people:read`).
 
-Next steps (not built yet): the group per day in hours, the export and the API (step 2), and
-managers per steering group with work-site reach (step 3).
+The group per day (step 2). `hours::day_facts` computes, once per person and day, the day's site
+(`signals::day_site` of the FULL bucket, before an API key's site restriction hides events) and
+`domain::day_steering_group`; `DayFacts.day_site` and `.steering_group_id` carry them, so the group
+of a day never depends on who asks. `DayHoursDto.steering_group_code`/`_name` feed the neutral chip
+on the Uren day rows; API v1 `HoursDayDto.steering_group` is the code.
+
+Export. The fields `steering_group_code` and `steering_group_name` (allowed per period; the per-day
+merge splits by group when such a column exists, the per-period merge makes one line per person,
+kind and group) end the shipped `generic-csv`/`generic-xlsx` profiles. `Selection.steering_group_ids`
+selects an export per steering group (400 together with sites; the API takes codes, unrestricted
+keys only).
+
+When groups apply (R0): the organisation uses steering groups from the earliest `valid_from` of
+any link (`steering_group::first_link_date`). Days before it never block, are never counted and
+are in no group export, so creating groups does not block the export of older history, and a group
+without links blocks nothing. From that day a day "misses a group" only when no link is in force
+at all (`domain::has_link_in_force`: no row of the day's site, no default; for a day without
+registrations no default and no row of any employee site). A day put in no group on purpose (a
+default link without group) does not miss one: it is exported without group, it is in no group
+export, and the preview counts it in `unassigned_count` (a note, not a problem). `DayFacts` carries
+`steering_applies` and `steering_missing`.
+
+Per steering group (`export_rows`, `Target::SteeringGroups`): the candidates are everybody with a
+listed day in the period, because a day without any link might have belonged to the group. Anyone
+with a missing day is listed in `ExportProblemsDto.missing_steering_group`, which blocks (per
+site it only blocks when the profile has a steering group column). Only days whose group is a
+chosen one are exported. A day is exported under the site that decides it (`DayFacts.day_site`;
+without events the person's first employee site; a contract day of a person without employee
+site cannot be validated anywhere and is left out). Every site with an event on an exported day
+must be validated for it (the same `outside` bookkeeping as for sites outside a selection; gaps are
+`UnvalidatedPeriodDto`), and all of them are recorded in `validated_site_ids`. An export per
+steering group with no row at all is refused (`ExportError::Empty`: 409 in the app, `409
+empty_export` in API v1; the preview shows 0 rows and the download is disabled). The batch stores
+`steering_group_ids` (migration `export_batch_steering_group`); `verify` regenerates with them;
+the history shows their codes ("en N verwijderde" for deleted groups); `HAS_UNLINKED_HISTORY`
+treats a batch of a group the person is linked to like one of a site they are linked to.
+
+Known limits. The group of a day without registrations is computed, not stored: changing the
+employee sites of a person can move the group of past days without registrations (the group all
+their sites agree on), also in validated periods. Renaming a group changes the output of profiles
+that include `steering_group_name`, so `verify` of older batches is then false.
+
+Next step (not built yet): managers per steering group with work-site reach (step 3).
 
 ## Days off
 

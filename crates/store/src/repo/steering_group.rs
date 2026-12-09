@@ -230,6 +230,44 @@ pub async fn delete_unused(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOu
     }
 }
 
+/// The code and name of every group by id, deleted groups excepted.
+pub async fn labels<'e>(db: impl PgExecutor<'e>) -> Result<HashMap<Uuid, (String, String)>> {
+    let rows: Vec<(Uuid, String, String)> =
+        sqlx::query_as("SELECT id, code, name FROM steering_group")
+            .fetch_all(db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, code, name)| (id, (code, name)))
+        .collect())
+}
+
+/// The day from which the organisation uses steering groups: the earliest start of any link.
+/// Days before it are outside the system (nothing was ever said about them); `None` while there
+/// is no link at all.
+pub async fn first_link_date<'e>(db: impl PgExecutor<'e>) -> Result<Option<NaiveDate>> {
+    Ok(
+        sqlx::query_scalar("SELECT min(valid_from) FROM person_steering_group")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+/// The groups with these codes, compared without regard to case; `codes` are lower case.
+pub async fn find_by_codes<'e>(
+    db: impl PgExecutor<'e>,
+    codes: &[String],
+) -> Result<Vec<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE lower(code) = ANY($1)"
+    ))
+    .bind(codes)
+    .fetch_all(db)
+    .await?)
+}
+
 #[derive(sqlx::FromRow)]
 struct LinkRow {
     person_id: Uuid,
@@ -554,6 +592,36 @@ mod tests {
                 .unwrap(),
             person::DeleteOutcome::HasHistory
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn labels_name_the_groups_and_the_first_link_date_is_the_earliest_start(pool: PgPool) {
+        let north = create(&pool, "1111", "Basisschool Noord").await.unwrap();
+        create(&pool, "AB-2", "Basisschool Zuid").await.unwrap();
+        let (jan, els) = (mk_person(&pool).await, mk_person(&pool).await);
+        let mut conn = pool.acquire().await.unwrap();
+        // No link yet: nothing is in use.
+        assert_eq!(first_link_date(&pool).await.unwrap(), None);
+        // Even a link that says "none" starts the system; a group without links does not.
+        set_link(&mut conn, els, None, None, d(9), None)
+            .await
+            .unwrap();
+        set_link(&mut conn, jan, None, Some(north.id), d(4), None)
+            .await
+            .unwrap();
+        assert_eq!(first_link_date(&pool).await.unwrap(), Some(d(4)));
+
+        let labels = labels(&pool).await.unwrap();
+        assert_eq!(labels.len(), 2);
+        assert_eq!(
+            labels[&north.id],
+            ("1111".to_string(), "Basisschool Noord".to_string())
+        );
+        let found = find_by_codes(&pool, &["ab-2".to_string(), "9".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].code, "AB-2");
     }
 
     #[sqlx::test(migrations = "../../migrations")]

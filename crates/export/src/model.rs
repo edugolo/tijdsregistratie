@@ -28,6 +28,9 @@ pub struct ExportRow {
     /// a cost centre for the group).
     pub group_name: Option<String>,
     pub group_cost_centre: Option<String>,
+    /// Code and name of the steering group the day's hours belong to; `None` without one.
+    pub steering_group_code: Option<String>,
+    pub steering_group_name: Option<String>,
     pub date: NaiveDate,
     pub start: Option<NaiveTime>,
     pub stop: Option<NaiveTime>,

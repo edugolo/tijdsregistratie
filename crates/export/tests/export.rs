@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
-use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use export::{
     ExportError, ExportKind, ExportPeriod, ExportRow, Field, Profile, ProfileProblem,
     SHIPPED_PROFILES, SourceMode, render,
@@ -36,6 +36,8 @@ fn row(
         site_code: Some(site.into()),
         group_name: None,
         group_cost_centre: None,
+        steering_group_code: None,
+        steering_group_name: None,
         date: d,
         start,
         stop,
@@ -361,12 +363,12 @@ fn text(profile: &Profile, rows: &[ExportRow]) -> String {
 
 #[test]
 fn generic_csv_golden() {
-    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode;group;group_cost_centre\r\n\
-1001;Anna Example;NORTH;2026-03-28;08:00;16:30;30;8,00;7,60;WORK;registered;;\r\n\
-1001;Anna Example;NORTH;2026-03-29;09:00;;0;0,00;7,60;WORK;registered;;\r\n\
-1001;Anna Example;NORTH;2026-03-30;08:00;12:07;0;4,12;7,60;WORK;registered;;\r\n\
-1002;José Voorbeeld;SOUTH;2026-03-28;07:30;15:30;30;7,50;7,60;WORK;registered;;\r\n\
-1002;José Voorbeeld;NORTH;2026-03-30;08:00;15:10;0;4,17;7,60;WORK;registered;;\r\n";
+    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode;group;group_cost_centre;steering_group;steering_group_name\r\n\
+1001;Anna Example;NORTH;2026-03-28;08:00;16:30;30;8,00;7,60;WORK;registered;;;;\r\n\
+1001;Anna Example;NORTH;2026-03-29;09:00;;0;0,00;7,60;WORK;registered;;;;\r\n\
+1001;Anna Example;NORTH;2026-03-30;08:00;12:07;0;4,12;7,60;WORK;registered;;;;\r\n\
+1002;José Voorbeeld;SOUTH;2026-03-28;07:30;15:30;30;7,50;7,60;WORK;registered;;;;\r\n\
+1002;José Voorbeeld;NORTH;2026-03-30;08:00;15:10;0;4,17;7,60;WORK;registered;;;;\r\n";
     assert_eq!(text(&shipped("generic-csv"), &sample()), expected);
 }
 
@@ -398,6 +400,103 @@ fn group_columns_hold_the_group_of_the_site_or_nothing() {
         "granularity = \"per_period\"\n[[columns]]\nheader = \"g\"\nfield = \"group_name\"\n",
     );
     assert!(!errors.is_empty(), "{errors:?}");
+}
+
+fn with_steering(
+    mut rows: Vec<ExportRow>,
+    pick: impl Fn(&ExportRow) -> Option<&'static str>,
+) -> Vec<ExportRow> {
+    for r in &mut rows {
+        if let Some(code) = pick(r) {
+            r.steering_group_code = Some(code.into());
+            r.steering_group_name = Some(format!("Sturingsgroep {code}"));
+        }
+    }
+    rows
+}
+
+#[test]
+fn steering_group_columns_split_a_person_per_day_and_group() {
+    let p = custom(
+        "[[columns]]\nheader = \"key\"\nfield = \"person_key\"\n\
+         [[columns]]\nheader = \"date\"\nfield = \"date\"\n\
+         [[columns]]\nheader = \"sg\"\nfield = \"steering_group_code\"\n\
+         [[columns]]\nheader = \"sgn\"\nfield = \"steering_group_name\"\n",
+    );
+    // Anna works the 28th in group 1111 and the 30th in group 2222; José has none.
+    let rows = with_steering(sample(), |r| {
+        (r.person_key == "1001").then(|| if r.date.day() == 30 { "2222" } else { "1111" })
+    });
+    let out = text(&p, &rows);
+    assert_eq!(
+        out,
+        "key;date;sg;sgn\r\n\
+1001;2026-03-28;1111;Sturingsgroep 1111\r\n\
+1001;2026-03-29;1111;Sturingsgroep 1111\r\n\
+1001;2026-03-30;2222;Sturingsgroep 2222\r\n\
+1002;2026-03-28;;\r\n\
+1002;2026-03-30;;\r\n"
+    );
+}
+
+#[test]
+fn without_a_steering_column_the_groups_do_not_split_the_day() {
+    let p = custom(
+        "[[columns]]\nheader = \"key\"\nfield = \"person_key\"\n\
+         [[columns]]\nheader = \"date\"\nfield = \"date\"\n\
+         [[columns]]\nheader = \"h\"\nfield = \"worked\"\nformat = \"minutes\"\n",
+    );
+    // José's two rows on the 30th (different groups) stay one line.
+    let rows = with_steering(sample(), |r| {
+        (r.person_key == "1002" && r.date.day() == 30).then(|| {
+            if r.start == time(8, 0) {
+                "1111"
+            } else {
+                "2222"
+            }
+        })
+    });
+    assert_eq!(text(&p, &rows), text(&p, &sample()));
+}
+
+#[test]
+fn per_period_makes_one_line_per_person_and_steering_group() {
+    let p = custom(
+        "granularity = \"per_period\"\n[[columns]]\nheader = \"key\"\nfield = \"person_key\"\n\
+         [[columns]]\nheader = \"sg\"\nfield = \"steering_group_code\"\n\
+         [[columns]]\nheader = \"min\"\nfield = \"worked\"\nformat = \"minutes\"\n",
+    );
+    let rows = with_steering(sample(), |r| {
+        (r.person_key == "1001").then(|| if r.date.day() == 30 { "2222" } else { "1111" })
+    });
+    // Anna 28th 480 + 29th 0 in 1111, 30th 247 in 2222; José 450 + 120 + 130 without a group.
+    assert_eq!(
+        text(&p, &rows),
+        "key;sg;min\r\n1001;1111;480\r\n1001;2222;247\r\n1002;;700\r\n"
+    );
+}
+
+#[test]
+fn steering_group_fields_are_allowed_per_period_and_take_no_format() {
+    custom(
+        "granularity = \"per_period\"\n[[columns]]\nheader = \"g\"\nfield = \"steering_group_name\"\n",
+    );
+    let errors =
+        invalid("[[columns]]\nheader = \"g\"\nfield = \"steering_group_code\"\nformat = \"%Y\"\n");
+    assert!(
+        errors.iter().any(|e| e.contains("does not take a format")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn shipped_profiles_end_with_the_steering_group_columns() {
+    let p = shipped("generic-csv");
+    let fields: Vec<Field> = p.columns.iter().map(|c| c.field).collect();
+    assert_eq!(
+        &fields[fields.len() - 2..],
+        [Field::SteeringGroupCode, Field::SteeringGroupName]
+    );
 }
 
 #[test]
@@ -732,10 +831,10 @@ fn attack_rows() -> Vec<ExportRow> {
 fn generic_csv_neutralises_formulas() {
     let out = text(&shipped("generic-csv"), &attack_rows());
     // `+1` sorts before `=...`; a plain negative number such as the site `-5` stays as it is.
-    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode;group;group_cost_centre\r\n\
-'+1;'-2+3;'\tTAB;2026-03-03;08:00;16:00;30;7,50;7,60;WORK;registered;;\r\n\
-1003;\"'\rCR\";-5;2026-03-04;08:00;16:00;30;7,50;7,60;WORK;registered;;\r\n\
-'=cmd|' /C calc'!A0;\"'=HYPERLINK(\"\"http://evil.example/\"\",\"\"x\"\")\";'@SUM(1+1);2026-03-02;08:00;16:00;30;7,50;7,60;WORK;registered;;\r\n";
+    let expected = "person_key;name;site;date;start;stop;break_minutes;worked_hours;contract_hours;code;mode;group;group_cost_centre;steering_group;steering_group_name\r\n\
+'+1;'-2+3;'\tTAB;2026-03-03;08:00;16:00;30;7,50;7,60;WORK;registered;;;;\r\n\
+1003;\"'\rCR\";-5;2026-03-04;08:00;16:00;30;7,50;7,60;WORK;registered;;;;\r\n\
+'=cmd|' /C calc'!A0;\"'=HYPERLINK(\"\"http://evil.example/\"\",\"\"x\"\")\";'@SUM(1+1);2026-03-02;08:00;16:00;30;7,50;7,60;WORK;registered;;;;\r\n";
     assert_eq!(out, expected);
 }
 

@@ -34,8 +34,8 @@ pub use signals::{
     most_lenient, parse_hhmm, settings_at,
 };
 pub use steering::{
-    NAME_MAX_CHARS as STEERING_NAME_MAX_CHARS, SteeringLink, day_steering_group, link_in_force,
-    steering_code, steering_group_on, within_reach,
+    NAME_MAX_CHARS as STEERING_NAME_MAX_CHARS, SteeringLink, day_steering_group, has_link_in_force,
+    link_in_force, steering_code, steering_group_on, within_reach,
 };
 pub use text::{
     FREE_TEXT_MAX_CHARS, FREE_TEXT_MIN_CHARS, FreeTextError, LOOK_ALONG_REASON_MIN_CHARS,

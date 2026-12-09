@@ -254,6 +254,26 @@ pub async fn list_people_for_sites(
     decrypt_sorted(rows, keys)
 }
 
+/// The given people (those that exist), sorted by name.
+pub async fn list_people_by_ids(
+    pool: &PgPool,
+    keys: &DataKeys,
+    ids: &[Uuid],
+) -> Result<Vec<Person>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<_, PersonRow>(concat!(
+        "SELECT ",
+        person_columns!(),
+        " FROM person WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    decrypt_sorted(rows, keys)
+}
+
 /// Display names of the given people, by id; people without a row are left out, and so is one whose
 /// name cannot be decrypted (logged by id only), so one bad blob cannot break a whole page or run.
 /// Meant for a page's worth of ids (the authors of a list). Never log the result.
@@ -512,8 +532,8 @@ const SETUP_DELETES: [&str; 8] = [
 ];
 
 /// Things that refer to a person without a foreign key: the audit trail they acted in, and the
-/// payroll periods (exported, or validated and not reopened) of the sites they are linked to that
-/// end on or after the day they were created: such a period may list them, with contract time.
+/// payroll periods (exported, also per steering group, or validated and not reopened) of the sites
+/// they are linked to that end on or after the day they were created: such a period may list them, with contract time.
 const HAS_UNLINKED_HISTORY: &str = "\
     SELECT EXISTS (SELECT 1 FROM audit_log WHERE actor_id = $1) \
     OR EXISTS (\
@@ -521,6 +541,11 @@ const HAS_UNLINKED_HISTORY: &str = "\
         WHERE b.period_to >= p.created_at::date \
           AND b.site_ids && ARRAY(SELECT site_id FROM role_assignment \
                                   WHERE person_id = $1 AND site_id IS NOT NULL)) \
+    OR EXISTS (\
+        SELECT 1 FROM export_batch b JOIN person p ON p.id = $1 \
+        WHERE b.period_to >= p.created_at::date \
+          AND b.steering_group_ids && ARRAY(SELECT steering_group_id FROM person_steering_group \
+                                            WHERE person_id = $1 AND steering_group_id IS NOT NULL)) \
     OR EXISTS (\
         SELECT 1 FROM period_validation v JOIN person p ON p.id = $1 \
         WHERE v.reopened_at IS NULL AND v.period_end >= p.created_at::date \

@@ -27,15 +27,19 @@ use store::repo::export_batch::{self, Batch, NewBatch};
 use store::repo::export_profile::{self, StoredProfile};
 use store::repo::role::StaffScope;
 use store::repo::site::{self, Site};
+use store::repo::steering_group;
 use store::repo::{RepoError, audit, person, settings, site_group, time_event, validation};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
-use super::hours::{HoursError, MAX_PERIOD_DAYS, check_period, day_bounds, hours_of};
+use super::hours::{
+    HoursError, MAX_PERIOD_DAYS, PersonDays, check_period, day_bounds, day_dto, day_facts,
+};
 use super::staff::StaffEnv;
 use crate::api::export::{
     ExportBatchDto, ExportFileDto, ExportPreviewDto, ExportProblemsDto, ExportProfileDto,
-    MissingPayrollDto, SupersededDto, TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
+    ExportSteeringGroupDto, MissingPayrollDto, MissingSteeringGroupDto, SupersededDto,
+    TimeBasisDto, UnencodablePersonDto, UnvalidatedPeriodDto,
 };
 
 /// Rows of a preview.
@@ -88,6 +92,9 @@ pub enum ExportError {
     /// Sites not validated, people without a payroll number or with an unencodable value.
     #[error("export blocked")]
     Blocked(ExportProblemsDto),
+    /// An export per steering group without a single row: nothing to export.
+    #[error("nothing to export")]
+    Empty,
     /// More than [`MAX_EXPORT_ROWS`] rows: choose a shorter period or fewer sites.
     #[error("export too large")]
     TooLarge,
@@ -150,6 +157,7 @@ impl From<ExportError> for ServerFnError {
             ExportError::ProfileInvalid(problems) => {
                 (400, "invalid profile", serde_json::to_value(problems).ok())
             }
+            ExportError::Empty => (409, "nothing to export", None),
             ExportError::TooLarge => (413, "export too large", None),
             ExportError::Busy => (429, "busy", None),
             ExportError::Internal => (500, "internal error", None),
@@ -357,6 +365,23 @@ pub async fn list_profiles(pool: &PgPool, scope: &StaffScope) -> Result<Vec<Expo
     Ok(profiles.iter().map(ResolvedProfile::dto).collect())
 }
 
+/// The steering groups an export can be made for (HR and admins), by code.
+pub async fn list_steering_groups(
+    pool: &PgPool,
+    scope: &StaffScope,
+) -> Result<Vec<ExportSteeringGroupDto>> {
+    require_org_wide(scope)?;
+    Ok(steering_group::list(pool, false)
+        .await?
+        .into_iter()
+        .map(|g| ExportSteeringGroupDto {
+            id: g.id,
+            code: g.code,
+            name: g.name,
+        })
+        .collect())
+}
+
 /// The trimmed name of a profile after the checks both the staff app and the API apply: name and
 /// TOML within their limits and the TOML a valid profile (`ProfileInvalid` lists the problems).
 pub fn check_profile_input<'a>(name: &'a str, toml: &str) -> Result<&'a str> {
@@ -532,6 +557,9 @@ pub struct Prepared {
     pub people: Vec<KeyedPerson>,
     /// The selected sites and the sites outside them whose validation the rows needed, sorted.
     pub validated_sites: Vec<Uuid>,
+    /// Days (of the selection, per site) that belong to no steering group, where the organisation
+    /// uses steering groups. They block only when the profile has a steering group column.
+    pub unassigned_days: u32,
 }
 
 /// Refuses a selection that would look at too many person-days before any row exists.
@@ -573,22 +601,56 @@ fn day_ranges(days: &BTreeSet<NaiveDate>) -> Vec<(NaiveDate, NaiveDate)> {
     out
 }
 
-/// One row per person per day for the employees of `site_ids`, from the effective events after
-/// corrections, with the contract minutes of the day. `site_ids` must be resolved and authorised
-/// by the caller and `to` must lie before today (see [`past_only`]).
+/// What an export covers: the people of some sites (every day is exported under the site where
+/// it was worked), or the days of some steering groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target<'a> {
+    Sites(&'a [Uuid]),
+    SteeringGroups(&'a [Uuid]),
+}
+
+/// The days of `days` that no validation of `covered` spans, as inclusive ranges.
+fn open_ranges(
+    days: &BTreeSet<NaiveDate>,
+    covered: &[(NaiveDate, NaiveDate)],
+) -> Vec<(NaiveDate, NaiveDate)> {
+    let open: BTreeSet<NaiveDate> = days
+        .iter()
+        .copied()
+        .filter(|d| !covered.iter().any(|(start, end)| start <= d && d <= end))
+        .collect();
+    day_ranges(&open)
+}
+
+/// One row per person per day, from the effective events after corrections, with the contract
+/// minutes of the day. For [`Target::Sites`] these are the employees of the sites; for
+/// [`Target::SteeringGroups`] everybody with a day in the period, and then only the days that
+/// belong to one of the groups. `target` must be resolved and authorised by the caller and `to`
+/// must lie before today (see [`past_only`]).
 ///
-/// Each day is exported under the site where it was worked (the site of its first event; a day
-/// without events, a contract day, falls under the first of the person's sites in `site_ids`).
-/// Every selected site must be validated for the whole period, and a site outside the selection
-/// where somebody worked must be validated for those days. What is not validated, and people
-/// without a payroll number, are reported in `problems`; the rows are complete either way (a
-/// missing payroll number is an empty `person_key`).
+/// Per site, each day is exported under the site where it was worked (the site of its first
+/// event; a day without events, a contract day, falls under the first of the person's sites in
+/// the selection). Every selected site must be validated for the whole period. Per steering
+/// group, a day is exported under the site that decides it (its first effective event; a day
+/// without events: the person's first employee site, and a person without employee site has no
+/// such day). Either way a site outside the selection where somebody worked on an exported day
+/// must be validated for that day: per steering group that is every site with an event.
+///
+/// What is not validated, people without a payroll number, and days that miss a steering group
+/// where one is needed are reported in `problems`; the rows are complete either way (a missing
+/// payroll number is an empty `person_key`). A day misses a group when no link is in force at
+/// all, from the day the organisation started to use groups (see
+/// `DayFacts::steering_missing`); a person put in no group on purpose does not miss one. It
+/// blocks per steering group (for everybody with a day in the period, as a day without a group
+/// might belong to the chosen one), and per site when `group_field`: the profile has a steering
+/// group column.
 pub async fn export_rows(
     env: &StaffEnv<'_>,
-    site_ids: &[Uuid],
+    target: Target<'_>,
     from: NaiveDate,
     to: NaiveDate,
     basis: TimeBasis,
+    group_field: bool,
     now: DateTime<Utc>,
 ) -> Result<Prepared> {
     check_period(from, to, MAX_PERIOD_DAYS)?;
@@ -601,25 +663,40 @@ pub async fn export_rows(
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
-    let chosen: Vec<&Site> = site_ids
-        .iter()
-        .map(|id| all_sites.get(id).ok_or(ExportError::NotFound))
-        .collect::<Result<_>>()?;
+    let labels = steering_group::labels(env.pool).await?;
 
     let mut seen = HashSet::new();
     let mut people = Vec::new();
     let mut fallback_site: HashMap<Uuid, Uuid> = HashMap::new();
-    for site in &chosen {
-        for p in person::list_people_for_sites(env.pool, env.keys, &[site.id]).await? {
-            if seen.insert(p.id) {
-                fallback_site.insert(p.id, site.id);
-                people.push(p);
+    let (site_ids, group_ids): (&[Uuid], &[Uuid]) = match target {
+        Target::Sites(site_ids) => {
+            for id in site_ids {
+                let site = all_sites.get(id).ok_or(ExportError::NotFound)?;
+                for p in person::list_people_for_sites(env.pool, env.keys, &[site.id]).await? {
+                    if seen.insert(p.id) {
+                        fallback_site.insert(p.id, site.id);
+                        people.push(p);
+                    }
+                }
             }
+            (site_ids, &[][..])
         }
-    }
+        Target::SteeringGroups(group_ids) => {
+            if group_ids.is_empty() || !group_ids.iter().all(|g| labels.contains_key(g)) {
+                return Err(ExportError::NotFound);
+            }
+            // Whoever has a day in the period may have one that belongs to the group.
+            people = person::list_all_people(env.pool, env.keys).await?;
+            (&[][..], group_ids)
+        }
+    };
     check_scan(people.len(), (to - from).num_days() + 1)?;
-    let overview = hours_of(env, tz, people, from, to, now).await?;
-    let ids: Vec<Uuid> = overview.people.iter().map(|p| p.person_id).collect();
+    let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
+    let mut facts: HashMap<Uuid, PersonDays> = day_facts(env, tz, &ids, from, to, now, None)
+        .await?
+        .into_iter()
+        .map(|p| (p.person_id, p))
+        .collect();
     let payroll = person::payroll_numbers(env.pool, env.keys, &ids).await?;
     let contract_types = contract_type::codes_for(env.pool, &ids).await?;
 
@@ -642,48 +719,71 @@ pub async fn export_rows(
         TimeBasis::Registered => SourceMode::Registered,
         TimeBasis::Contract => SourceMode::Contract,
     };
+    let per_group = !group_ids.is_empty();
     let mut problems = ExportProblemsDto::default();
     let mut keyed = Vec::new();
     let mut rows = Vec::new();
-    // Days worked at a site outside the selection: that site's validation is needed for them.
+    let mut unassigned_days = 0u32;
+    // Sites that are not selected, or that no site selection exists for (per steering group),
+    // where somebody worked on an exported day: their validation is needed for those days.
     let mut outside: BTreeMap<Uuid, BTreeSet<NaiveDate>> = BTreeMap::new();
-    for p in overview.people {
-        let key = payroll.get(&p.person_id);
-        match key {
-            Some(key) => keyed.push(KeyedPerson {
-                id: p.person_id,
-                name: p.name.clone(),
-                key: key.clone(),
-            }),
-            None => problems.missing_payroll.push(MissingPayrollDto {
-                person_id: p.person_id,
-                name: p.name.clone(),
-            }),
-        }
-        for day in p.days {
-            let sites = worked_at
-                .get(&(p.person_id, day.date))
-                .map_or(&[][..], Vec::as_slice);
-            for site in sites.iter().filter(|s| !site_ids.contains(s)) {
-                outside.entry(*site).or_default().insert(day.date);
+    for p in people {
+        let Some(PersonDays {
+            days, own_sites, ..
+        }) = facts.remove(&p.id)
+        else {
+            continue;
+        };
+        let fallback = fallback_site
+            .get(&p.id)
+            .copied()
+            .or_else(|| own_sites.first().copied());
+        let first_row = rows.len();
+        let mut lacks_group = false;
+        for facts_day in days {
+            let (date, day_site, group_id) = (
+                facts_day.date,
+                facts_day.day_site,
+                facts_day.steering_group_id,
+            );
+            // A day without any site cannot be validated: a contract day of a person without
+            // employee site is left out of an export per steering group.
+            if per_group && day_site.is_none() && fallback.is_none() {
+                continue;
             }
-            let site = sites
-                .first()
-                .or_else(|| fallback_site.get(&p.person_id))
-                .and_then(|id| all_sites.get(id));
+            unassigned_days += u32::from(facts_day.steering_applies && group_id.is_none());
+            lacks_group |= facts_day.steering_missing && (per_group || group_field);
+            if per_group && !group_id.is_some_and(|g| group_ids.contains(&g)) {
+                continue;
+            }
+            let day = day_dto(facts_day, &labels);
+            let worked = worked_at.get(&(p.id, date)).map_or(&[][..], Vec::as_slice);
+            for site in worked.iter().filter(|s| !site_ids.contains(s)) {
+                outside.entry(*site).or_default().insert(date);
+            }
+            let site_id = if per_group {
+                let site = day_site.or(fallback);
+                if let Some(site) = site.filter(|_| worked.is_empty()) {
+                    outside.entry(site).or_default().insert(date);
+                }
+                site
+            } else {
+                worked.first().copied().or(fallback)
+            };
+            let site = site_id.and_then(|id| all_sites.get(&id));
             let group = site.and_then(|s| groups.get(&s.id));
+            let key = payroll.get(&p.id);
             rows.push(ExportRow {
                 person_key: key.cloned().unwrap_or_default(),
-                person_name: p.name.clone(),
+                person_name: p.display_name.clone(),
                 // Also the code of a deactivated type: the person keeps it.
-                contract_type: contract_types
-                    .get(&p.person_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                contract_type: contract_types.get(&p.id).cloned().unwrap_or_default(),
                 site_code: site.and_then(|s| s.cost_centre.clone()),
                 group_name: group.map(|g| g.name.clone()),
                 group_cost_centre: group.and_then(|g| g.cost_centre.clone()),
-                date: day.date,
+                steering_group_code: day.steering_group_code,
+                steering_group_name: day.steering_group_name,
+                date,
                 start: day.start.and_then(|ms| local_time(tz, ms)),
                 stop: day.stop.and_then(|ms| local_time(tz, ms)),
                 break_minutes: day.break_minutes,
@@ -693,6 +793,28 @@ pub async fn export_rows(
                 source_mode,
             });
         }
+        // Whoever has rows needs a payroll number.
+        if rows.len() > first_row {
+            match payroll.get(&p.id) {
+                Some(key) => keyed.push(KeyedPerson {
+                    id: p.id,
+                    name: p.display_name.clone(),
+                    key: key.clone(),
+                }),
+                None => problems.missing_payroll.push(MissingPayrollDto {
+                    person_id: p.id,
+                    name: p.display_name.clone(),
+                }),
+            }
+        }
+        if lacks_group {
+            problems
+                .missing_steering_group
+                .push(MissingSteeringGroupDto {
+                    person_id: p.id,
+                    name: p.display_name.clone(),
+                });
+        }
     }
     check_rows(rows.len())?;
 
@@ -700,6 +822,8 @@ pub async fn export_rows(
         .iter()
         .copied()
         .chain(outside.keys().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     let validations = validation::active_between(env.pool, &checked, from, to).await?;
     let covered_of = |site: Uuid| -> Vec<(NaiveDate, NaiveDate)> {
@@ -709,42 +833,40 @@ pub async fn export_rows(
             .map(|v| (v.period_start, v.period_end))
             .collect()
     };
-    for site in &chosen {
-        for (gap_from, gap_to) in uncovered(from, to, &covered_of(site.id)) {
+    let site_name = |id: &Uuid| {
+        all_sites
+            .get(id)
+            .map(|s| s.name.clone())
+            .ok_or(ExportError::NotFound)
+    };
+    for id in site_ids {
+        let name = site_name(id)?;
+        for (gap_from, gap_to) in uncovered(from, to, &covered_of(*id)) {
             problems.unvalidated.push(UnvalidatedPeriodDto {
-                site_id: site.id,
-                site_name: site.name.clone(),
+                site_id: *id,
+                site_name: name.clone(),
                 from: gap_from,
                 to: gap_to,
             });
         }
     }
     for (site_id, days) in &outside {
-        let covered = covered_of(*site_id);
-        let open: BTreeSet<NaiveDate> = days
-            .iter()
-            .copied()
-            .filter(|d| !covered.iter().any(|(start, end)| start <= d && d <= end))
-            .collect();
-        let site_name = all_sites
-            .get(site_id)
-            .map(|s| s.name.clone())
-            .ok_or(ExportError::NotFound)?;
-        for (gap_from, gap_to) in day_ranges(&open) {
+        let name = site_name(site_id)?;
+        for (gap_from, gap_to) in open_ranges(days, &covered_of(*site_id)) {
             problems.unvalidated.push(UnvalidatedPeriodDto {
                 site_id: *site_id,
-                site_name: site_name.clone(),
+                site_name: name.clone(),
                 from: gap_from,
                 to: gap_to,
             });
         }
     }
-    let validated_sites: BTreeSet<Uuid> = checked.iter().copied().collect();
     Ok(Prepared {
         rows,
         problems,
         people: keyed,
-        validated_sites: validated_sites.into_iter().collect(),
+        validated_sites: checked,
+        unassigned_days,
     })
 }
 
@@ -829,8 +951,47 @@ pub struct Selection<'a> {
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub site_ids: &'a [Uuid],
+    /// Export the days of these steering groups instead of the people of sites: not together with
+    /// `site_ids`. Empty: per site.
+    pub steering_group_ids: &'a [Uuid],
     /// `None`: the profile's own time basis.
     pub basis: Option<TimeBasisDto>,
+}
+
+impl Selection<'_> {
+    /// What the selection covers, once resolved (see [`resolve_selection`]).
+    pub fn target(&self) -> Target<'_> {
+        if self.steering_group_ids.is_empty() {
+            Target::Sites(self.site_ids)
+        } else {
+            Target::SteeringGroups(self.steering_group_ids)
+        }
+    }
+}
+
+/// Resolves a requested selection: the sites as [`resolve_sites`], or the steering groups
+/// (sorted, without duplicates; their existence is checked when the rows are made). Sites and
+/// steering groups together are invalid; a restricted API key (`restriction`) may not export per
+/// steering group, as a group reaches over every site.
+pub async fn resolve_selection(
+    pool: &PgPool,
+    sites: &[Uuid],
+    steering_groups: &[Uuid],
+    restriction: Option<&[Uuid]>,
+) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+    if steering_groups.is_empty() {
+        return Ok((resolve_sites(pool, sites, restriction).await?, Vec::new()));
+    }
+    if !sites.is_empty() {
+        return Err(ExportError::Invalid("steering_groups"));
+    }
+    if restriction.is_some() {
+        return Err(ExportError::Forbidden);
+    }
+    let mut groups = steering_groups.to_vec();
+    groups.sort();
+    groups.dedup();
+    Ok((Vec::new(), groups))
 }
 
 /// Renders the file, or `Blocked` with the problems. Deterministic for the same inputs. `sel`
@@ -842,7 +1003,9 @@ pub async fn render_output(
     now: DateTime<Utc>,
 ) -> Result<(ExportOutput, TimeBasis, Vec<Uuid>)> {
     let (run, basis) = with_basis(&profile.profile, sel.basis.map(TimeBasis::from));
-    let prepared = export_rows(env, sel.site_ids, sel.from, sel.to, basis, now).await?;
+    let group_field = run.columns.iter().any(|c| c.field.is_steering_group());
+    let prepared =
+        export_rows(env, sel.target(), sel.from, sel.to, basis, group_field, now).await?;
     if !prepared.problems.is_empty() {
         return Err(ExportError::Blocked(prepared.problems));
     }
@@ -903,6 +1066,9 @@ pub async fn produce(
     let mut tx = env.pool.begin().await?;
     validation::lock_all_sites(&mut tx).await?;
     let (output, basis, validated_sites) = render_output(env, profile, sel, now).await?;
+    if !sel.steering_group_ids.is_empty() && output.row_count == 0 {
+        return Err(ExportError::Empty);
+    }
     let (created_by, api_key_id) = match actor {
         Actor::Person(id) => (Some(id), None),
         Actor::ApiKey(id) => (None, Some(id)),
@@ -916,6 +1082,8 @@ pub async fn produce(
             period_from: sel.from,
             period_to: sel.to,
             site_ids: sel.site_ids,
+            steering_group_ids: (!sel.steering_group_ids.is_empty())
+                .then_some(sel.steering_group_ids),
             validated_site_ids: &validated_sites,
             time_basis: basis_str(basis),
             row_count: i32::try_from(output.row_count).map_err(|_| ExportError::Internal)?,
@@ -962,7 +1130,14 @@ pub async fn preview(
 ) -> Result<ExportPreviewDto> {
     require_org_wide(scope)?;
     let profile = resolve_profile(env.pool, profile_key, false).await?;
-    let sites = resolve_sites(env.pool, sel.site_ids, None).await?;
+    let (sites, groups) =
+        resolve_selection(env.pool, sel.site_ids, sel.steering_group_ids, None).await?;
+    let resolved = Selection {
+        site_ids: &sites,
+        steering_group_ids: &groups,
+        ..*sel
+    };
+    let target = resolved.target();
     let (run, basis) = with_basis(&profile.profile, sel.basis.map(TimeBasis::from));
     let columns = || run.columns.iter().map(|c| c.header.clone()).collect();
     let past = past_only(env, sel, now).await?;
@@ -973,16 +1148,19 @@ pub async fn preview(
             row_count: 0,
             problems: ExportProblemsDto::default(),
             excluded_from: past.excluded_from,
+            unassigned_count: 0,
         });
     }
     let (from, to) = (past.sel.from, past.sel.to);
-    let prepared = export_rows(env, &sites, from, to, basis, now).await?;
+    let group_field = run.columns.iter().any(|c| c.field.is_steering_group());
+    let prepared = export_rows(env, target, from, to, basis, group_field, now).await?;
     let blocked = |problems| ExportPreviewDto {
         columns: columns(),
         first_rows: Vec::new(),
         row_count: count(prepared.rows.len()),
         problems,
         excluded_from: past.excluded_from,
+        unassigned_count: prepared.unassigned_days,
     };
     if !prepared.problems.is_empty() {
         return Ok(blocked(prepared.problems.clone()));
@@ -995,6 +1173,7 @@ pub async fn preview(
             row_count: count(shown.row_count),
             problems: ExportProblemsDto::default(),
             excluded_from: past.excluded_from,
+            unassigned_count: prepared.unassigned_days,
         }),
         Err(e) => match render_failure(e, &prepared) {
             ExportError::Blocked(problems) => Ok(blocked(problems)),
@@ -1012,9 +1191,11 @@ pub async fn file(
 ) -> Result<ExportFileDto> {
     require_org_wide(scope)?;
     let profile = resolve_profile(env.pool, profile_key, false).await?;
-    let sites = resolve_sites(env.pool, sel.site_ids, None).await?;
+    let (sites, groups) =
+        resolve_selection(env.pool, sel.site_ids, sel.steering_group_ids, None).await?;
     let resolved = Selection {
         site_ids: &sites,
+        steering_group_ids: &groups,
         ..*sel
     };
     let produced = produce(
@@ -1049,6 +1230,7 @@ pub async fn history(
     for stored in export_profile::list(env.pool).await? {
         profile_names.insert(stored.id.to_string(), stored.name);
     }
+    let labels = steering_group::labels(env.pool).await?;
     let batch_ids: Vec<Uuid> = batches.iter().map(|b| b.id).collect();
     // Reasons are decrypted here, for HR and admins only (see `require_org_wide` above).
     let mut marks: HashMap<Uuid, export_batch::Supersession> =
@@ -1079,6 +1261,17 @@ pub async fn history(
             period_from: b.period_from,
             period_to: b.period_to,
             site_ids: b.site_ids,
+            steering_group_codes: {
+                let mut codes: Vec<String> = b
+                    .steering_group_ids
+                    .iter()
+                    .flatten()
+                    .filter_map(|id| labels.get(id).map(|(code, _)| code.clone()))
+                    .collect();
+                codes.sort();
+                codes
+            },
+            steering_group_ids: b.steering_group_ids.unwrap_or_default(),
             time_basis: basis_dto(&b.time_basis),
             row_count: u32::try_from(b.row_count).unwrap_or(0),
             sha256: b.sha256,
@@ -1127,6 +1320,7 @@ pub async fn verify(
         from: batch.period_from,
         to: batch.period_to,
         site_ids: &batch.site_ids,
+        steering_group_ids: batch.steering_group_ids.as_deref().unwrap_or_default(),
         basis: Some(basis_dto(&batch.time_basis)),
     };
     match render_output(env, &profile, &sel, now).await {
@@ -1305,6 +1499,7 @@ mod tests {
             from: d(1),
             to: d(7),
             site_ids: sites,
+            steering_group_ids: &[],
             basis: None,
         }
     }
@@ -1452,9 +1647,17 @@ mod tests {
                 .collect()
         };
         async fn rows(e: &StaffEnv<'_>, sites: &[Uuid]) -> Prepared {
-            export_rows(e, sites, d(1), d(7), TimeBasis::Contract, now())
-                .await
-                .unwrap()
+            export_rows(
+                e,
+                Target::Sites(sites),
+                d(1),
+                d(7),
+                TimeBasis::Contract,
+                false,
+                now(),
+            )
+            .await
+            .unwrap()
         }
         // Five contract days: the clocked Monday and Tuesday to Friday.
         let all = eva(&rows(&e, &sites).await);
@@ -1489,9 +1692,17 @@ mod tests {
                 .map(|r| (r.person_key.clone(), r.worked_minutes, r.contract_minutes))
                 .collect()
         };
-        let exact = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
-            .await
-            .unwrap();
+        let exact = export_rows(
+            &e,
+            Target::Sites(&sites),
+            d(1),
+            d(7),
+            TimeBasis::Registered,
+            false,
+            now(),
+        )
+        .await
+        .unwrap();
         // Eva worked 480 against 456: within a margin of 60 her difference counts as 0.
         settings::update_signals(
             &pool,
@@ -1502,9 +1713,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let margined = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
-            .await
-            .unwrap();
+        let margined = export_rows(
+            &e,
+            Target::Sites(&sites),
+            d(1),
+            d(7),
+            TimeBasis::Registered,
+            false,
+            now(),
+        )
+        .await
+        .unwrap();
         assert!(minutes(&exact).contains(&("P001".to_string(), 480, 456)));
         assert_eq!(minutes(&exact), minutes(&margined));
     }
@@ -1526,9 +1745,17 @@ mod tests {
             .await
             .unwrap();
         let sites = [s.site_a, s.site_b];
-        let p = export_rows(&e, &sites, d(1), d(7), TimeBasis::Registered, now())
-            .await
-            .unwrap();
+        let p = export_rows(
+            &e,
+            Target::Sites(&sites),
+            d(1),
+            d(7),
+            TimeBasis::Registered,
+            false,
+            now(),
+        )
+        .await
+        .unwrap();
         assert!(p.problems.is_empty());
         let of = |key: &str| -> Vec<&str> {
             p.rows
@@ -2056,6 +2283,7 @@ mod tests {
             from: d(1),
             to: d(14),
             site_ids: &sites,
+            steering_group_ids: &[],
             basis: None,
         };
         let p = preview(&e, &s.hr, "generic-csv", &week, now())
@@ -2308,5 +2536,543 @@ mod tests {
             .unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].reason.as_deref(), Some("reden van de test"));
+    }
+
+    // --- steering groups ---
+
+    fn sel_groups(groups: &[Uuid]) -> Selection<'_> {
+        Selection {
+            from: d(1),
+            to: d(7),
+            site_ids: &[],
+            steering_group_ids: groups,
+            basis: None,
+        }
+    }
+
+    async fn link(pool: &PgPool, who: Uuid, site: Option<Uuid>, group: Uuid, from: u32) {
+        let mut conn = pool.acquire().await.unwrap();
+        steering_group::set_link(&mut conn, who, site, Some(group), d(from), None)
+            .await
+            .unwrap();
+    }
+
+    /// Groups 1111 and 2222; Eva belongs to the first, Bob to the second, from the start.
+    async fn two_groups(pool: &PgPool, s: &Seed) -> (Uuid, Uuid) {
+        let one = steering_group::create(pool, "1111", "Sturing Een")
+            .await
+            .unwrap()
+            .id;
+        let two = steering_group::create(pool, "2222", "Sturing Twee")
+            .await
+            .unwrap()
+            .id;
+        link(pool, s.eva, None, one, 1).await;
+        link(pool, s.bob, None, two, 1).await;
+        (one, two)
+    }
+
+    const PLAIN: &str = "profile_version = 1\nname = \"Zonder groep\"\nformat = \"csv\"\n\
+                         [[columns]]\nheader = \"k\"\nfield = \"person_key\"\n";
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_group_export_holds_only_the_days_of_the_group(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, _) = two_groups(&pool, &s).await;
+        validate_both(&pool, &k, &s).await;
+
+        let groups = [one];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.row_count, 5, "Eva's five contract days, nobody else");
+        let out = file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        let text = decode(&out);
+        assert!(
+            text.contains("P001;Eva Employee;A-100;2026-03-02"),
+            "{text}"
+        );
+        assert!(!text.contains("P002"), "{text}");
+        assert!(
+            text.lines()
+                .skip(1)
+                .all(|line| line.ends_with(";1111;Sturing Een")),
+            "{text}"
+        );
+
+        // The batch names the groups, not the sites; it relied on the validation of A.
+        let batch = export_batch::get(&pool, out.batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(batch.site_ids.is_empty());
+        assert_eq!(batch.steering_group_ids, Some(vec![one]));
+        assert_eq!(batch.validated_site_ids, Some(vec![s.site_a]));
+        let shown = history(&e, &s.hr, 10).await.unwrap();
+        assert_eq!(shown[0].steering_group_ids, vec![one]);
+        assert_eq!(shown[0].steering_group_codes, vec!["1111".to_string()]);
+
+        // Per site the same profile has the column too: Bob is in the other group.
+        let sites = [s.site_a, s.site_b];
+        let all = decode(
+            &file(&e, &s.hr, "generic-csv", &sel(&sites), now())
+                .await
+                .unwrap(),
+        );
+        assert!(all.contains("Bob Employee;;2026-03-03"), "{all}");
+        assert!(all.contains("registered;;;2222;Sturing Twee"), "{all}");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_validated_at_the_home_site_but_not_the_work_site_blocks_and_names_the_work_site(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, two) = two_groups(&pool, &s).await;
+        // Eva also works at B, whose people are in group 2222 (she herself is in 1111 at A).
+        link(&pool, s.eva, Some(s.site_b), two, 1).await;
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Start, at(3, 7, 0)).await;
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Stop, at(3, 11, 0)).await;
+        hours::validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+
+        // Group 2222: Eva's Tuesday at B and Bob's Tuesday at B; B is not validated.
+        let groups = [two];
+        let err = file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap_err();
+        let ExportError::Blocked(problems) = err else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(problems.unvalidated.len(), 1);
+        assert_eq!(problems.unvalidated[0].site_id, s.site_b);
+        assert_eq!(problems.unvalidated[0].site_name, "School B");
+        assert_eq!(
+            (problems.unvalidated[0].from, problems.unvalidated[0].to),
+            (d(3), d(3))
+        );
+        // Group 1111 needs A only, which is validated.
+        let first = [one];
+        file(&e, &s.hr, "generic-csv", &sel_groups(&first), now())
+            .await
+            .unwrap();
+        // Once B is validated for the day, group 2222 is exported, with both people on Tuesday.
+        hours::validate_period(&e, &s.hr, s.site_b, d(1), d(7), now())
+            .await
+            .unwrap();
+        let out = file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        let text = decode(&out);
+        assert!(
+            text.contains("P001;Eva Employee;;2026-03-03;08:00;12:00"),
+            "{text}"
+        );
+        assert!(
+            text.contains("P002;Bob Employee;;2026-03-03;08:00;15:00"),
+            "{text}"
+        );
+        let batch = export_batch::get(&pool, out.batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.validated_site_ids, Some(vec![s.site_b]));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn days_without_a_group_block_a_group_export_and_a_profile_with_a_group_column(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, _) = two_groups(&pool, &s).await;
+        // Eva's group only starts on Thursday: Monday to Wednesday have none.
+        link(&pool, s.eva, None, one, 5).await;
+        sqlx::query("DELETE FROM person_steering_group WHERE person_id = $1 AND valid_from = $2")
+            .bind(s.eva)
+            .bind(d(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        validate_both(&pool, &k, &s).await;
+
+        let groups = [one];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            p.problems.missing_steering_group,
+            vec![MissingSteeringGroupDto {
+                person_id: s.eva,
+                name: "Eva Employee".to_string()
+            }]
+        );
+        assert!(p.first_rows.is_empty());
+        let err = file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExportError::Blocked(ref pr) if pr.missing_steering_group.len() == 1)
+        );
+        assert_eq!(batch_count(&pool).await, 0);
+
+        // Per site, a profile with a group column is blocked in the same way (Eva only: Bob is
+        // linked); a profile without one only counts the days.
+        let sites = [s.site_a, s.site_b];
+        let p = preview(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        assert_eq!(p.problems.missing_steering_group.len(), 1);
+        let plain = save_profile(&pool, &s.admin, None, "Zonder groep", PLAIN)
+            .await
+            .unwrap();
+        let p = preview(&e, &s.hr, &plain.key, &sel(&sites), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.unassigned_count, 3, "Eva's Monday to Wednesday");
+        file(&e, &s.hr, &plain.key, &sel(&sites), now())
+            .await
+            .unwrap();
+
+        // A link back-dated to the start of the period clears it.
+        link(&pool, s.eva, None, one, 1).await;
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.unassigned_count, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn without_steering_groups_nothing_is_missing(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        let p = preview(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.unassigned_count, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn per_period_has_a_line_per_person_and_steering_group(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, two) = two_groups(&pool, &s).await;
+        // Bob joins group 1111 too; Eva's school A belongs to 2222 from Wednesday, when she
+        // works there (a day without registrations falls under her default).
+        link(&pool, s.bob, None, one, 1).await;
+        link(&pool, s.eva, Some(s.site_a), two, 4).await;
+        clock(&pool, &k, s.eva, s.site_a, EventKind::Start, at(4, 7, 0)).await;
+        clock(&pool, &k, s.eva, s.site_a, EventKind::Stop, at(4, 15, 30)).await;
+        validate_both(&pool, &k, &s).await;
+        let toml = "profile_version = 1\nname = \"Per groep\"\nformat = \"csv\"\n\
+                    granularity = \"per_period\"\n\
+                    [[columns]]\nheader = \"k\"\nfield = \"person_key\"\n\
+                    [[columns]]\nheader = \"g\"\nfield = \"steering_group_code\"\n\
+                    [[columns]]\nheader = \"m\"\nfield = \"worked\"\nformat = \"minutes\"\n";
+        let profile = save_profile(&pool, &s.admin, None, "Per groep", toml)
+            .await
+            .unwrap();
+        let sites = [s.site_a, s.site_b];
+        let out = file(&e, &s.hr, &profile.key, &sel(&sites), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            decode(&out),
+            "k;g;m\r\nP001;1111;480\r\nP001;2222;480\r\nP002;1111;390\r\n"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn reopening_the_work_site_supersedes_a_group_batch_and_verify_follows_the_data(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, two) = two_groups(&pool, &s).await;
+        validate_both(&pool, &k, &s).await;
+        let groups = [one];
+        let out = file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(verify(&e, &s.hr, out.batch_id, now()).await.unwrap());
+
+        // Eva's work site is A: HR cannot reopen it, an admin can, and the batch is superseded.
+        let r = hours::reopen_period(&e, &s.hr, s.site_a, d(1), d(7)).await;
+        assert!(matches!(r, Err(HoursError::Exported { .. })));
+        // Another site does not concern it.
+        hours::reopen_period(&e, &s.hr, s.site_b, d(1), d(7))
+            .await
+            .unwrap();
+        hours::reopen_exported_period(&e, &s.admin, s.site_a, d(1), d(7), "reden van de test")
+            .await
+            .unwrap();
+        let marks = export_batch::supersessions(&pool, &k.0, &[out.batch_id])
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert!(!verify(&e, &s.hr, out.batch_id, now()).await.unwrap());
+
+        // Validated again, it reproduces; moved to another group, it no longer does.
+        hours::validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        assert!(verify(&e, &s.hr, out.batch_id, now()).await.unwrap());
+        link(&pool, s.eva, None, two, 1).await;
+        assert!(!verify(&e, &s.hr, out.batch_id, now()).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn sites_and_groups_cannot_be_combined_and_a_group_must_exist(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, _) = two_groups(&pool, &s).await;
+        let sites = [s.site_a];
+        let groups = [one];
+        let both = Selection {
+            site_ids: &sites,
+            ..sel_groups(&groups)
+        };
+        assert_eq!(
+            preview(&e, &s.hr, "generic-csv", &both, now())
+                .await
+                .unwrap_err(),
+            ExportError::Invalid("steering_groups")
+        );
+        let unknown = [Uuid::new_v4()];
+        assert_eq!(
+            preview(&e, &s.hr, "generic-csv", &sel_groups(&unknown), now())
+                .await
+                .unwrap_err(),
+            ExportError::NotFound
+        );
+        assert_eq!(
+            preview(&e, &s.mgr_a, "generic-csv", &sel_groups(&groups), now())
+                .await
+                .unwrap_err(),
+            ExportError::Forbidden
+        );
+        assert_eq!(batch_count(&pool).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn groups_matter_only_from_the_first_link_and_a_group_alone_blocks_nothing(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        // A group nobody is linked to yet: the old history is exported as before.
+        let one = steering_group::create(&pool, "1111", "Sturing Een")
+            .await
+            .unwrap()
+            .id;
+        let p = preview(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.unassigned_count, 0);
+        // The first link starts after the period: its days are outside the system.
+        link(&pool, s.eva, None, one, 20).await;
+        let p = preview(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.unassigned_count, 0);
+        file(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        let groups = [one];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.row_count, 0);
+        // From the day of the first link on, nobody without a link may be left out.
+        link(&pool, s.eva, None, one, 3).await;
+        let p = preview(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            p.problems
+                .missing_steering_group
+                .iter()
+                .map(|m| m.person_id)
+                .collect::<Vec<_>>(),
+            vec![s.bob],
+            "Bob's Tuesday is the first day that misses a group; Eva's days before the third do not count"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_person_put_in_no_group_on_purpose_blocks_nothing_and_is_in_no_group_export(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (_, two) = two_groups(&pool, &s).await;
+        // Eva: explicitly none, from the start.
+        let mut conn = pool.acquire().await.unwrap();
+        steering_group::set_link(&mut conn, s.eva, None, None, d(1), None)
+            .await
+            .unwrap();
+        drop(conn);
+        validate_both(&pool, &k, &s).await;
+        let sites = [s.site_a, s.site_b];
+        let p = preview(&e, &s.hr, "generic-csv", &sel(&sites), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(
+            p.unassigned_count, 5,
+            "Eva's five days are counted, not blocked"
+        );
+        let groups = [two];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.row_count, 1, "Bob's day only");
+        assert_eq!(
+            p.unassigned_count, 5,
+            "the note counts them in group mode too"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn somebody_with_a_day_but_without_a_link_blocks_a_group_export(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let one = steering_group::create(&pool, "1111", "Sturing Een")
+            .await
+            .unwrap()
+            .id;
+        // Only Eva is linked; Bob's Tuesday might have been part of the group.
+        link(&pool, s.eva, None, one, 1).await;
+        validate_both(&pool, &k, &s).await;
+        let groups = [one];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            p.problems.missing_steering_group,
+            vec![MissingSteeringGroupDto {
+                person_id: s.bob,
+                name: "Bob Employee".to_string()
+            }]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_export_per_group_without_rows_is_refused_and_not_recorded(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        two_groups(&pool, &s).await;
+        let three = steering_group::create(&pool, "3333", "Sturing Drie")
+            .await
+            .unwrap()
+            .id;
+        validate_both(&pool, &k, &s).await;
+        let groups = [three];
+        // The preview just shows nothing; the file is refused.
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty());
+        assert_eq!(p.row_count, 0);
+        assert_eq!(
+            file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+                .await
+                .unwrap_err(),
+            ExportError::Empty
+        );
+        assert_eq!(batch_count(&pool).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_contract_day_of_somebody_without_a_school_is_not_part_of_a_group_export(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, _) = two_groups(&pool, &s).await;
+        // Nina has a contract and a group, but no school: her days can be validated nowhere.
+        let nina = person::create_person(&pool, &k.0, &k.1, "Nina Nergens", None)
+            .await
+            .unwrap()
+            .id;
+        let mut conn = pool.acquire().await.unwrap();
+        store::repo::contract::set_schedule(&mut conn, nina, &[456; 7])
+            .await
+            .unwrap();
+        steering_group::set_link(&mut conn, nina, None, Some(one), d(1), None)
+            .await
+            .unwrap();
+        drop(conn);
+        validate_both(&pool, &k, &s).await;
+        let groups = [one];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.row_count, 5, "Eva's five days");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn every_school_worked_at_on_an_exported_day_must_be_validated(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, _) = two_groups(&pool, &s).await;
+        // Monday: Eva starts at A (the day's site) and works an evening shift at B.
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Start, at(2, 17, 0)).await;
+        clock(&pool, &k, s.eva, s.site_b, EventKind::Stop, at(2, 18, 0)).await;
+        hours::validate_period(&e, &s.hr, s.site_a, d(1), d(7), now())
+            .await
+            .unwrap();
+        let groups = [one];
+        let p = preview(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        assert_eq!(p.problems.unvalidated.len(), 1);
+        assert_eq!(p.problems.unvalidated[0].site_id, s.site_b);
+        assert_eq!(
+            (p.problems.unvalidated[0].from, p.problems.unvalidated[0].to),
+            (d(2), d(2))
+        );
+        hours::validate_period(&e, &s.hr, s.site_b, d(1), d(7), now())
+            .await
+            .unwrap();
+        let out = file(&e, &s.hr, "generic-csv", &sel_groups(&groups), now())
+            .await
+            .unwrap();
+        let batch = export_batch::get(&pool, out.batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut both = vec![s.site_a, s.site_b];
+        both.sort();
+        assert_eq!(batch.validated_site_ids, Some(both));
     }
 }
