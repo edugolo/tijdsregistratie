@@ -101,6 +101,7 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/export/profiles",
     "/api/export/profiles/deactivate",
     "/api/export/profiles/save",
+    "/api/export/steering-groups",
     "/api/export/verify",
     "/api/geocode",
     "/api/hours/contract",
