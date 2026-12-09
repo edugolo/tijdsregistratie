@@ -22,7 +22,7 @@ CREATE TABLE person_steering_group (
     id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     person_id         uuid NOT NULL REFERENCES person (id),
     site_id           uuid REFERENCES site (id),
-    steering_group_id uuid REFERENCES steering_group (id) ON DELETE RESTRICT,
+    steering_group_id uuid REFERENCES steering_group (id),
     valid_from        date NOT NULL,
     created_by        uuid REFERENCES person (id),
     created_at        timestamptz NOT NULL DEFAULT now(),
