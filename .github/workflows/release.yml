@@ -1,7 +1,9 @@
-# On every push to main (or a release/X.Y branch for a patch): when the version in the root Cargo.toml has no tag yet, run the gates,
-# build the container image, push it to the GitHub Container Registry as X.Y.Z and X.Y, and publish
-# the GitHub Release vX.Y.Z (which creates the tag) with that version's changelog section. A push
-# that does not change the version does nothing here. Deploying stays manual (docs/releasing.md).
+# On every push to main (or a release/X.Y branch for a patch): run the gates of ci.yml unless the
+# pushed code is exactly what a pull request already passed them on (a merge commit whose tree equals
+# the tested pull request head), so the same code is never tested twice. When the version in the root
+# Cargo.toml has no tag yet, also build the container image, push it to the GitHub Container Registry
+# as X.Y.Z and X.Y, and publish the GitHub Release vX.Y.Z (which creates the tag) with that version's
+# changelog section. Deploying stays manual (docs/releasing.md).
 name: Release
 
 on:
@@ -20,13 +22,18 @@ jobs:
   version:
     name: new version?
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       new: ${{ steps.check.outputs.new }}
+      tested: ${{ steps.tested.outputs.tested }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,15 +50,43 @@ jobs:
           else
             echo "new=true" >> "$GITHUB_OUTPUT"
           fi
+      - id: tested
+        name: Was this exact code already tested in its pull request?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tested=false
+          # A merge commit has two parents; the second is the pull request head. Its tree equals the
+          # merge's only when the head already contained the base, so the pull request's full gates
+          # ran on exactly this code.
+          set -- $(git rev-list --parents -n 1 HEAD)
+          if [ "$#" -eq 3 ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$3^{tree}")" ]; then
+            runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=$3&event=pull_request&status=success" \
+              -q '.workflow_runs[] | select(.name == "CI") | .id')
+            for run in $runs; do
+              passed=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/jobs" \
+                -q '[.jobs[] | select((.name == "fmt, clippy, tests" or .name == "browser tests") and .conclusion == "success")] | length')
+              if [ "$passed" = 2 ]; then
+                echo "Pull request CI run ${run} passed the full gates on this code"
+                tested=true
+                break
+              fi
+            done
+          fi
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
 
   gates:
     needs: version
-    if: needs.version.outputs.new == 'true'
+    if: needs.version.outputs.tested != 'true'
     uses: ./.github/workflows/ci.yml
 
   image:
     name: container image
     needs: [version, gates]
+    # The gates are skipped when the pull request already passed them on this code.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.version.outputs.new == 'true' &&
+      (needs.gates.result == 'success' || needs.gates.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -87,6 +122,7 @@ jobs:
   release:
     name: release
     needs: [version, image]
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

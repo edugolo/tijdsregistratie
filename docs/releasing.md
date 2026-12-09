@@ -40,21 +40,29 @@ for operators who run their own deployment.
 Every pull request into `main` is a release: CI (`version bump`) refuses one whose version is
 already tagged or has no changelog section.
 
-1. Branch `release/vX.Y.Z` from a fresh `main`: set `version` in the root `Cargo.toml`, rename
+1. Branch `wip/release-X.Y.Z` from the branch that holds the release (never a `release/...` name:
+   a push to such a branch starts the release workflow before the merge): set `version` in the root `Cargo.toml`, rename
    `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, add a new empty
    `## [Unreleased]` above it, and update the compare links at the bottom.
 2. Pull request, review, merge.
 
-The merge is the release. Every push to `main` (and to a `release/X.Y` branch) runs `.github/workflows/release.yml`; when the
-version in `Cargo.toml` has no tag yet, it runs the gates of `.github/workflows/ci.yml`, builds the
-image from `deploy/Dockerfile`, pushes it to `ghcr.io/edugolo/tijdsregistratie` tagged `X.Y.Z` and
-`X.Y`, and publishes the GitHub Release `vX.Y.Z` (creating the tag on the merge commit) with that
-version's changelog section as its text. A version without a changelog section fails the release
+The merge is the release. Every push to `main` (and to a `release/X.Y` branch) runs
+`.github/workflows/release.yml`. It runs the gates of `.github/workflows/ci.yml` unless the pull
+request already passed them on exactly this code (see below); when the version in `Cargo.toml` has
+no tag yet, it then builds the image from `deploy/Dockerfile`, pushes it to
+`ghcr.io/edugolo/tijdsregistratie` tagged `X.Y.Z` and `X.Y`, and publishes the GitHub Release
+`vX.Y.Z` (creating the tag on the merge commit) with that version's changelog section as its text.
+Merge `main` into the release branch before the pull request is merged, so the tested code is the
+merged code and the gates do not run a second time.
+A version without a changelog section fails the release
 job before anything is published. A push that does not change the version releases nothing. If a
 run fails, fix the cause and start the workflow again from the Actions tab (`workflow_dispatch`).
 
-The same gates run on every pull request and every push to `main` (`ci.yml`), including the browser
-tests; their screenshots and traces are kept as a workflow artifact for 14 days.
+The gates (`ci.yml`, including the browser tests) run on every pull request that is ready for
+review; a draft gets the quick check only. A push to `main` runs them once more only when the merged
+code differs from what its pull request tested (the merge commit's tree is not the tested head's
+tree, or the pull request run did not pass): the same code is never tested twice. The browser
+tests' screenshots and traces are kept as a workflow artifact for 14 days.
 
 ## Deploying a release
 
