@@ -55,11 +55,24 @@ pub(super) async fn options(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
 ) -> Result<Vec<SteeringGroupOption>> {
-    let all = scope.can_view_all_sites();
-    Ok(steering_group::list(env.pool, all)
+    if scope.can_view_all_sites() {
+        options_of(env, true, &[]).await
+    } else {
+        options_of(env, false, &scope.steering_group_ids).await
+    }
+}
+
+/// The groups as choices, by code: with `active_only` every active one, otherwise only those in
+/// `ids` (deactivated ones included).
+pub(super) async fn options_of(
+    env: &StaffEnv<'_>,
+    active_only: bool,
+    ids: &[Uuid],
+) -> Result<Vec<SteeringGroupOption>> {
+    Ok(steering_group::list(env.pool, active_only)
         .await?
         .into_iter()
-        .filter(|g| all || scope.steering_group_ids.contains(&g.id))
+        .filter(|g| active_only || ids.contains(&g.id))
         .map(option)
         .collect())
 }

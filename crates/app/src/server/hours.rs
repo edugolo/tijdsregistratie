@@ -645,6 +645,15 @@ async fn day_reach_ids(
     Ok(ids)
 }
 
+/// The steering groups of the scope that count in a view: none in a view of one site.
+fn reach_groups(scope: &StaffScope, with_groups: bool) -> &[Uuid] {
+    if with_groups {
+        &scope.steering_group_ids
+    } else {
+        &[]
+    }
+}
+
 /// The period of an overview and the moment it is made.
 #[derive(Clone, Copy)]
 struct Window {
@@ -670,11 +679,7 @@ async fn hours_with_day_reach(
     if scope.can_view_all_sites() {
         return hours_of(env, tz, people, from, to, now).await;
     }
-    let groups: &[Uuid] = if with_groups {
-        &scope.steering_group_ids
-    } else {
-        &[]
-    };
+    let groups = reach_groups(scope, with_groups);
     let mut day_only = day_reach_ids(env, tz, sites, groups, from, to).await?;
     day_only.retain(|id| !people.iter().any(|p| p.id == *id));
     people.extend(person::list_people_by_ids(env.pool, env.keys, &day_only).await?);
@@ -750,11 +755,7 @@ pub async fn hours(
     let employee_sites = person_sites(&mut conn, id).await?;
     let whole_person = role::scope_allows_sites(scope, &employee_sites)
         && site_id.is_none_or(|s| employee_sites.contains(&s));
-    let groups: &[Uuid] = if with_groups {
-        &scope.steering_group_ids
-    } else {
-        &[]
-    };
+    let groups = reach_groups(scope, with_groups);
     let mut filters = DayFilters::all();
     if !whole_person {
         let reached = day_reach_ids(env, tz, &sites, groups, from, to)
@@ -1366,6 +1367,7 @@ async fn detail(
     sites: &[Uuid],
     date: NaiveDate,
     data: DayData,
+    visible: Option<&[Uuid]>,
 ) -> Result<DayDetailDto> {
     let name = person::get_person(&mut *conn, env.keys, person_id)
         .await?
@@ -1404,20 +1406,35 @@ async fn detail(
     let event_ids: Vec<Uuid> = data.raw.iter().map(|e| e.id).collect();
     let mut notes = clock_note::notes_for_events(&mut *conn, env.keys, &event_ids).await?;
     let stop_deviation = day_stop_deviation(env, person_id, sites, date, &data).await?;
+    // With `visible` (a manager who reaches only this day) the sites of the day's events count as
+    // the person's sites too, so a hint is measured from the site where it was recorded.
+    let mut hint_sites: Vec<Uuid> = sites.to_vec();
+    if visible.is_some() {
+        hint_sites.extend(data.raw.iter().filter_map(|e| e.site_id));
+        hint_sites.sort();
+        hint_sites.dedup();
+    }
     let mut linked_sites = Vec::new();
-    for id in sites {
+    for id in &hint_sites {
         linked_sites.extend(site::get_site(&mut *conn, env.keys, *id).await?);
     }
     let mut events = Vec::with_capacity(data.raw.len());
     for e in &data.raw {
-        let (location, location_purged) = location_hint(env, e, &linked_sites).await?;
+        // The note and the place of an event at a site outside the manager's own are not theirs
+        // to read; the time, kind, site and zone status are what checking the day needs.
+        let shown = visible.is_none_or(|own| e.site_id.is_some_and(|s| own.contains(&s)));
+        let (location, location_purged) = if shown {
+            location_hint(env, e, &linked_sites).await?
+        } else {
+            (None, false)
+        };
         events.push(RawEventDto {
             id: e.id,
             kind: e.kind,
             at: ms(e.server_ts),
             site_id: e.site_id,
             zone_status: e.zone_status,
-            note: notes.remove(&e.id),
+            note: shown.then(|| notes.remove(&e.id)).flatten(),
             location,
             location_purged,
         });
@@ -1458,17 +1475,35 @@ async fn detail(
     })
 }
 
+/// The detail of a day. Someone who reaches only this day (`Reach::Day`) gets no day after today
+/// (the same answer as out of reach), and no note or place of an event at a site outside their
+/// own; corrections and their reasons stay, they are needed to check a correction.
 pub async fn day_detail(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
     date: NaiveDate,
+    now: DateTime<Utc>,
 ) -> Result<DayDetailDto> {
     let tz = settings::get_settings(env.pool).await?.timezone;
     let mut conn = env.pool.acquire().await?;
     let data = load_day(&mut conn, person_id, tz, date).await?;
     let reach = check_day(&mut conn, env, scope, person_id, date, &data).await?;
-    detail(&mut conn, env, person_id, reach.sites(), date, data).await
+    let visible = match reach {
+        Reach::Person(_) => None,
+        Reach::Day(_) if date > local_date(tz, now) => return Err(HoursError::Forbidden),
+        Reach::Day(_) => Some(scope.site_ids.as_slice()),
+    };
+    detail(
+        &mut conn,
+        env,
+        person_id,
+        reach.sites(),
+        date,
+        data,
+        visible,
+    )
+    .await
 }
 
 // --- corrections ---
@@ -1587,7 +1622,8 @@ pub async fn correct(
     tx.commit().await?;
     let mut conn = env.pool.acquire().await?;
     let data = load_day(&mut conn, person_id, tz, date).await?;
-    detail(&mut conn, env, person_id, sites, date, data).await
+    let visible = matches!(reach, Reach::Day(_)).then_some(scope.site_ids.as_slice());
+    detail(&mut conn, env, person_id, sites, date, data, visible).await
 }
 
 // --- period validation ---
@@ -2657,12 +2693,16 @@ mod tests {
             .await
             .unwrap();
         eva_one_minute_short(&pool, &k, &s).await;
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
         days_off::create(&e, &s.admin, Some(s.site_a), d(2), d(2), "Studiedag")
             .await
             .unwrap();
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         assert_eq!(det.stop_deviation, None);
     }
 
@@ -2757,16 +2797,24 @@ mod tests {
             .await
             .unwrap();
         // No margin: one minute short counts.
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
         let reason = det.events.iter().find(|ev| ev.id == stop).unwrap();
         assert_eq!(reason.note.as_deref(), Some("dokter"));
         // Within the margin of the school: no signal.
         set_org_margin(&pool, 1).await;
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         assert_eq!(det.stop_deviation, None);
         // A manager of another school cannot open the day at all.
-        assert!(day_detail(&e, &s.mgr_b, s.emp_a, d(2)).await.is_err());
+        assert!(
+            day_detail(&e, &s.mgr_b, s.emp_a, d(2), now())
+                .await
+                .is_err()
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -3301,12 +3349,16 @@ mod tests {
             .unwrap();
         eva_one_minute_short(&pool, &k, &s).await;
         // 485 gross minutes: 455 net with the school's 30 minutes, 485 without a break.
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
         set_contract(&e, &s.hr, s.emp_a, [456; 7], [Some(0); 7])
             .await
             .unwrap();
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         assert_eq!(det.stop_deviation, Some(StopDeviation::Late(29)));
     }
 
@@ -3495,7 +3547,7 @@ mod tests {
         .await
         .unwrap();
         for who in [&s.admin, &s.hr, &s.mgr_a] {
-            let det = day_detail(&e, who, s.emp_a, d(2)).await.unwrap();
+            let det = day_detail(&e, who, s.emp_a, d(2), now()).await.unwrap();
             assert_eq!(det.name, "Eva Employee");
             assert_eq!(det.events.len(), 2);
             assert_eq!(det.events[1].zone_status, ZoneStatus::OutOfZone);
@@ -3512,12 +3564,12 @@ mod tests {
             assert!(!det.validated);
         }
         for who in [&s.mgr_b] {
-            let r = day_detail(&e, who, s.emp_a, d(2)).await;
+            let r = day_detail(&e, who, s.emp_a, d(2), now()).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
         }
-        let r = day_detail(&e, &s.admin, Uuid::new_v4(), d(2)).await;
+        let r = day_detail(&e, &s.admin, Uuid::new_v4(), d(2), now()).await;
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
-        let r = day_detail(&e, &s.mgr_a, Uuid::new_v4(), d(2)).await;
+        let r = day_detail(&e, &s.mgr_a, Uuid::new_v4(), d(2), now()).await;
         assert_eq!(r.unwrap_err(), HoursError::Forbidden);
     }
 
@@ -3578,7 +3630,9 @@ mod tests {
         .await
         .unwrap();
 
-        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         let lines: Vec<(&CorrectionKindDto, Option<i64>, i64)> = det
             .corrections
             .iter()
@@ -3632,7 +3686,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         let last = det.corrections.last().unwrap();
         assert_eq!(
             (&last.change, last.previous_at, last.at),
@@ -3989,7 +4045,7 @@ mod tests {
             .unwrap();
         assert!(h.people[0].days[0].flags.validated);
         assert!(
-            day_detail(&e, &s.hr, s.emp_a, d(2))
+            day_detail(&e, &s.hr, s.emp_a, d(2), now())
                 .await
                 .unwrap()
                 .validated
@@ -4013,7 +4069,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !day_detail(&e, &s.hr, s.emp_a, d(2))
+            !day_detail(&e, &s.hr, s.emp_a, d(2), now())
                 .await
                 .unwrap()
                 .validated
@@ -4630,7 +4686,7 @@ mod tests {
                 let r = correct(&e, &s.admin, s.emp_a, d(2), c, REASON, now()).await;
                 assert_eq!(r.unwrap_err(), HoursError::PeriodValidated, "step {step}");
             }
-            let detail = day_detail(&e, &s.hr, s.emp_a, d(2)).await.unwrap();
+            let detail = day_detail(&e, &s.hr, s.emp_a, d(2), now()).await.unwrap();
             assert!(detail.validated, "step {step}");
             let h = hours(&e, &s.hr, d(2), d(2), None, None, now())
                 .await
@@ -5814,7 +5870,9 @@ mod tests {
         let out = clock_at(&pool, &k, &s, 340.0, ZoneStatus::OutOfZone, at(2, 7, 0)).await;
         let inside = clock_at(&pool, &k, &s, 10.0, ZoneStatus::InZone, at(3, 7, 0)).await;
 
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         let hint = det
             .events
             .iter()
@@ -5826,19 +5884,23 @@ mod tests {
         assert_eq!(hint.direction, Some(domain::Compass8::N));
         assert_eq!((hint.accuracy_m, hint.radius_m), (25, 120));
 
-        let det = day_detail(&e, &s.admin, s.emp_a, d(3)).await.unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_a, d(3), now())
+            .await
+            .unwrap();
         let ev = det.events.iter().find(|ev| ev.id == inside).unwrap();
         assert!(ev.location.is_none() && !ev.location_purged);
 
         // The DTO carries no coordinates.
-        let det = day_detail(&e, &s.hr, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.hr, s.emp_a, d(2), now()).await.unwrap();
         let json = serde_json::to_string(&det).unwrap().to_lowercase();
         assert!(!json.contains("\"lat\"") && !json.contains("\"lng\""));
         assert!(!json.contains("51.00"));
 
         // Another site's manager gets nothing.
         assert_eq!(
-            day_detail(&e, &s.mgr_b, s.emp_a, d(2)).await.unwrap_err(),
+            day_detail(&e, &s.mgr_b, s.emp_a, d(2), now())
+                .await
+                .unwrap_err(),
             HoursError::Forbidden
         );
 
@@ -5848,7 +5910,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         let ev = det.events.iter().find(|ev| ev.id == out).unwrap();
         assert!(ev.location.is_none() && ev.location_purged);
         assert_eq!(
@@ -6287,11 +6351,11 @@ mod tests {
         );
 
         // The day: allowed in the group, refused elsewhere, like an unknown person.
-        let det = day_detail(&e, &f.gm, s.emp_b, d(2)).await.unwrap();
+        let det = day_detail(&e, &f.gm, s.emp_b, d(2), now()).await.unwrap();
         let first = det.effective[0].key;
         for (who, day) in [(s.emp_b, 3), (s.emp_a, 2), (Uuid::new_v4(), 2)] {
             assert_eq!(
-                day_detail(&e, &f.gm, who, d(day)).await.unwrap_err(),
+                day_detail(&e, &f.gm, who, d(day), now()).await.unwrap_err(),
                 HoursError::Forbidden
             );
             assert_eq!(
@@ -6370,7 +6434,9 @@ mod tests {
                 .unwrap_err(),
             HoursError::Forbidden
         );
-        let det = day_detail(&e, &s.admin, s.emp_b, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_b, d(2), now())
+            .await
+            .unwrap();
         assert!(det.corrections.is_empty(), "nothing is written");
         // A correction that keeps the day in the group is fine.
         let replace = CorrectionChangeDto::Replace {
@@ -6415,15 +6481,53 @@ mod tests {
                     .unwrap_err(),
                 staff::StaffError::Forbidden
             );
-            assert!(
+            assert_eq!(
                 crate::server::messages::send(
                     &e,
                     gm,
                     AudienceDto::Person { person_id: who },
                     "hallo"
                 )
-                .await
-                .is_err()
+                .await,
+                Err(crate::server::messages::MessageError::Forbidden)
+            );
+            let fresh = crate::server::session::Reauth::new(Some(now()), now());
+            assert_eq!(
+                staff::delete_person(&e, gm, who, fresh).await,
+                Err(staff::StaffError::Forbidden)
+            );
+            assert_eq!(
+                staff::start_enrollment(&e, gm, who, fresh)
+                    .await
+                    .unwrap_err(),
+                staff::StaffError::Forbidden
+            );
+            assert_eq!(
+                staff::set_person_role(&e, gm, who, crate::api::staff::RoleDto::Employee).await,
+                Err(staff::StaffError::Forbidden)
+            );
+            assert_eq!(
+                crate::server::steering_groups::set_person_steering_group(
+                    &e,
+                    gm,
+                    who,
+                    None,
+                    Some(f.g2),
+                    None,
+                    now()
+                )
+                .await,
+                Err(staff::StaffError::Forbidden)
+            );
+            assert_eq!(
+                crate::server::steering_groups::person_links(&e, gm, who, now())
+                    .await
+                    .unwrap_err(),
+                staff::StaffError::Forbidden
+            );
+            assert_eq!(
+                person_contract(&e, gm, who).await.unwrap_err(),
+                HoursError::Forbidden
             );
         }
         assert_eq!(
@@ -6521,19 +6625,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dates(&one, s.emp_a), vec![d(3)]);
-        let det = day_detail(&e, &mgr_b, s.emp_a, d(3)).await.unwrap();
+        let det = day_detail(&e, &mgr_b, s.emp_a, d(3), now()).await.unwrap();
         let void = CorrectionChangeDto::Void {
             event_id: det.effective[0].key,
         };
         correct(&e, &mgr_b, s.emp_a, d(3), void, REASON, now())
             .await
             .unwrap();
-        let det = day_detail(&e, &s.admin, s.emp_a, d(2)).await.unwrap();
+        let det = day_detail(&e, &s.admin, s.emp_a, d(2), now())
+            .await
+            .unwrap();
         let void = CorrectionChangeDto::Void {
             event_id: det.effective[0].key,
         };
         assert_eq!(
-            day_detail(&e, &mgr_b, s.emp_a, d(2)).await.unwrap_err(),
+            day_detail(&e, &mgr_b, s.emp_a, d(2), now())
+                .await
+                .unwrap_err(),
             HoursError::Forbidden
         );
         assert_eq!(
@@ -6683,7 +6791,7 @@ mod tests {
         assert!(
             audit_dump(&pool)
                 .await
-                .contains(&format!("removed_sg:{}", f.g2))
+                .contains(&format!("removed:{}", f.g2))
         );
         assert!(role::scope_from_roles(mia, &role::roles_of(&pool, mia).await.unwrap()).is_none());
     }
@@ -6754,5 +6862,164 @@ mod tests {
         let out = facts(vec![s.emp_a, s.emp_b]).await;
         assert_eq!(state(&out, s.emp_a, 5), (true, false, None));
         assert_eq!(state(&out, s.emp_b, 4), (true, false, None));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_cannot_correct_their_own_day_through_a_group_or_a_site(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        let me = f.gm.person_id;
+        link(&pool, me, None, f.g2, 1).await;
+        // One day worked at school B (reach through the group), one at school C (through the site).
+        let at_b = work(&pool, &k, me, s.site_b, 2, 7, 11).await;
+        let at_c = work(&pool, &k, me, f.site_c, 3, 7, 11).await;
+        for (day, event_id) in [(2, at_b), (3, at_c)] {
+            // Allowed to see, refused to correct.
+            day_detail(&e, &f.gm, me, d(day), now()).await.unwrap();
+            assert_eq!(
+                correct(
+                    &e,
+                    &f.gm,
+                    me,
+                    d(day),
+                    CorrectionChangeDto::Void { event_id },
+                    REASON,
+                    now()
+                )
+                .await
+                .unwrap_err(),
+                HoursError::Forbidden
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_only_reach_shows_no_note_or_place_of_another_schools_event(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        let start = work(&pool, &k, s.emp_b, s.site_b, 2, 7, 11).await;
+        store::repo::clock_note::add(&pool, &k.0, start, s.emp_b, "privé uitleg")
+            .await
+            .unwrap();
+        // The group manager (school C) reaches the day through the group only.
+        let det = day_detail(&e, &f.gm, s.emp_b, d(2), now()).await.unwrap();
+        assert_eq!(det.events.len(), 2);
+        assert!(
+            det.events
+                .iter()
+                .all(|ev| ev.note.is_none() && ev.location.is_none())
+        );
+        assert!(det.events.iter().all(|ev| !ev.location_purged));
+        // The site manager of the person still reads it.
+        let det = day_detail(&e, &s.mgr_b, s.emp_b, d(2), now())
+            .await
+            .unwrap();
+        assert!(det.events.iter().any(|ev| ev.note.is_some()));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_hint_of_a_work_site_reach_is_measured_from_the_event_site(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        staff::set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_a, s.site_b])
+            .await
+            .unwrap();
+        time_event::append(
+            &pool,
+            &k.0,
+            time_event::NewEvent {
+                person_id: s.emp_a,
+                kind: EventKind::Start,
+                server_ts: at(2, 7, 0),
+                client_ts: None,
+                site_id: Some(s.site_b),
+                location: Some(domain::Fix {
+                    point: domain::GeoPoint {
+                        lat: 51.0 + 500.0 / 111_195.0,
+                        lng: 4.0,
+                    },
+                    accuracy_m: 25.0,
+                }),
+                zone_status: ZoneStatus::OutOfZone,
+                source: "personal",
+            },
+        )
+        .await
+        .unwrap();
+        staff::set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_a])
+            .await
+            .unwrap();
+        let mgr_b = scope(&pool, s.mgr_b.person_id).await;
+        let det = day_detail(&e, &mgr_b, s.emp_a, d(2), now()).await.unwrap();
+        let hint = det.events[0].location.as_ref().unwrap();
+        assert_eq!(hint.site_name, "School B");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_only_reach_gets_no_day_after_today(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        // Today is 10 March; the 11th is out of reach for the group manager, like an unknown
+        // person, while the site manager of the person may look.
+        assert_eq!(
+            day_detail(&e, &f.gm, s.emp_b, d(11), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        day_detail(&e, &s.mgr_b, s.emp_b, d(11), now())
+            .await
+            .unwrap();
+        day_detail(&e, &f.gm, s.emp_b, d(10), now()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn manager_groups_go_with_every_way_of_losing_the_manager_role(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        // An HR person with a manager role at school A, responsible for a group.
+        let hr_manager = mk_person(&pool, &k, "Hilde Hr", Role::Hr, None).await;
+        role::assign(&pool, hr_manager, Role::Manager, Some(s.site_a), None)
+            .await
+            .unwrap();
+        staff::set_managed_steering_groups(&e, &s.admin, hr_manager, vec![f.g1])
+            .await
+            .unwrap();
+        // Taking every school away leaves the HR role, no manager role and no groups.
+        staff::set_person_sites(&e, &s.admin, hr_manager, vec![])
+            .await
+            .unwrap();
+        assert!(
+            steering_group::managed_by(&pool, hr_manager)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            audit_dump(&pool)
+                .await
+                .contains(&format!("removed:{}", f.g1))
+        );
+        // Becoming manager again starts without groups.
+        role::assign(&pool, hr_manager, Role::Manager, Some(s.site_a), None)
+            .await
+            .unwrap();
+        assert!(
+            steering_group::managed_by(&pool, hr_manager)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

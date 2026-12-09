@@ -233,7 +233,7 @@ pub async fn day_detail(person_id: Uuid, date: NaiveDate) -> Result<DayDetailDto
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::day_detail(&env, &scope, person_id, date).await?)
+    Ok(logic::day_detail(&env, &scope, person_id, date, chrono::Utc::now()).await?)
 }
 
 /// Refused (409 `period validated`) when the day lies in a validated period; reopen it first.

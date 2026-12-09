@@ -1507,16 +1507,7 @@ async fn set_person_role_gap(
     }
     let detail = format!("role:{}", role_of_dto(new).as_str());
     let mut fields = vec!["role".to_string(), detail];
-    // Without the manager role there is nothing to be responsible for: those rows go with it,
-    // in the same transaction, so the next request already sees no reach through a group.
-    if !role::roles_of(&mut *tx, person_id)
-        .await?
-        .iter()
-        .any(|r| r.role == Role::Manager)
-    {
-        let (_, removed) = steering_group::set_managed(&mut tx, person_id, &[], by).await?;
-        fields.extend(removed.iter().map(|id| format!("removed_sg:{id}")));
-    }
+    fields.extend(clear_managed_groups_if_no_manager(&mut tx, person_id, by).await?);
     let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
     audit(
         &mut *tx,
@@ -1528,6 +1519,27 @@ async fn set_person_role_gap(
     )
     .await?;
     commit(tx).await
+}
+
+/// Without the manager role there is nothing to be responsible for: when the roles, read again
+/// on this connection, hold no manager role, the person's steering group rows go, in the same
+/// transaction as the role change, so the next request already sees no reach through a group.
+/// Call it from every mutation that can remove a manager role. Returns the `removed:<id>` audit
+/// fields of the groups that went.
+async fn clear_managed_groups_if_no_manager(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    by: Option<Uuid>,
+) -> Result<Vec<String>> {
+    if role::roles_of(&mut *conn, person_id)
+        .await?
+        .iter()
+        .any(|r| r.role == Role::Manager)
+    {
+        return Ok(Vec::new());
+    }
+    let (_, removed) = steering_group::set_managed(conn, person_id, &[], by).await?;
+    Ok(removed.iter().map(|id| format!("removed:{id}")).collect())
 }
 
 /// The steering groups a person is responsible for as a manager (also deactivated ones), for the
@@ -1544,12 +1556,7 @@ pub async fn managed_steering_groups(
         .await?
         .ok_or(StaffError::NotFound)?;
     let managed = steering_group::managed_by(env.pool, person_id).await?;
-    Ok(steering_group::list(env.pool, false)
-        .await?
-        .into_iter()
-        .filter(|g| managed.contains(&g.id))
-        .map(steering_groups::option)
-        .collect())
+    steering_groups::options_of(env, false, &managed).await
 }
 
 /// Makes `group_ids` the steering groups a manager is responsible for: they see and check the days
@@ -1575,10 +1582,8 @@ pub async fn set_managed_steering_groups(
         return Err(StaffError::Invalid("role"));
     }
     let current = steering_group::managed_by(&mut *tx, person_id).await?;
-    let mut wanted = group_ids;
-    wanted.sort();
-    wanted.dedup();
-    for id in wanted.iter().filter(|id| !current.contains(id)) {
+    // Only a group that is new for the person must be active; `set_managed` does the rest.
+    for id in group_ids.iter().filter(|id| !current.contains(id)) {
         let group = steering_group::get_for_share(&mut tx, *id)
             .await?
             .ok_or(StaffError::NotFound)?;
@@ -1587,7 +1592,7 @@ pub async fn set_managed_steering_groups(
         }
     }
     let (added, removed) =
-        steering_group::set_managed(&mut tx, person_id, &wanted, Some(scope.person_id)).await?;
+        steering_group::set_managed(&mut tx, person_id, &group_ids, Some(scope.person_id)).await?;
     if !added.is_empty() || !removed.is_empty() {
         let fields: Vec<String> = added
             .iter()
@@ -1692,6 +1697,9 @@ async fn set_person_sites_gap(
             details.push(format!("added:{site}"));
         }
     }
+    details.extend(
+        clear_managed_groups_if_no_manager(&mut tx, person_id, Some(scope.person_id)).await?,
+    );
     if details.len() > 1 {
         let fields: Vec<&str> = details.iter().map(String::as_str).collect();
         audit(

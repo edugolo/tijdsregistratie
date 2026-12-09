@@ -818,6 +818,14 @@ contract or payroll data, steering links, messages or notices; those stay on `ma
 once); `scope_from_roles` leaves it empty and no site or identity check looks at it. Answers for a
 day out of reach look like an unknown person (403 for a manager).
 
+The day detail is limited for a reach by R2/R3 only (`Reach::Day`): the notes and the location
+hints of events at a site outside the manager's own sites are left out (times, kinds, sites, zone
+status and the corrections with their reasons stay: checking a correction needs them), a hint of an
+event is measured from the site where it was recorded, and a day after today is refused like a day
+out of reach. Rows of `steering_group_manager` never outlive the manager role: every mutation that
+can remove it (`set_person_role`, `set_person_sites`) calls `clear_managed_groups_if_no_manager`
+in the same transaction and adds `removed:<id>` fields to its audit row.
+
 `correct` checks the reach again after the correction is applied (in the same transaction, from
 the re-read day): someone who reaches the day by R2/R3 only keeps it, else 403 and nothing is
 written (a correction can change the first event of the day and with it its group).
@@ -837,7 +845,7 @@ group filter).
 `staff::set_managed_steering_groups` (HR and admins, under the admin-change lock, target must hold
 the manager role, new groups must be active; audit `person.steering_groups_managed_changed` with
 `added:<id>` / `removed:<id>`); `set_person_role` removes the rows of someone who no longer holds
-the manager role in the same transaction (audit field `removed_sg:<id>`).
+the manager role in the same transaction (audit fields `removed:<id>`).
 
 ## Days off
 
