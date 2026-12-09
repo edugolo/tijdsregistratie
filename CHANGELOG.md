@@ -7,6 +7,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+
+- Dropdowns (for example Opvolging, Soort contract, Profiel) keep their arrow at the same
+  distance from the edge as the text, instead of against the border.
+
 ## [0.3.0] - 2026-12-09
 
 ### Upgrade notes
