@@ -7,6 +7,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- A personal fixed break per weekday: in the Contract block of a person, HR and admins can give
+  each weekday its own break (for example 0:15 on Monday, none on Wednesday). A day left empty
+  keeps following the break of the school, which also keeps deciding after how many hours a break
+  is deducted. Vandaag, Uren, Mijn uren, the early and late stop, the forgotten stop and the export
+  all use it.
+
 ### Changed
 
 - CI tests the same code once: a push to `main` no longer runs the CI workflow next to the
