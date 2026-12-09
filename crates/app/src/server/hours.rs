@@ -6791,7 +6791,7 @@ mod tests {
         assert!(
             audit_dump(&pool)
                 .await
-                .contains(&format!("removed:{}", f.g2))
+                .contains(&format!("removed_managed_group:{}", f.g2))
         );
         assert!(role::scope_from_roles(mia, &role::roles_of(&pool, mia).await.unwrap()).is_none());
     }
@@ -7009,7 +7009,7 @@ mod tests {
         assert!(
             audit_dump(&pool)
                 .await
-                .contains(&format!("removed:{}", f.g1))
+                .contains(&format!("removed_managed_group:{}", f.g1))
         );
         // Becoming manager again starts without groups.
         role::assign(&pool, hr_manager, Role::Manager, Some(s.site_a), None)

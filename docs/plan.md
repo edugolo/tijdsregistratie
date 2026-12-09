@@ -824,7 +824,8 @@ status and the corrections with their reasons stay: checking a correction needs 
 event is measured from the site where it was recorded, and a day after today is refused like a day
 out of reach. Rows of `steering_group_manager` never outlive the manager role: every mutation that
 can remove it (`set_person_role`, `set_person_sites`) calls `clear_managed_groups_if_no_manager`
-in the same transaction and adds `removed:<id>` fields to its audit row.
+in the same transaction and adds `removed_managed_group:<id>` fields to its audit row (apart
+from the `removed:<site id>` fields of a site change).
 
 `correct` checks the reach again after the correction is applied (in the same transaction, from
 the re-read day): someone who reaches the day by R2/R3 only keeps it, else 403 and nothing is
@@ -845,7 +846,7 @@ group filter).
 `staff::set_managed_steering_groups` (HR and admins, under the admin-change lock, target must hold
 the manager role, new groups must be active; audit `person.steering_groups_managed_changed` with
 `added:<id>` / `removed:<id>`); `set_person_role` removes the rows of someone who no longer holds
-the manager role in the same transaction (audit fields `removed:<id>`).
+the manager role in the same transaction (audit fields `removed_managed_group:<id>`).
 
 ## Days off
 

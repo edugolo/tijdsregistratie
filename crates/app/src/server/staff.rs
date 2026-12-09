@@ -1539,7 +1539,10 @@ async fn clear_managed_groups_if_no_manager(
         return Ok(Vec::new());
     }
     let (_, removed) = steering_group::set_managed(conn, person_id, &[], by).await?;
-    Ok(removed.iter().map(|id| format!("removed:{id}")).collect())
+    Ok(removed
+        .iter()
+        .map(|id| format!("removed_managed_group:{id}"))
+        .collect())
 }
 
 /// The steering groups a person is responsible for as a manager (also deactivated ones), for the
