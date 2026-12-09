@@ -754,4 +754,28 @@ mod tests {
             person::DeleteOutcome::Deleted
         );
     }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_code_cannot_change_under_a_link_that_is_being_made(pool: PgPool) {
+        let g = create(&pool, "1234", "Noord").await.unwrap();
+        let p = mk_person(&pool).await;
+        // An assignment: reads the group under a share lock and inserts the link, not yet
+        // committed.
+        let mut assign = pool.begin().await.unwrap();
+        get_for_share(&mut assign, g.id).await.unwrap().unwrap();
+        set_link(&mut assign, p, None, Some(g.id), d(1), Some(p))
+            .await
+            .unwrap();
+        // The code change waits for it.
+        let other = pool.clone();
+        let change = tokio::spawn(async move {
+            let mut conn = other.acquire().await.unwrap();
+            update(&mut conn, g.id, "9999", "Noord").await.unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!change.is_finished(), "the change waits for the assignment");
+        assign.commit().await.unwrap();
+        assert_eq!(change.await.unwrap(), Updated::CodeInUse);
+        assert_eq!(get(&pool, g.id).await.unwrap().unwrap().code, "1234");
+    }
 }
