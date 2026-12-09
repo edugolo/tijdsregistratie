@@ -33,9 +33,10 @@ const GREET = 'Greet Groep';
 const HILDE = 'Hilde Personeel';
 
 let adm: Device;
-let mgr: Device;
-let grp: Device;
-let hr: Device;
+/** The signed-in computers of the staff, by who they are; see `staffNow`. */
+const STAFF = { mgr: MAAIKE, grp: GREET, hr: HILDE } as const;
+type StaffKey = keyof typeof STAFF;
+const staff: Partial<Record<StaffKey, Device>> = {};
 const others: Device[] = [];
 const ids: Record<string, string> = {};
 
@@ -45,11 +46,11 @@ test.use({ actionTimeout: 15_000, navigationTimeout: 20_000 });
 test.beforeEach(async ({ browser }, info) => {
   test.setTimeout(240_000);
   // After a restart anyway, sign the administrator in again so later states still get their shots.
-  if (!adm && !info.title.startsWith('s')) adm = await adminDevice(browser);
+  if (!info.title.startsWith('s')) await adminNow(browser);
 });
 
 test.afterAll(async () => {
-  for (const d of [adm, mgr, grp, hr, ...others]) await d?.context.close().catch(() => undefined);
+  for (const d of [adm, ...Object.values(staff), ...others]) await d?.context.close().catch(() => undefined);
 });
 
 // ---------------------------------------------------------------- database helpers
@@ -95,6 +96,35 @@ async function addEvent(
 }
 
 // ---------------------------------------------------------------- UI helpers
+
+/** The page of the administrator, for the photo of a state that failed. */
+const admPage = () => adm?.page;
+
+/** Fails fast: the timeouts of the test config do not reach a context that is made by hand. */
+function armed(device: Device): Device {
+  device.page.setDefaultTimeout(15_000);
+  device.page.setDefaultNavigationTimeout(20_000);
+  device.page.on('dialog', (d) => void d.accept().catch(() => undefined));
+  return device;
+}
+
+/** The administrator's computer; a new one when the page was lost (a restarted worker or a hung state). */
+async function adminNow(browser: Browser): Promise<Device> {
+  if (!adm || adm.page.isClosed()) adm = await adminDevice(browser);
+  return adm;
+}
+
+/**
+ * The computer of a manager, group manager or HR, signed in; when it was lost (a restarted worker
+ * or a hung state) the person gets a new one through the administrator's QR code.
+ */
+async function staffNow(browser: Browser, who: StaffKey): Promise<Device> {
+  const known = staff[who];
+  if (known && !known.page.isClosed()) return known;
+  const device = await linkDevice(browser, (await adminNow(browser)).page, STAFF[who], 'staff');
+  staff[who] = device;
+  return device;
+}
 
 const row = (page: Page, name: string) => page.getByRole('listitem').filter({ hasText: name });
 const panelOf = (page: Page) => page.locator('aside.st-panel');
@@ -195,8 +225,7 @@ async function adminDevice(browser: Browser, own = false): Promise<Device> {
   } else {
     device = own ? await newAdminDevice(browser) : await getAdmin(browser);
   }
-  device.page.on('dialog', (d) => void d.accept().catch(() => undefined));
-  return device;
+  return armed(device);
 }
 
 async function ensureSite(page: Page, name: string, lat: string, lng: string) {
@@ -250,8 +279,7 @@ async function linkDevice(
   await stepUp(page, QR(page));
   const link = await readQrLink(QR(page));
 
-  const device = await newDevice(browser, kind === 'employee' ? { mobile: true } : {});
-  device.page.on('dialog', (d) => void d.accept().catch(() => undefined));
+  const device = armed(await newDevice(browser, kind === 'employee' ? { mobile: true } : {}));
   await device.page.goto(link);
   await device.page.getByRole('button', { name: 'Verder' }).click();
   await device.page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
@@ -320,9 +348,9 @@ test('s2. devices are linked: the admin sees "Gekoppeld", an employee phone, a m
     await shot(page, '02b-admin-enroll-linked');
   });
   others.push(els);
-  mgr = await linkDevice(browser, page, MAAIKE, 'staff');
-  grp = await linkDevice(browser, page, GREET, 'staff');
-  hr = await linkDevice(browser, page, HILDE, 'staff');
+  for (const who of Object.keys(STAFF) as StaffKey[]) {
+    staff[who] = await linkDevice(browser, page, STAFF[who], 'staff');
+  }
 });
 
 test('s3. registrations for today and the days before', async () => {
@@ -362,9 +390,9 @@ test('02c. an enrollment code that has expired', async ({ browser }) => {
   }, () => others.at(-1)?.page);
 });
 
-test('06b. manager: Vandaag, Mensen and a person panel', async () => {
+test('06b. manager: Vandaag, Mensen and a person panel', async ({ browser }) => {
   await capture('06b', async () => {
-    const { page } = mgr;
+    const { page } = await staffNow(browser, 'mgr');
     await page.goto('/beheer');
     await expect(page.getByRole('heading', { name: 'Vandaag', exact: true })).toBeVisible();
     await expect(row(page, ELS)).toBeVisible();
@@ -379,12 +407,12 @@ test('06b. manager: Vandaag, Mensen and a person panel', async () => {
     await row(page, ELS).getByRole('button').click();
     await expect(panelOf(page).getByRole('heading', { name: ELS })).toBeVisible();
     await shot(page, '06d-manager-person-panel');
-  });
+  }, () => staff.mgr?.page);
 });
 
-test('57b. steering groups of a person: the question before a change, and another start date', async () => {
+test('57b. steering groups of a person: the question before a change, and another start date', async ({ browser }) => {
   await capture('57b', async () => {
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     await openPeople(page);
     await row(page, ELS).getByRole('button').click();
     const panel = panelOf(page);
@@ -411,12 +439,12 @@ test('57b. steering groups of a person: the question before a change, and anothe
     const chip = panel.getByRole('button', { name: label(NORTH), exact: true });
     await chip.click();
     await expect(chip).toHaveAttribute('aria-pressed', 'true');
-  });
+  }, admPage);
 });
 
-test('06e. group manager: a person of another school, read only, and the hours of the group', async () => {
+test('06e. group manager: a person of another school, read only, and the hours of the group', async ({ browser }) => {
   await capture('06e', async () => {
-    const { page } = grp;
+    const { page } = await staffNow(browser, 'grp');
     await page.goto(`/beheer/mensen?open=${ids.els}`);
     await expect(panelOf(page).getByRole('heading', { name: ELS })).toBeVisible();
     await shot(page, '06e-groupmanager-person-readonly');
@@ -426,12 +454,12 @@ test('06e. group manager: a person of another school, read only, and the hours o
     await expect(page.getByText('Je ziet alleen de dagen die bij deze sturingsgroep horen.')).toBeVisible();
     await expect(page.locator('section.st-hours-person').filter({ hasText: ELS })).toBeVisible();
     await shot(page, '06f-groupmanager-hours');
-  });
+  }, () => staff.grp?.page);
 });
 
-test('06g. HR: settings with two sections, a person panel, and the notifications card', async () => {
+test('06g. HR: settings with two sections, a person panel, and the notifications card', async ({ browser }) => {
   await capture('06g', async () => {
-    const { page } = hr;
+    const { page } = await staffNow(browser, 'hr');
     await page.goto('/beheer/instellingen');
     await expect(page.getByRole('heading', { name: 'Instellingen', exact: true })).toBeVisible();
     await page.waitForLoadState('networkidle');
@@ -446,29 +474,37 @@ test('06g. HR: settings with two sections, a person panel, and the notifications
     await page.getByRole('button', { name: 'Mijn toestellen', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Meldingen', exact: true })).toBeVisible();
     await shot(page, '06i-hr-notifications');
-  });
+  }, () => staff.hr?.page);
 });
 
-test('18. hours: all schools, empty period, a wrong period, the day panel forms, the dialog, a partly validated period', async () => {
-  await capture('18', async () => {
-    test.setTimeout(180_000);
-    const { page } = adm;
-    const card = (name: string) => page.locator('section.st-hours-person').filter({ hasText: name });
-    const panel = panelOf(page);
-    const yesterday = await orgDay(page, -1);
+test('18. hours: all schools, empty period, a wrong period, the day panel forms, the dialog, a partly validated period', async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
 
+  await capture('18a', async () => {
+    const { page } = await adminNow(browser);
     await openHours(page);
     await expect(page.getByText('Kies een vestiging om de periode te valideren.')).toBeVisible();
     await shot(page, '18e-hours-all-schools');
 
-    await setPeriod(page, '2020-01-06', '2020-01-06');
+    // A period in the future: no registrations, and (unlike a past one) no contract days either.
+    const later = await orgDay(page, 7);
+    await setPeriod(page, later, later);
     await expect(page.getByText('Geen uren in deze periode.')).toBeVisible();
     await shot(page, '18f-hours-empty');
 
     await setPeriod(page, await orgDay(page, -100), await orgDay(page, 0));
     await expect(page.getByText(/hoogstens 62 dagen/)).toBeVisible();
     await shot(page, '18d-hours-custom-range-error');
+  }, admPage);
 
+  await capture('18b', async () => {
+    const { page } = await adminNow(browser);
+    const card = (name: string) => page.locator('section.st-hours-person').filter({ hasText: name });
+    const panel = panelOf(page);
+    const yesterday = await orgDay(page, -1);
+    await openHours(page);
     await setPeriod(page, yesterday, yesterday);
     await expect(card(ELS).locator('tbody tr')).toHaveCount(1);
 
@@ -498,6 +534,16 @@ test('18. hours: all schools, empty period, a wrong period, the day panel forms,
     await shot(page, '19d-day-void-confirm');
     await panel.getByRole('button', { name: 'Annuleren' }).click();
     await panel.getByRole('button', { name: 'Sluiten' }).click();
+  }, admPage);
+
+  await capture('18c', async () => {
+    const { page } = await adminNow(browser);
+    const card = (name: string) => page.locator('section.st-hours-person').filter({ hasText: name });
+    const panel = panelOf(page);
+    const yesterday = await orgDay(page, -1);
+    await openHours(page);
+    await setPeriod(page, yesterday, yesterday);
+    await expect(card(ELS).locator('tbody tr')).toHaveCount(1);
 
     // The dialog before the period is validated, then the period that is validated partly.
     await page.getByRole('button', { name: SCHOOL_A, exact: true }).click();
@@ -517,12 +563,12 @@ test('18. hours: all schools, empty period, a wrong period, the day panel forms,
     await setPeriod(page, await orgDay(page, -2), yesterday);
     await expect(bar).toContainText('Deels gevalideerd door');
     await shot(page, '18c-hours-partly-validated');
-  });
+  }, admPage);
 });
 
-test('57d. steering group: a start date in a validated period is refused', async () => {
+test('57d. steering group: a start date in a validated period is refused', async ({ browser }) => {
   await capture('57d', async () => {
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     await openPeople(page);
     await row(page, ELS).getByRole('button').click();
     const panel = panelOf(page);
@@ -533,18 +579,28 @@ test('57d. steering group: a start date in a validated period is refused', async
     await yes(panel).click();
     await expect(panel.getByText(/Er zijn al gevalideerde dagen vanaf die datum/)).toBeVisible();
     await shot(page, '57d-steering-409');
-    await no(panel).click();
-  });
+    // The question is gone after "Ja": the refusal is a message, so there is no "Nee" to answer.
+  }, admPage);
 });
 
-test('44. follow-up: nobody outside the margin, and a monthly period', async () => {
+test('44. follow-up: nobody outside the margin, and a monthly period', async ({ browser }) => {
   await capture('44', async () => {
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     await openHours(page);
     await page.getByRole('button', { name: 'Opvolging', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Vorige periode' })).toBeVisible();
-    for (let i = 0; i < 6; i++) await page.getByRole('button', { name: 'Vorige periode' }).click();
-    await expect(page.getByText('Iedereen zit binnen de marge.')).toBeVisible();
+    const previous = page.getByRole('button', { name: 'Vorige periode' });
+    await expect(previous).toBeVisible();
+    // Step back until a period has nobody outside the margin; each step waits for its own title.
+    const title = page.getByRole('heading', { level: 2 }).first();
+    const empty = page.getByText('Iedereen zit binnen de marge.');
+    await expect(title).toBeVisible();
+    for (let step = 0; step < 30 && !(await empty.isVisible()); step++) {
+      const before = await title.innerText();
+      await previous.click();
+      await expect(title).not.toHaveText(before);
+      await expect(empty.or(page.locator('#follow-up-over-title, #follow-up-under-title').first())).toBeVisible();
+    }
+    await expect(empty).toBeVisible();
     await shot(page, '44b-follow-up-empty');
 
     await openSettings(page, 'Organisatie');
@@ -563,12 +619,14 @@ test('44. follow-up: nobody outside the margin, and a monthly period', async () 
       await signals.getByRole('button', { name: 'Bewaren' }).click();
       await expect(signals.getByRole('status').filter({ hasText: 'Bewaard' })).toBeVisible();
     }
-  });
+  }, admPage);
 });
 
-test('31b. messages: person picker, errors, the question before withdrawing, and the manager view', async () => {
+test('31b. messages: person picker, errors, the question before withdrawing, and the manager view', async ({
+  browser,
+}) => {
   await capture('31b', async () => {
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     await openMessages(page);
     await page.locator('label.st-seg', { hasText: 'Eén persoon' }).click();
     await page.getByLabel('Persoon', { exact: true }).fill('Els');
@@ -590,17 +648,20 @@ test('31b. messages: person picker, errors, the question before withdrawing, and
     await expect(yes(sent)).toBeVisible();
     await shot(page, '33b-withdraw-confirm');
     await no(sent).click();
+  }, admPage);
 
-    await openMessages(mgr.page);
-    await expect(mgr.page.locator('label.st-seg', { hasText: 'Iedereen' })).toHaveCount(0);
-    await shot(mgr.page, '31d-messages-manager');
-  });
+  await capture('31d', async () => {
+    const { page } = await staffNow(browser, 'mgr');
+    await openMessages(page);
+    await expect(page.locator('label.st-seg', { hasText: 'Iedereen' })).toHaveCount(0);
+    await shot(page, '31d-messages-manager');
+  }, () => staff.mgr?.page);
 });
 
-test('52. people: add form, errors, unlinking, revoking, deleting and deactivating', async () => {
+test('52. people: add form, errors, unlinking, revoking, deleting and deactivating', async ({ browser }) => {
   await capture('52', async () => {
     test.setTimeout(120_000);
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     const panel = panelOf(page);
     await openPeople(page);
     await page.getByRole('button', { name: 'Persoon toevoegen' }).click();
@@ -642,13 +703,13 @@ test('52. people: add form, errors, unlinking, revoking, deleting and deactivati
     await shot(page, '52f-person-inactive');
     await panel.getByRole('button', { name: 'Activeren' }).click();
     await expect(row(page, NELE)).not.toContainText('Niet actief');
-  });
+  }, admPage);
 });
 
-test('48. looking along: the form, and looking along as a manager', async () => {
+test('48. looking along: the form, and looking along as a manager', async ({ browser }) => {
   await capture('48', async () => {
     test.setTimeout(120_000);
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     const panel = panelOf(page);
     await openPeople(page);
     await row(page, ELS).getByRole('button').click();
@@ -667,24 +728,28 @@ test('48. looking along: the form, and looking along as a manager', async () => 
     await shot(page, '48c-admin-looking-along-manager');
     await page.getByRole('button', { name: 'Stoppen met meekijken' }).click();
     await expect(page.getByText(/kijkt mee als/)).toHaveCount(0);
-  });
+  }, admPage);
 });
 
-test('81. settings: every section as a list and with its form open', async () => {
-  await capture('81', async () => {
-    test.setTimeout(240_000);
-    const { page } = adm;
-    const heading = (name: string) => page.getByRole('heading', { name, exact: true });
+test('81. settings: every section as a list and with its form open', async ({ browser }) => {
+  test.setTimeout(420_000);
+  // Each section is a state of its own: one that breaks must not take the later ones along.
+  const section = (label: string, work: (page: Page) => Promise<void>) =>
+    capture(label, async () => work((await adminNow(browser)).page), admPage);
+  const heading = (page: Page, name: string) => page.getByRole('heading', { name, exact: true });
 
+  await section('81a', async (page) => {
     // Organisatie (the form is the page itself).
     await openSettings(page, 'Organisatie');
     await shot(page, '31e-settings-organisation');
+  });
 
+  await section('81b', async (page) => {
     // Vestigingen, with the groups below.
     await openSettings(page, 'Vestigingen');
     await shot(page, '81-settings-sites');
     await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
-    await expect(heading('Nieuwe vestiging')).toBeVisible();
+    await expect(heading(page, 'Nieuwe vestiging')).toBeVisible();
     await shot(page, '14b-site-editor');
     await page.getByRole('button', { name: 'Opslaan' }).click();
     await expect(page.getByText('Vul een naam in.')).toBeVisible();
@@ -698,7 +763,9 @@ test('81. settings: every section as a list and with its form open', async () =>
     await page.getByRole('button', { name: 'Opslaan' }).click();
     await expect(page.getByText(/Geef de groep een naam/)).toBeVisible();
     await shot(page, '49b-group-errors');
+  });
 
+  await section('81c', async (page) => {
     // Vrije dagen.
     await openSettings(page, 'Vrije dagen');
     await shot(page, '81-settings-days-off');
@@ -707,14 +774,18 @@ test('81. settings: every section as a list and with its form open', async () =>
     await page.getByRole('button', { name: 'Opslaan', exact: true }).click();
     await expect(page.getByText('Kies een geldige datum.', { exact: false })).toBeVisible();
     await shot(page, '42b-day-off-form-errors');
+  });
 
+  await section('81d', async (page) => {
     // Contracttypes.
     await openSettings(page, 'Contracttypes');
     await shot(page, '81-settings-contract-types');
     await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
     await expect(page.getByLabel('Code', { exact: true })).toBeVisible();
     await shot(page, '23c-contract-type-form');
+  });
 
+  await section('81e', async (page) => {
     // Sturingsgroepen: form errors, and one that is in use.
     await openSettings(page, 'Sturingsgroepen');
     await shot(page, '81-settings-steering-groups');
@@ -724,29 +795,34 @@ test('81. settings: every section as a list and with its form open', async () =>
     await expect(page.getByText(/Begin met een letter of cijfer/)).toBeVisible();
     await shot(page, '56b-steering-form-errors');
     await openSettings(page, 'Sturingsgroepen');
-    const north = page.locator('li.st-row').filter({ hasText: NORTH.name });
-    await north.getByRole('button', { name: 'Verwijderen' }).click();
-    if (await yes(north).isVisible()) await yes(north).click();
-    await expect(page.getByText(/In gebruik: zet de sturingsgroep uit/)).toBeVisible();
+    // A group that people use has no "Verwijderen": the row says "In gebruik" instead.
+    const inUse = page.locator('li.st-row').filter({ hasText: /In gebruik: zet de sturingsgroep uit/ }).first();
+    await expect(inUse).toBeVisible();
     await shot(page, '56c-steering-in-use');
+  });
 
+  await section('81f', async (page) => {
     // Export: profiles.
     await openSettings(page, 'Export');
-    await expect(heading('Exportprofielen')).toBeVisible();
+    await expect(heading(page, 'Exportprofielen')).toBeVisible();
     await shot(page, '27b-profiles-list');
     await page.getByRole('button', { name: 'Nieuw profiel', exact: true }).click();
     await expect(page.getByLabel('Instellingen van het profiel')).toBeVisible();
     await shot(page, '27c-profile-editor');
+  });
 
+  await section('81g', async (page) => {
     // Integraties.
     await openSettings(page, 'Integraties');
-    await expect(heading('Integraties')).toBeVisible();
+    await expect(heading(page, 'Integraties')).toBeVisible();
     if (await page.getByText('Je hebt nog geen API-sleutels.').isVisible()) await shot(page, '28c-integrations-empty');
     await shot(page, '81-settings-integrations');
     await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
     await expect(page.getByLabel('Naam', { exact: true })).toBeVisible();
     await shot(page, '28b-integrations-new-key');
+  });
 
+  await section('81h', async (page) => {
     // E-mail: wrong values, then the test mail.
     await openSettings(page, 'E-mail');
     const email = page.locator('section.st-email');
@@ -764,7 +840,9 @@ test('81. settings: every section as a list and with its form open', async () =>
       page.getByText(/Testmail verstuurd|Vul de server|Zet de e-mailmeldingen aan|Wacht even|niet aangekomen/),
     ).toBeVisible({ timeout: 40_000 });
     await shot(page, '51c-email-test-result');
+  });
 
+  await section('81i', async (page) => {
     // Weergave and Mijn toestellen.
     await openSettings(page, 'Weergave');
     await shot(page, '81-settings-appearance');
@@ -773,24 +851,27 @@ test('81. settings: every section as a list and with its form open', async () =>
   });
 });
 
-test('25b. export: a period without rows', async () => {
+test('25b. export: a period without rows', async ({ browser }) => {
   await capture('25b', async () => {
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     await page.goto('/beheer/uren');
     await page.getByRole('button', { name: 'Export', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Export voor de loonadministratie' })).toBeVisible();
     await page.getByRole('button', { name: 'Andere periode', exact: true }).click();
-    await page.locator('#export-from').fill('2020-01-06');
-    await page.locator('#export-to').fill('2020-01-06');
+    // A period that has not started: the export only takes finished days, so it holds no rows and
+    // no problems (a past one would list the contract days of people without a registration).
+    const later = await orgDay(page, 7);
+    await page.locator('#export-from').fill(later);
+    await page.locator('#export-to').fill(later);
     await page.getByRole('button', { name: 'Voorbeeld', exact: true }).click();
     await expect(page.getByText('Er zijn geen rijen in deze periode.')).toBeVisible();
     await shot(page, '25b-export-empty');
-  });
+  }, admPage);
 });
 
-test('53. unsaved changes: the question before a person is left', async () => {
+test('53. unsaved changes: the question before a person is left', async ({ browser }) => {
   await capture('53', async () => {
-    const { page } = adm;
+    const { page } = await adminNow(browser);
     await openPeople(page);
     await row(page, ELS).getByRole('button').click();
     const week = panelOf(page).locator('#contract-day-2');
@@ -802,5 +883,5 @@ test('53. unsaved changes: the question before a person is left', async () => {
     await shot(page, '53-admin-unsaved-changes');
     await page.getByRole('alertdialog').getByRole('button', { name: 'Verder bewerken', exact: true }).click();
     await week.fill(saved);
-  });
+  }, admPage);
 });

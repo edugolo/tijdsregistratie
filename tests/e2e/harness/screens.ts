@@ -26,18 +26,36 @@ type Geolocation = { latitude: number; longitude: number; accuracy: number };
 /** The file that lists every state of the screens run that could not be photographed. */
 export const MISSING_FILE = path.join(ARTIFACTS, 'screens-missing.txt');
 
+/** What one state may take before it counts as lost: a hung page must not eat the test's time. */
+const CAPTURE_BUDGET_MS = 90_000;
+
 /**
  * Runs one independent state of the screens run. A failure is written to `screens-missing.txt`
  * (and, with `pageOf`, photographed as `<label>-FAILED`) and never rethrown: one broken state must
  * not fail the test, because Playwright would restart the worker and lose the other states.
+ *
+ * A state that does not finish within `budgetMs` (a page that stops answering ignores the action
+ * timeout) is given up the same way, and its page is closed so that the abandoned steps stop; the
+ * caller then asks for a new device (see `adminNow` in the specs).
  */
 export async function capture(
   label: string,
   fn: () => Promise<void>,
   pageOf?: () => Page | undefined,
+  budgetMs = CAPTURE_BUDGET_MS,
 ): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+  const work = fn();
+  work.catch(() => undefined);
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`no result within ${budgetMs} ms`));
+    }, budgetMs);
+  });
   try {
-    await fn();
+    await Promise.race([work, deadline]);
   } catch (error) {
     const first = String(error instanceof Error ? error.message : error).split('\n')[0];
     fs.mkdirSync(ARTIFACTS, { recursive: true });
@@ -45,9 +63,16 @@ export async function capture(
     const page = pageOf?.();
     if (page && !page.isClosed()) {
       await page
-        .screenshot({ path: path.join(ARTIFACTS, `${label.replace(/\W+/g, '_')}-FAILED.png`), fullPage: true })
+        .screenshot({
+          path: path.join(ARTIFACTS, `${label.replace(/\W+/g, '_')}-FAILED.png`),
+          fullPage: true,
+          timeout: 5_000,
+        })
         .catch(() => undefined);
+      if (timedOut) await page.close().catch(() => undefined);
     }
+  } finally {
+    clearTimeout(timer);
   }
 }
 
