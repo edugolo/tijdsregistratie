@@ -1833,6 +1833,138 @@ test('7v. unsaved input asks before it is lost: nav tab, other person, then the 
   await expect(week).toHaveValue(saved);
 });
 
+test('7w. admin sets up steering groups and links Fatima: a confirmation each time, the API shows the codes', async ({
+  request,
+}) => {
+  const { page } = admin;
+  const north = '1234 · Basisschool Noord';
+  const south = '5678 · Basisschool Zuid';
+  const second = 'Tweede School bis';
+
+  // The groups: a code with a space is refused, a taken code is refused, then two are made.
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Sturingsgroepen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
+  await page.getByLabel('Code', { exact: true }).fill('12 a');
+  await page.getByLabel('Naam', { exact: true }).fill('Basisschool Noord');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.getByText('Begin met een letter of cijfer; daarna letters, cijfers of streepjes, samen hoogstens 20.')).toBeVisible();
+  await page.getByLabel('Code', { exact: true }).fill('1234');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.locator('li.st-row').filter({ hasText: 'Basisschool Noord' })).toBeVisible();
+  await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
+  await page.getByLabel('Code', { exact: true }).fill('1234');
+  await page.getByLabel('Naam', { exact: true }).fill('Iets anders');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.getByText('Deze code bestaat al.')).toBeVisible();
+  await page.getByLabel('Code', { exact: true }).fill('5678');
+  await page.getByLabel('Naam', { exact: true }).fill('Basisschool Zuid');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.locator('li.st-row').filter({ hasText: 'Basisschool Zuid' })).toBeVisible();
+  await shot(page, '56-admin-steering-groups');
+
+  // Fatima works at two schools.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
+  const secondSchool = panel.getByRole('button', { name: second, exact: true });
+  // Start from a known state: Fatima works at the second school (linked here when she did not),
+  // and the block lists that school as soon as the link exists.
+  await expect(secondSchool).toHaveAttribute('aria-pressed', /^(true|false)$/);
+  const addedSecond = (await secondSchool.getAttribute('aria-pressed')) === 'false';
+  if (addedSecond) {
+    await secondSchool.click();
+  }
+  await expect(secondSchool).toHaveAttribute('aria-pressed', 'true');
+  const standard = panel.getByLabel('Standaard', { exact: true });
+  const atSecond = panel.getByLabel(second, { exact: true });
+  await expect(atSecond).toBeVisible();
+  const chosen = (select: typeof standard) => select.locator('option:checked');
+  const yes = panel.getByRole('button', { name: 'Ja', exact: true });
+
+  // The default: asked first, then saved.
+  await standard.selectOption({ label: north });
+  await expect(panel.getByText(`naar ${north}, in plaats van geen sturingsgroep?`)).toBeVisible();
+  await yes.click();
+  await expect(chosen(standard)).toHaveText(north);
+
+  // A different group for the second school; the question names the school.
+  await atSecond.selectOption({ label: south });
+  await expect(panel.getByText(`Uren op ${second} vanaf`)).toBeVisible();
+  await expect(panel.getByText(`naar ${south}, in plaats van ${north}?`)).toBeVisible();
+  await yes.click();
+  await expect(chosen(atSecond)).toHaveText(south);
+  await shot(page, '57-admin-person-steering-groups');
+
+  // Taking it away asks first; "Nee" keeps it, "Ja" goes back to the default.
+  await atSecond.selectOption({ label: `Zoals standaard (${north})` });
+  await expect(panel.getByText(`Sturingsgroep 5678 weghalen bij ${second}?`)).toBeVisible();
+  await panel.getByRole('button', { name: 'Nee', exact: true }).click();
+  await expect(chosen(atSecond)).toHaveText(south);
+  await atSecond.selectOption({ label: `Zoals standaard (${north})` });
+  await yes.click();
+  await expect(chosen(atSecond)).toHaveText(`Zoals standaard (${north})`);
+  await atSecond.selectOption({ label: south });
+  await yes.click();
+  await expect(chosen(atSecond)).toHaveText(south);
+
+  // The API shows the codes of today.
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Integraties', exact: true }).click();
+  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Sturing e2e');
+  await page.getByRole('checkbox', { name: /Mensen lezen/ }).check();
+  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  const key = await page.locator('#new-api-key').inputValue();
+  const auth = { Authorization: `Bearer ${key}` };
+  const people = await (await request.get(origin() + '/api/v1/people', { headers: auth })).json();
+  const fatimaDto = people.find((p: { name: string }) => p.name === 'Fatima Test');
+  expect(fatimaDto.steering_groups.default).toBe('1234');
+  expect(fatimaDto.steering_groups.sites.map((s: { code: string }) => s.code).sort()).toEqual(['1234', '5678']);
+  const groups = await (await request.get(origin() + '/api/v1/steering-groups', { headers: auth })).json();
+  expect(groups.map((g: { code: string }) => g.code)).toEqual(['1234', '5678']);
+  await page.getByRole('button', { name: 'Ik heb de sleutel bewaard' }).click();
+  const keyRow = page.locator('li.st-key').filter({ hasText: 'Sturing e2e' });
+  await keyRow.getByRole('button', { name: 'Intrekken' }).click();
+  await keyRow.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(keyRow).toContainText('Ingetrokken');
+
+  // Leave Fatima at the schools she had.
+  if (addedSecond) {
+    await openPeople(page);
+    await row(page, 'Fatima Test').getByRole('button').click();
+    await panel.getByRole('button', { name: second, exact: true }).click();
+    await panel
+      .getByRole('group')
+      .filter({ hasText: `Koppeling met ${second} verwijderen?` })
+      .getByRole('button', { name: 'Ja', exact: true })
+      .click();
+    await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  }
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT action FROM audit_log
+       WHERE action LIKE 'steering_group.%' OR action = 'person.steering_group_changed'
+       ORDER BY at, id`,
+    );
+    expect(res.rows.map((r) => r.action)).toEqual([
+      'steering_group.created',
+      'steering_group.created',
+      'person.steering_group_changed',
+      'person.steering_group_changed',
+      'person.steering_group_changed',
+      'person.steering_group_changed',
+    ]);
+  } finally {
+    await db.end();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

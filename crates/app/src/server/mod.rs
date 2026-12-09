@@ -24,6 +24,7 @@ pub mod site_groups;
 pub mod staff;
 pub mod staff_notices;
 pub mod state;
+pub mod steering_groups;
 pub mod theme;
 
 use axum::Extension;

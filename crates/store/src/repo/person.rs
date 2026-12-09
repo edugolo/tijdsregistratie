@@ -500,7 +500,7 @@ pub enum DeleteOutcome {
 
 /// Tables with rows that only exist because the person was set up: they go with the person.
 /// Everything else that refers to a person is history, and the database refuses the delete.
-const SETUP_DELETES: [&str; 7] = [
+const SETUP_DELETES: [&str; 8] = [
     "DELETE FROM role_assignment WHERE person_id = $1",
     "DELETE FROM enrollment_token WHERE person_id = $1",
     "DELETE FROM passkey WHERE person_id = $1",
@@ -508,6 +508,7 @@ const SETUP_DELETES: [&str; 7] = [
     "DELETE FROM push_notice_sent WHERE person_id = $1",
     "DELETE FROM work_schedule WHERE person_id = $1",
     "DELETE FROM email_verification WHERE person_id = $1",
+    "DELETE FROM person_steering_group WHERE person_id = $1",
 ];
 
 /// Things that refer to a person without a foreign key: the audit trail they acted in, and the
@@ -527,8 +528,8 @@ const HAS_UNLINKED_HISTORY: &str = "\
                             WHERE person_id = $1 AND site_id IS NOT NULL))";
 
 /// Deletes a person that has no history, with their setup rows (roles and site links,
-/// enrollment tokens and codes, devices, push subscriptions, work schedule, e-mail check). The
-/// foreign keys are the guard: any other row that refers to the person makes the delete fail and
+/// enrollment tokens and codes, devices, push subscriptions, work schedule, e-mail check,
+/// steering group links). The foreign keys are the guard: any other row that refers to the person makes the delete fail and
 /// the answer is [`DeleteOutcome::HasHistory`], as it is for the unlinked history above. The transaction is then aborted: roll back.
 pub async fn delete_without_history(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
     let unlinked: bool = sqlx::query_scalar(HAS_UNLINKED_HISTORY)

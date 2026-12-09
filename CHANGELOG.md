@@ -9,6 +9,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Steering groups ("sturingsgroepen"): admins keep a list under Instellingen › Sturingsgroepen
+  (code of 1 to 20 letters, digits or `-`, and a name), and HR and admins link a person to one in
+  the person panel: a default and, per school, an own group. A link starts today or on a chosen
+  date and never rewrites a past day; a change that reaches into validated days is refused. The
+  links change no hours, export or access yet. The API shows them (`steering_groups` in
+  `GET /api/v1/people`), sets them (`steering_group` and `site_steering_groups` in `PUT
+  /api/v1/people/{external_id}`) and lists the groups (`GET /api/v1/steering-groups`).
 - A personal fixed break per weekday: in the Contract block of a person, HR and admins can give
   each weekday its own break (for example 0:15 on Monday, none on Wednesday). A day left empty
   keeps following the break of the school, which also keeps deciding after how many hours a break

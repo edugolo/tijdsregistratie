@@ -20,6 +20,7 @@ use super::map::{
     shown_schools, toggle_site,
 };
 use super::messages::{LIST_VIEW, MESSAGES_VIEW, MessagesView, is_messages_view};
+use super::person_steering::SteeringSection;
 use super::unsaved::use_unsaved_guard;
 use crate::api::staff::{
     PersonRowDto, RoleDto, SiteOption, add_member, delete_person, people as fetch_people,
@@ -491,6 +492,11 @@ fn PersonPanel(
     let role = highest_role(&person);
     let chosen = person_sites(&person);
     let manageable = person.can_manage;
+    let sites_key = chosen
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     // Staff may have several devices (phone and desktop); employees keep exactly one.
     let multiple_devices = role != RoleDto::Employee;
     // Only admins and HR change roles, and only on people they may manage. The current role is
@@ -698,6 +704,15 @@ fn PersonPanel(
                 }
             }
 
+            if !is_organisation_role(role) {
+                // Keyed on the schools too: the block lists them, so it loads again when they change.
+                SteeringSection {
+                    key: "{id}-{sites_key}",
+                    person_id: id,
+                    can_edit: can_view_all && manageable,
+                }
+            }
+
             if can_view_all {
                 ContractSection { key: "{id}", person_id: id, can_manage: manageable }
             }
@@ -791,7 +806,11 @@ fn SiteToggle(name: String, on: bool, disabled: bool, on_toggle: EventHandler<bo
 /// A question with "Ja" and "Nee", for a change that is asked about before it is saved. Focus
 /// moves to "Nee" when it appears, so the safe answer is one key press away.
 #[component]
-fn ConfirmBar(text: String, on_cancel: EventHandler<()>, on_confirm: EventHandler<()>) -> Element {
+pub(super) fn ConfirmBar(
+    text: String,
+    on_cancel: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
     rsx! {
         div {
             class: "st-notice st-notice-warn",

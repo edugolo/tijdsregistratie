@@ -79,7 +79,11 @@ curl -H "Authorization: Bearer $TIJD_API_KEY" \
     "roles": ["employee"],
     "sites": ["3f1d6a52-6c1e-4f6e-8a3f-0b8c5d2e9a11"],
     "device_linked": true,
-    "contract_type": "contractueel"
+    "contract_type": "contractueel",
+    "steering_groups": {
+      "default": "1234",
+      "sites": [{ "site_id": "3f1d6a52-6c1e-4f6e-8a3f-0b8c5d2e9a11", "code": "1234" }]
+    }
   }
 ]
 ```
@@ -89,6 +93,17 @@ curl -H "Authorization: Bearer $TIJD_API_KEY" \
 Instellingen > Contracttypes), `null` without one; it stays when the type is deactivated. The API
 does not change contract types. A key restricted to sites sees the employees of those sites, and
 of each only the roles and sites within the key's sites; an unrestricted key sees everyone.
+
+`steering_groups` holds the codes of the person's steering groups (sturingsgroepen) as of today:
+`default` is the person's own default (`null` is none), `sites` has one entry per site in `sites`
+with the code that applies there today: the site's own group, else the default, else `null`. A
+restricted key only gets its own sites. The code stays when the group is deactivated.
+
+### `GET /api/v1/steering-groups`
+
+Scope `people:read`. The steering groups of the organisation, sorted by code, deactivated ones
+included: `id`, `code` (1 to 20 letters, digits or `-`, unique without regard to case), `name`
+and `active`. Organisation configuration, so a key restricted to sites gets the same list.
 
 ### `PUT /api/v1/people/{external_id}`
 
@@ -108,6 +123,13 @@ when the person existed. The body is the full desired state: `name`, `role` (alw
 at every listed site; any other value is `400`), `site_ids` (at least one active site; employee
 roles at other sites are removed) and `active` (`false` deactivates and ends sessions, `true`
 reactivates). An identical repeat changes nothing.
+
+Optional: `steering_group` is the person's default steering group by code (`null` clears it) and
+`site_steering_groups` an object from site id (a UUID) to code (`null`: as the default) for sites in
+`site_ids`. A field that is absent leaves the groups as they are. A change starts today and never
+rewrites a past day. An unknown or deactivated code (the one the person already has stays
+allowed), a site that is not in `site_ids` and a malformed code are `400`. Audit: `person.created`
+or `person.updated` with the fields `steering_group:default` and `steering_group:site:<id>`.
 
 Rules: the API only creates and changes employees. An existing person is only changed when they
 have role assignments, all of them `employee` at sites the key may use. Managers, HR, admins,
