@@ -159,8 +159,18 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
 
 ## 5. Location control
 
-- Read once at start/stop: `getCurrentPosition({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 })`.
-  No tracking in between.
+- Read at start/stop: `watchPosition({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 })`
+  for at most 10 s. The reading with the smallest accuracy radius is kept; the wait ends at once
+  at an accuracy of 100 m or better, or when permission is refused, and otherwise sends the best
+  reading seen at 10 s. The first reading on a phone is often coarse (an iPhone with "Exacte
+  locatie" off reports 1 to 9 km), so one reading is not enough. The watch is always cleared
+  and nothing runs in between: no tracking.
+- When the zone status is `uncertain` the employee sees the accuracy ("Je locatie is maar tot op
+  3,0 km nauwkeurig.") and how to fix it: on an iPhone "Zet ‘Exacte locatie’ aan" under
+  Instellingen > Privacy en beveiliging > Locatievoorzieningen > Safari-websites (the app on the
+  home screen uses the same entry), elsewhere "Geef je browser toegang tot je exacte locatie".
+  The `block` policy refusal (`clock-uncertain`) carries the same guidance. The zone rule and its
+  thresholds are unchanged.
 - The server computes the haversine distance to each site the person is linked to and sets
   `zone_status`: `in_zone` | `out_of_zone` | `uncertain` (accuracy worse than threshold) |
   `no_location` (denied or timeout).

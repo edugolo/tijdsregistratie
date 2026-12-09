@@ -57,6 +57,7 @@ The organisation name and logo in the mockups are placeholders; branding is conf
 | Stopped | Gestopt om 15:30 |
 | Out of zone | Je bent niet op de vestiging. We hebben je start toch bewaard. Je verantwoordelijke ziet dit. |
 | Location denied | We weten niet waar je bent. We hebben je start toch bewaard. |
+| Location too coarse | We weten niet waar je bent. We hebben je start toch bewaard. Je locatie is maar tot op 3,0 km nauwkeurig. Zet ‘Exacte locatie’ aan: Instellingen > Privacy en beveiliging > Locatievoorzieningen > Safari-websites. (other phones: Geef je browser toegang tot je exacte locatie (niet ‘bij benadering’) in de instellingen van je toestel.) |
 | Offline | Bewaard. We sturen het door zodra je internet hebt. |
 | Enrollment code expired | Deze code werkt niet meer. Vraag een nieuwe aan je verantwoordelijke. |
 | New phone | Nieuwe gsm? Vraag het aan je verantwoordelijke. |
@@ -107,7 +108,7 @@ flash briefly on load.
 ## 5. Components
 
 - **Main action button**: circle, 150 px minimum diameter, green START / red STOP, label in capitals,
-  soft shadow. Disabled state with spinner while the location is read (max 10 s).
+  soft shadow. Disabled state with spinner while the location is read (max 10 s; it ends sooner when the reading is accurate to 100 m).
 - **Primary button**: full width on mobile, 48 px minimum height, brand colour.
 - **Secondary button**: outlined, same size.
 - **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op de vestiging).
@@ -138,7 +139,7 @@ Employee (mobile first):
 | E3 | Waarom je locatie? | shown once before the browser permission prompt |
 | E4 | Startscherm | greeting, site chip, START, optional install hint, optional "Meldingen" card, unread messages as notice cards with "Gelezen" |
 | E5 | Bezig | "Gestart om …", elapsed time, STOP, unread messages |
-| E6 | Niet op de vestiging | warning after an out-of-zone registration; never blocks |
+| E6 | Niet op de vestiging | warning after an out-of-zone registration; never blocks. For a reading that was too coarse the title is "We weten niet waar je bent", with the accuracy line and the how-to for this device (iPhone: "Exacte locatie" under Safari-websites; other phones: browser access to the exact location) |
 | E6b | Je stopt … vroeger/later dan je contract | after a stop outside the difference margin; "Je verantwoordelijke ziet dit.", optional "Waarom? Dat hoeft niet." field with "Reden bewaren", "OK"; combined with E6 when the stop was also outside the zone; never blocks |
 | E7 | Gestopt | day summary, unread messages; optional install hint |
 | E8 | Aanmelden | only when the session expired; one button |
