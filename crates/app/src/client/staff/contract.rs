@@ -1,12 +1,12 @@
-//! "Contract" of the person panel (HR and admins): the contract type, contract time per weekday
-//! and the payroll number, which stays hidden until it is asked for.
+//! "Contract" of the person panel (HR and admins): the contract type, contract time and personal
+//! break per weekday and the payroll number, which stays hidden until it is asked for.
 
 use dioxus::prelude::*;
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
-use super::hours_fmt::{format_hhmm, parse_hhmm, tidy_hhmm};
+use super::hours_fmt::{format_hhmm, parse_break, parse_hhmm, tidy_break, tidy_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
 use super::unsaved::{text_changed, texts_changed, use_unsaved};
@@ -44,6 +44,24 @@ fn parse_week(texts: &[String; 7]) -> Option<[u32; 7]> {
         };
     }
     Some(week)
+}
+
+/// Every weekday's personal break as typed. Empty follows the school's break (`None`); `Err`
+/// when one is not valid or longer than [`domain::MAX_BREAK_MINUTES`].
+fn parse_breaks(texts: &[String; 7]) -> Result<[Option<u32>; 7], ()> {
+    let mut breaks = [None; 7];
+    for (slot, text) in breaks.iter_mut().zip(texts) {
+        if text.trim().is_empty() {
+            continue;
+        }
+        *slot = Some(parse_break(text).ok_or(())?);
+    }
+    Ok(breaks)
+}
+
+/// The text of a saved personal break: empty for none.
+fn break_text(minutes: Option<u32>) -> String {
+    minutes.map(format_hhmm).unwrap_or_default()
 }
 
 /// The payroll number to store: trimmed, `None` clears it. `Err` when it is too long.
@@ -158,18 +176,24 @@ fn ContractForm(
         .map(|t| options(t, choice.read().saved))
         .unwrap_or_default();
     let mut texts = use_signal(|| week.map(format_hhmm));
+    let mut break_texts = use_signal(|| contract.break_per_weekday.map(break_text));
     let mut payroll = use_signal(|| contract.payroll_number.clone().unwrap_or_default());
     // What the server has, to tell unsaved input from saved.
     let mut saved_texts = use_signal(|| week.map(format_hhmm));
+    let mut saved_breaks = use_signal(|| contract.break_per_weekday.map(break_text));
     let mut saved_payroll = use_signal(|| contract.payroll_number.clone().unwrap_or_default());
     use_unsaved("contract-week", move || {
         texts_changed(&texts.read()[..], &saved_texts.read()[..])
+    });
+    use_unsaved("contract-breaks", move || {
+        texts_changed(&break_texts.read()[..], &saved_breaks.read()[..])
     });
     use_unsaved("contract-payroll", move || {
         text_changed(&payroll.read(), &saved_payroll.read())
     });
     let mut revealed = use_signal(|| false);
     let mut week_problem = use_signal(|| false);
+    let mut break_problem = use_signal(|| false);
     let mut payroll_problem = use_signal(|| None::<String>);
     let mut saved = use_signal(|| None::<&'static str>);
     let message = use_signal(|| None::<String>);
@@ -247,12 +271,19 @@ fn ContractForm(
                     week_problem.set(true);
                     return;
                 };
+                let Ok(breaks) = parse_breaks(&break_texts.read()) else {
+                    break_problem.set(true);
+                    return;
+                };
                 week_problem.set(false);
+                break_problem.set(false);
                 let typed = texts.read().clone();
+                let typed_breaks = break_texts.read().clone();
                 spawn(async move {
-                    match set_contract(person_id, minutes).await {
+                    match set_contract(person_id, minutes, breaks).await {
                         Ok(()) => {
                             saved_texts.set(typed);
+                            saved_breaks.set(typed_breaks);
                             saved.set(Some("contract"));
                         }
                         Err(e) => report_error(&e, message),
@@ -287,6 +318,38 @@ fn ContractForm(
                 span { class: "st-error", role: "alert",
                     Icon { kind: IconKind::Alert, size: 14 }
                     {fl!(LANGUAGE_LOADER, "contract-err-time")}
+                }
+            }
+            p { class: "st-sub", id: "contract-break-hint", {fl!(LANGUAGE_LOADER, "contract-break-hint")} }
+            div { class: "st-contract-grid",
+                for index in 0..7usize {
+                    div { key: "{index}", class: "st-field st-field-day",
+                        label { r#for: "contract-break-{index}", {weekday_label(index)} }
+                        input {
+                            id: "contract-break-{index}",
+                            class: "st-input",
+                            r#type: "text",
+                            inputmode: "numeric",
+                            autocomplete: "off",
+                            aria_label: fl!(LANGUAGE_LOADER, "contract-break-day", day = weekday_label(index)),
+                            placeholder: fl!(LANGUAGE_LOADER, "contract-break-placeholder"),
+                            disabled: !can_manage,
+                            aria_describedby: "contract-break-hint",
+                            aria_invalid: break_problem() && parse_break(&break_texts.read()[index]).is_none() && !break_texts.read()[index].trim().is_empty(),
+                            value: "{break_texts.read()[index]}",
+                            oninput: move |e| break_texts.write()[index] = e.value(),
+                            onblur: move |_| {
+                                let tidy = tidy_break(&break_texts.read()[index]);
+                                break_texts.write()[index] = tidy;
+                            },
+                        }
+                    }
+                }
+            }
+            if break_problem() {
+                span { class: "st-error", role: "alert",
+                    Icon { kind: IconKind::Alert, size: 14 }
+                    {fl!(LANGUAGE_LOADER, "contract-err-break")}
                 }
             }
             if let Some(total) = total {
@@ -389,6 +452,23 @@ mod tests {
     fn one_wrong_day_refuses_the_week() {
         assert_eq!(parse_week(&texts(["7:36", "x", "", "", "", "", ""])), None);
         assert_eq!(parse_week(&texts(["", "", "", "", "", "", "24:01"])), None);
+    }
+
+    #[test]
+    fn personal_breaks_are_optional_per_weekday() {
+        assert_eq!(
+            parse_breaks(&texts(["0:15", "", "0:00", "45", "", "10:00", "10"])),
+            Ok([Some(15), None, Some(0), Some(45), None, Some(600), Some(10)])
+        );
+        assert_eq!(parse_breaks(&texts([""; 7])), Ok([None; 7]));
+        assert_eq!(parse_breaks(&texts(["x", "", "", "", "", "", ""])), Err(()));
+        assert_eq!(
+            parse_breaks(&texts(["10:01", "", "", "", "", "", ""])),
+            Err(())
+        );
+        assert_eq!(break_text(Some(30)), "0:30");
+        assert_eq!(break_text(Some(0)), "0:00");
+        assert_eq!(break_text(None), "");
     }
 
     fn dto(id: Uuid, label: &str, active: bool) -> ContractTypeDto {

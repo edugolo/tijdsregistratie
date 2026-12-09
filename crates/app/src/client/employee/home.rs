@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::logic::{
     Aftermath, Cards, ClockStep, Destination, InstallHint, ZoneNotice, after_accepted,
     after_zone_ok, card_after_read, day_refresh_due, destination_for, elapsed_minutes,
-    install_hint, install_offer, local_text, message_cards, progress_text, refusal_needs_message,
-    server_message,
+    inaccurate_text, install_hint, install_offer, local_text, locate_howto, message_cards,
+    progress_text, refusal_message, refusal_needs_message,
 };
 use super::{
     InstallState, Notifications, env, go, use_install_state, use_org_name, use_visible_interval,
@@ -35,7 +35,12 @@ use i18n_embed_fl::fl;
 const TICK_MS: u32 = 30_000;
 /// How often the day is fetched again while the page is on screen.
 const REFRESH_MS: u32 = 120_000;
+/// How long a registration waits for a position, at most.
 const FIX_TIMEOUT_MS: u32 = 10_000;
+/// A reading this accurate (radius in metres) ends the wait at once; a coarser one is kept while
+/// a better one is still awaited. Well inside what the zone check accepts, because the first
+/// reading on a phone is often coarse.
+const GOOD_ENOUGH_ACCURACY_M: f64 = 100.0;
 const VIBRATE_MS: u32 = 30;
 /// Where focus goes after the install hint closes or the last message card went away: the START
 /// or STOP button, or on the day summary the heading, since there is no button there.
@@ -205,6 +210,7 @@ async fn load(mut today: Signal<Option<TodayDto>>) -> bool {
 async fn settle(
     kind: EventKind,
     result: Result<ClockResult, dioxus::CapturedError>,
+    accuracy_m: Option<f64>,
     today: Signal<Option<TodayDto>>,
 ) -> Phase {
     let Ok(result) = result else {
@@ -214,14 +220,25 @@ async fn settle(
     if result.accepted {
         env::vibrate(VIBRATE_MS);
         return Phase::from_aftermath(
-            after_accepted(kind, result.zone_status, result.stop_deviation, result.at),
+            after_accepted(
+                kind,
+                result.zone_status,
+                accuracy_m,
+                result.stop_deviation,
+                result.at,
+            ),
             result.event_id,
         );
     }
     let next_now = today.peek().as_ref().map(|t| t.next);
     let notice = next_now
         .is_some_and(|next| refusal_needs_message(kind, next))
-        .then_some(result.code.as_deref().map(server_message))
+        .then_some(
+            result
+                .code
+                .as_deref()
+                .map(|code| refusal_message(code, env::is_ios())),
+        )
         .flatten();
     Phase::ready(None, notice, !loaded)
 }
@@ -376,10 +393,11 @@ fn Clocking(me: Me) -> Element {
         day_loads += 1;
         phase.set(Phase::ready(Some(ClockStep::Locating), None, false));
         spawn(async move {
-            let fix = env::current_fix(FIX_TIMEOUT_MS).await;
+            let fix = env::best_fix(FIX_TIMEOUT_MS, GOOD_ENOUGH_ACCURACY_M).await;
+            let accuracy_m = fix.map(|fix| fix.accuracy_m);
             phase.set(Phase::ready(Some(ClockStep::Sending), None, false));
             let result = clock(kind, fix, Some(Utc::now())).await;
-            phase.set(settle(kind, result, today).await);
+            phase.set(settle(kind, result, accuracy_m, today).await);
             // After every registration, so a message that came in while working shows.
             inbox.load().await;
         });
@@ -489,7 +507,18 @@ fn Clocking(me: Me) -> Element {
                         org_name,
                         person_name,
                         saved_time: local_text(at),
-                        no_location: notice == Some(ZoneNotice::NoLocation),
+                        no_location: matches!(
+                            notice,
+                            Some(ZoneNotice::NoLocation | ZoneNotice::Inaccurate { .. })
+                        ),
+                        inaccurate: match notice {
+                            Some(ZoneNotice::Inaccurate { accuracy_m }) => {
+                                Some(inaccurate_text(accuracy_m))
+                            }
+                            _ => None,
+                        },
+                        howto: matches!(notice, Some(ZoneNotice::Inaccurate { .. }))
+                            .then(|| locate_howto(env::is_ios())),
                         stopped: kind == EventKind::Stop,
                         deviation,
                         note,

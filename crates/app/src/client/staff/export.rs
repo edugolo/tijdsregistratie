@@ -24,7 +24,7 @@ use super::map::{group_selected, toggle_group, toggle_site};
 use super::timing::{date_label, time_label, today_date};
 use crate::api::export::{
     ExportBatchDto, ExportPreviewDto, ExportProblemsDto, SupersededDto, export_file,
-    export_history, export_preview, export_profiles, export_verify,
+    export_history, export_preview, export_profiles, export_steering_groups, export_verify,
 };
 use crate::client::Route;
 use crate::client::fmt::day_label;
@@ -50,6 +50,8 @@ struct Selection {
     from: NaiveDate,
     to: NaiveDate,
     sites: Vec<Uuid>,
+    /// Instead of `sites`: export the days of these steering groups.
+    steering_groups: Vec<Uuid>,
     contract: bool,
 }
 
@@ -97,7 +99,9 @@ pub fn ExportTab(
     let initial = preset_range(Preset::LastMonth, today);
     let mut custom_from = use_signal(|| initial.map(|r| date_input(r.0)).unwrap_or_default());
     let mut custom_to = use_signal(|| initial.map(|r| date_input(r.1)).unwrap_or_default());
+    let steering = use_loaded(export_steering_groups);
     let mut sites = use_signal(Vec::<Uuid>::new);
+    let mut steering_groups = use_signal(Vec::<Uuid>::new);
     let mut contract = use_signal(|| false);
     let mut preview = use_signal(|| None::<(Selection, ExportPreviewDto)>);
     let mut busy = use_signal(|| None::<Working>);
@@ -128,6 +132,7 @@ pub fn ExportTab(
             from,
             to,
             sites: sites(),
+            steering_groups: steering_groups(),
             contract: contract(),
         });
     let fresh = preview
@@ -164,6 +169,7 @@ pub fn ExportTab(
                     sel.from,
                     sel.to,
                     sel.sites.clone(),
+                    sel.steering_groups.clone(),
                     Some(basis_choice(sel.contract)),
                 )
                 .await;
@@ -192,6 +198,7 @@ pub fn ExportTab(
                     sel.from,
                     sel.to,
                     sel.sites.clone(),
+                    sel.steering_groups.clone(),
                     Some(basis_choice(sel.contract)),
                 )
                 .await;
@@ -224,6 +231,7 @@ pub fn ExportTab(
                                 row_count: 0,
                                 problems,
                                 excluded_from: None,
+                                unassigned_count: 0,
                             },
                         ))),
                         None => report_export_error(&e, message),
@@ -325,8 +333,11 @@ pub fn ExportTab(
                         div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "export-schools"),
                             Chip {
                                 label: fl!(LANGUAGE_LOADER, "export-all-schools"),
-                                active: sites.read().is_empty(),
-                                on_click: move |_| sites.set(Vec::new()),
+                                active: sites.read().is_empty() && steering_groups.read().is_empty(),
+                                on_click: move |_| {
+                                    sites.set(Vec::new());
+                                    steering_groups.set(Vec::new());
+                                },
                             }
                             for option in ctx.sites.iter() {
                                 Chip {
@@ -336,6 +347,7 @@ pub fn ExportTab(
                                     on_click: {
                                         let id = option.id;
                                         move |_| {
+                                            steering_groups.set(Vec::new());
                                             let on = !sites.read().contains(&id);
                                             let next = toggle_site(&sites.read(), id, on);
                                             sites.set(next);
@@ -351,10 +363,48 @@ pub fn ExportTab(
                                     on_click: {
                                         let members = group.site_ids.clone();
                                         move |_| {
+                                            steering_groups.set(Vec::new());
                                             let next = toggle_group(&sites.read(), &members);
                                             sites.set(next);
                                         }
                                     },
+                                }
+                            }
+                        }
+                    }
+                    if let Some(options) = steering.get().filter(|options| !options.is_empty()) {
+                        div { class: "st-form",
+                            h3 { {fl!(LANGUAGE_LOADER, "export-steering-groups")} }
+                            p { class: "st-sub", {fl!(LANGUAGE_LOADER, "export-steering-groups-help")} }
+                            div {
+                                class: "st-chips",
+                                role: "group",
+                                aria_label: fl!(LANGUAGE_LOADER, "export-steering-groups"),
+                                for option in options {
+                                    Chip {
+                                        key: "{option.id}",
+                                        label: fl!(
+                                            LANGUAGE_LOADER,
+                                            "steering-option",
+                                            code = option.code.as_str(),
+                                            name = option.name.as_str()
+                                        ),
+                                        active: steering_groups.read().contains(&option.id),
+                                        on_click: {
+                                            let id = option.id;
+                                            move |_| {
+                                                sites.set(Vec::new());
+                                                let mut next = steering_groups.read().clone();
+                                                match next.iter().position(|g| *g == id) {
+                                                    Some(at) => {
+                                                        next.remove(at);
+                                                    }
+                                                    None => next.push(id),
+                                                }
+                                                steering_groups.set(next);
+                                            }
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -459,6 +509,11 @@ fn PreviewView(
         if !preview.problems.is_empty() {
             Problems { problems: preview.problems.clone(), on_open_hours }
         } else {
+            if preview.unassigned_count > 0 {
+                p { class: "st-sub", role: "status",
+                    {fl!(LANGUAGE_LOADER, "export-unassigned", count = preview.unassigned_count)}
+                }
+            }
             div { class: "st-card st-form",
                 h2 { {fl!(LANGUAGE_LOADER, "export-preview")} }
                 p { class: "st-sub",
@@ -507,12 +562,14 @@ fn Problems(
     problems: ExportProblemsDto,
     on_open_hours: EventHandler<(Uuid, NaiveDate, NaiveDate)>,
 ) -> Element {
-    let (unvalidated, rest): (Vec<_>, Vec<_>) = problem_views(&problems)
-        .into_iter()
-        .partition(|v| matches!(v, ProblemView::Unvalidated { .. }));
-    let (missing, unencodable): (Vec<_>, Vec<_>) = rest
-        .into_iter()
-        .partition(|v| matches!(v, ProblemView::MissingPayroll { .. }));
+    let views = problem_views(&problems);
+    let of_kind = |keep: fn(&ProblemView) -> bool| -> Vec<ProblemView> {
+        views.iter().filter(|v| keep(v)).cloned().collect()
+    };
+    let unvalidated = of_kind(|v| matches!(v, ProblemView::Unvalidated { .. }));
+    let missing = of_kind(|v| matches!(v, ProblemView::MissingPayroll { .. }));
+    let no_group = of_kind(|v| matches!(v, ProblemView::MissingSteeringGroup { .. }));
+    let unencodable = of_kind(|v| matches!(v, ProblemView::Unencodable { .. }));
     rsx! {
         div { class: "st-notice st-notice-warn", role: "alert",
             Icon { kind: IconKind::Alert, size: 20 }
@@ -542,56 +599,77 @@ fn Problems(
                         }
                     }
                 }
-                if !missing.is_empty() {
-                    p { {fl!(LANGUAGE_LOADER, "export-problem-missing-payroll")} }
-                    ul { class: "st-issues",
-                        for (index, view) in missing.into_iter().enumerate() {
-                            if let ProblemView::MissingPayroll { person_id, name } = view {
-                                li { key: "{index}",
-                                    button {
-                                        class: "st-link",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            navigator()
-                                                .push(Route::StaffPeoplePage {
-                                                    open: person_id.to_string(),
-                                                    view: None,
-                                                    to: None,
-                                                });
-                                        },
-                                        "{name}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !unencodable.is_empty() {
-                    p { {fl!(LANGUAGE_LOADER, "export-problem-unencodable")} }
-                    ul { class: "st-issues",
-                        for (index, view) in unencodable.into_iter().enumerate() {
-                            if let ProblemView::Unencodable { person_id, name } = view {
-                                li { key: "{index}",
-                                    button {
-                                        class: "st-link",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            navigator()
-                                                .push(Route::StaffPeoplePage {
-                                                    open: person_id.to_string(),
-                                                    view: None,
-                                                    to: None,
-                                                });
-                                        },
-                                        "{name}"
-                                    }
-                                }
-                            }
+                PersonProblemList { intro: fl!(LANGUAGE_LOADER, "export-problem-missing-payroll"), views: missing }
+                PersonProblemList { intro: fl!(LANGUAGE_LOADER, "export-problem-missing-steering-group"), views: no_group }
+                PersonProblemList { intro: fl!(LANGUAGE_LOADER, "export-problem-unencodable"), views: unencodable }
+            }
+        }
+    }
+}
+
+/// A sentence and the people it is about, each name opening the person panel. Nothing is shown
+/// without people.
+#[component]
+fn PersonProblemList(intro: String, views: Vec<ProblemView>) -> Element {
+    let people: Vec<(Uuid, String)> = views
+        .into_iter()
+        .filter_map(|view| match view {
+            ProblemView::MissingPayroll { person_id, name }
+            | ProblemView::MissingSteeringGroup { person_id, name }
+            | ProblemView::Unencodable { person_id, name } => Some((person_id, name)),
+            ProblemView::Unvalidated { .. } => None,
+        })
+        .collect();
+    rsx! {
+        if !people.is_empty() {
+            p { "{intro}" }
+            ul { class: "st-issues",
+                for (index, (person_id, name)) in people.into_iter().enumerate() {
+                    li { key: "{index}",
+                        button {
+                            class: "st-link",
+                            r#type: "button",
+                            onclick: move |_| {
+                                navigator()
+                                    .push(Route::StaffPeoplePage {
+                                        open: person_id.to_string(),
+                                        view: None,
+                                        to: None,
+                                    });
+                            },
+                            "{name}"
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// The history entry of an export per steering group: their codes, or how many when they are
+/// gone.
+fn steering_history_text(batch: &ExportBatchDto) -> String {
+    let gone = batch
+        .steering_group_ids
+        .len()
+        .saturating_sub(batch.steering_group_codes.len());
+    match (batch.steering_group_codes.is_empty(), gone) {
+        (true, _) => fl!(
+            LANGUAGE_LOADER,
+            "export-history-steering-count",
+            count = batch.steering_group_ids.len()
+        ),
+        (false, 0) => fl!(
+            LANGUAGE_LOADER,
+            "export-history-steering",
+            codes = batch.steering_group_codes.join(", ")
+        ),
+        (false, gone) => fl!(
+            LANGUAGE_LOADER,
+            "export-history-steering-gone",
+            codes = batch.steering_group_codes.join(", "),
+            count = gone
+        ),
     }
 }
 
@@ -695,7 +773,9 @@ fn HistorySection(history: Option<Vec<ExportBatchDto>>, failed: bool) -> Element
                                                     )}
                                                 }
                                                 td { "data-label": fl!(LANGUAGE_LOADER, "export-history-col-schools"),
-                                                    if batch.site_ids.is_empty() {
+                                                    if !batch.steering_group_ids.is_empty() {
+                                                        {steering_history_text(&batch)}
+                                                    } else if batch.site_ids.is_empty() {
                                                         {fl!(LANGUAGE_LOADER, "export-all-schools")}
                                                     } else {
                                                         {fl!(LANGUAGE_LOADER, "export-history-schools", count = batch.site_ids.len())}

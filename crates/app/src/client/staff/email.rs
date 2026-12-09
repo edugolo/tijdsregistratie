@@ -433,28 +433,40 @@ fn PasswordField(
                     }
                 }
                 div { class: "st-text-actions",
+                    // The field's label already says "Wachtwoord": the visible text stays short so
+                    // both actions fit on one line; the accessible name keeps the full action.
                     button {
                         class: "st-btn st-btn-text",
                         r#type: "button",
+                        aria_label: fl!(LANGUAGE_LOADER, "email-password-replace"),
                         onclick: move |_| {
                             saved.set(false);
                             let mut form = form.write();
                             form.replacing = true;
                             form.remove = false;
                         },
-                        {fl!(LANGUAGE_LOADER, "email-password-replace")}
+                        {fl!(LANGUAGE_LOADER, "email-password-replace-short")}
                     }
-                    button {
-                        class: "st-btn st-btn-text",
-                        r#type: "button",
-                        onclick: move |_| {
-                            saved.set(false);
-                            form.write().remove = !remove;
-                        },
-                        if remove {
+                    if remove {
+                        button {
+                            class: "st-btn st-btn-text",
+                            r#type: "button",
+                            onclick: move |_| {
+                                saved.set(false);
+                                form.write().remove = false;
+                            },
                             {fl!(LANGUAGE_LOADER, "email-password-keep")}
-                        } else {
-                            {fl!(LANGUAGE_LOADER, "email-password-remove")}
+                        }
+                    } else {
+                        button {
+                            class: "st-btn st-btn-text",
+                            r#type: "button",
+                            aria_label: fl!(LANGUAGE_LOADER, "email-password-remove"),
+                            onclick: move |_| {
+                                saved.set(false);
+                                form.write().remove = true;
+                            },
+                            {fl!(LANGUAGE_LOADER, "email-password-remove-short")}
                         }
                     }
                 }

@@ -68,6 +68,8 @@ struct Rec {
     site_code: Option<String>,
     group_name: Option<String>,
     group_cost_centre: Option<String>,
+    steering_group_code: Option<String>,
+    steering_group_name: Option<String>,
     date: NaiveDate,
     start: Option<NaiveTime>,
     stop: Option<NaiveTime>,
@@ -84,6 +86,7 @@ fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
         .columns
         .iter()
         .any(|c| matches!(c.field, Field::GroupName | Field::GroupCostCentre));
+    let by_steering = profile.columns.iter().any(|c| c.field.is_steering_group());
     let mut out: Vec<Rec> = Vec::new();
     for r in rows {
         match out.last_mut() {
@@ -94,7 +97,10 @@ fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
                     && (!by_site || last.site_code == r.site_code)
                     && (!by_group
                         || (last.group_name == r.group_name
-                            && last.group_cost_centre == r.group_cost_centre)) =>
+                            && last.group_cost_centre == r.group_cost_centre))
+                    && (!by_steering
+                        || (last.steering_group_code == r.steering_group_code
+                            && last.steering_group_name == r.steering_group_name)) =>
             {
                 last.break_minutes += r.break_minutes;
                 last.worked += r.worked_minutes;
@@ -109,6 +115,8 @@ fn merge_per_day(profile: &Profile, rows: &[&ExportRow]) -> Vec<Rec> {
                 site_code: r.site_code.clone(),
                 group_name: r.group_name.clone(),
                 group_cost_centre: r.group_cost_centre.clone(),
+                steering_group_code: r.steering_group_code.clone(),
+                steering_group_name: r.steering_group_name.clone(),
                 date: r.date,
                 start: r.start,
                 stop: r.stop,
@@ -141,13 +149,27 @@ fn max_opt(a: Option<NaiveTime>, b: Option<NaiveTime>) -> Option<NaiveTime> {
     }
 }
 
-fn merge_per_period(recs: Vec<Rec>) -> Vec<Rec> {
+/// One line per person and kind, and per steering group when the profile has a group column.
+fn merge_per_period(profile: &Profile, recs: Vec<Rec>) -> Vec<Rec> {
+    let by_steering = profile.columns.iter().any(|c| c.field.is_steering_group());
+    let group_of = |r: &Rec| by_steering.then(|| r.steering_group_code.clone()).flatten();
     let mut recs = recs;
-    recs.sort_by(|a, b| (&a.person_key, &a.kind, a.date).cmp(&(&b.person_key, &b.kind, b.date)));
+    recs.sort_by(|a, b| {
+        (&a.person_key, &a.kind, group_of(a), a.date).cmp(&(
+            &b.person_key,
+            &b.kind,
+            group_of(b),
+            b.date,
+        ))
+    });
     let mut out: Vec<Rec> = Vec::new();
     for r in recs {
         match out.last_mut() {
-            Some(last) if last.person_key == r.person_key && last.kind == r.kind => {
+            Some(last)
+                if last.person_key == r.person_key
+                    && last.kind == r.kind
+                    && group_of(last) == group_of(&r) =>
+            {
                 last.break_minutes += r.break_minutes;
                 last.worked += r.worked;
                 last.contract += r.contract;
@@ -221,6 +243,14 @@ fn cell_for(
             .group_cost_centre
             .clone()
             .map_or(Cell::Empty, Cell::Text),
+        Field::SteeringGroupCode => rec
+            .steering_group_code
+            .clone()
+            .map_or(Cell::Empty, Cell::Text),
+        Field::SteeringGroupName => rec
+            .steering_group_name
+            .clone()
+            .map_or(Cell::Empty, Cell::Text),
         Field::Date => date(rec.date),
         Field::Start => time(rec.start)?,
         Field::Stop => time(rec.stop)?,
@@ -268,6 +298,7 @@ pub(crate) fn build(
             &a.site_code,
             &a.group_name,
             &a.group_cost_centre,
+            &a.steering_group_code,
             a.start,
         )
             .cmp(&(
@@ -277,13 +308,14 @@ pub(crate) fn build(
                 &b.site_code,
                 &b.group_name,
                 &b.group_cost_centre,
+                &b.steering_group_code,
                 b.start,
             ))
     });
 
     let mut recs = merge_per_day(profile, &sorted);
     if profile.granularity == Granularity::PerPeriod {
-        recs = merge_per_period(recs);
+        recs = merge_per_period(profile, recs);
     }
     if profile.skip_zero {
         recs.retain(|r| amount(profile, r) > 0);

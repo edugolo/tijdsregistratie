@@ -317,6 +317,31 @@ test('5. location denied: start is kept, "we weten niet waar je bent"', async ({
   expect(await countEvents()).toBe(before + 1);
 });
 
+test('5b. coarse location: start is kept and the employee is told how to get an exact one', async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  // About 3 km accuracy, as an iPhone with "Exacte locatie" off reports. The app waits up to
+  // 10 s for a better reading before it sends this one.
+  const coarse = { ...AT_SCHOOL, accuracy: 3000 };
+  const mila = await enrollEmployee(browser, 'Mila Test', coarse);
+  early.push(mila);
+  const before = await countEvents();
+  await mila.page.getByRole('button', { name: 'Start je dag' }).click();
+  await expect(mila.page.getByRole('heading', { name: 'We weten niet waar je bent' })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(mila.page.getByText('Je locatie is maar tot op 3,0 km nauwkeurig.')).toBeVisible();
+  // Headless Chromium is not an iPhone: the text for other phones.
+  await expect(
+    mila.page.getByText(
+      'Geef je browser toegang tot je exacte locatie (niet ‘bij benadering’) in de instellingen van je toestel.',
+    ),
+  ).toBeVisible();
+  await shot(mila.page, '54-employee-coarse-location');
+  expect(await countEvents()).toBe(before + 1);
+});
+
 test('6. login with the passkey after the session is gone', async () => {
   const { page, context } = fatima;
   await context.clearCookies();
@@ -739,7 +764,8 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
   await shot(page, '21b-admin-hours-day-panel-replaced');
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
-  await expect(bar.getByText('1 dag niet op de vestiging')).toBeVisible();
+  // Jonas started outside the zone (4) and Mila with a too inaccurate location (5b).
+  await expect(bar.getByText('2 dagen niet op de vestiging')).toBeVisible();
   await bar.getByRole('button', { name: 'Valideren', exact: true }).click();
   await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
   await expect(card('Amira Test').getByText('Gevalideerd', { exact: true })).toBeVisible();
@@ -791,6 +817,18 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await panel.locator('#contract-day-1').fill('0736');
   await panel.locator('#contract-day-1').blur();
   await expect(panel.locator('#contract-day-1')).toHaveValue('7:36');
+  // A personal break per weekday: empty follows the school, 0:00 is no break, more than 10:00 is refused.
+  await panel.locator('#contract-break-3').fill('11:00');
+  await panel.getByRole('button', { name: 'Contract opslaan' }).click();
+  await expect(panel.getByText('Gebruik uren en minuten, bijvoorbeeld 0:30.')).toBeVisible();
+  await panel.locator('#contract-break-3').fill('0045');
+  await panel.locator('#contract-break-3').blur();
+  await expect(panel.locator('#contract-break-3')).toHaveValue('0:45');
+  await panel.locator('#contract-break-4').fill('0:00');
+  // One or two digits are minutes in a break field: 10 becomes 0:10.
+  await panel.locator('#contract-break-5').fill('10');
+  await panel.locator('#contract-break-5').blur();
+  await expect(panel.locator('#contract-break-5')).toHaveValue('0:10');
   await panel.getByRole('button', { name: 'Contract opslaan' }).click();
   await expect(panel.getByText('Opgeslagen')).toBeVisible();
 
@@ -804,6 +842,10 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await row(page, 'Fatima Test').getByRole('button').click();
   await expect(panel.locator('#payroll-number')).toHaveAttribute('type', 'password');
   await expect(panel.locator('#contract-day-0')).toHaveValue('7:36');
+  await expect(panel.locator('#contract-break-3')).toHaveValue('0:45');
+  await expect(panel.locator('#contract-break-4')).toHaveValue('0:00');
+  await expect(panel.locator('#contract-break-5')).toHaveValue('0:10');
+  await expect(panel.locator('#contract-break-0')).toHaveValue('');
   await panel.getByRole('button', { name: 'Toon personeelsnummer' }).click();
   await expect(panel.locator('#payroll-number')).toHaveValue('P-100');
   await expect(panel.locator('#payroll-number')).toHaveAttribute('type', 'text');
@@ -1789,6 +1831,258 @@ test('7v. unsaved input asks before it is lost: nav tab, other person, then the 
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
   await expect(week).toHaveValue(saved);
+});
+
+test('7w. admin sets up steering groups and links Fatima: a confirmation each time, the API shows the codes', async ({
+  request,
+}) => {
+  const { page } = admin;
+  const north = '1234 · Basisschool Noord';
+  const south = '5678 · Basisschool Zuid';
+  const second = 'Tweede School bis';
+
+  // The groups: a code with a space is refused, a taken code is refused, then two are made.
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Sturingsgroepen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
+  await page.getByLabel('Code', { exact: true }).fill('12 a');
+  await page.getByLabel('Naam', { exact: true }).fill('Basisschool Noord');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.getByText('Begin met een letter of cijfer; daarna letters, cijfers of streepjes, samen hoogstens 20.')).toBeVisible();
+  await page.getByLabel('Code', { exact: true }).fill('1234');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.locator('li.st-row').filter({ hasText: 'Basisschool Noord' })).toBeVisible();
+  await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
+  await page.getByLabel('Code', { exact: true }).fill('1234');
+  await page.getByLabel('Naam', { exact: true }).fill('Iets anders');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.getByText('Deze code bestaat al.')).toBeVisible();
+  await page.getByLabel('Code', { exact: true }).fill('5678');
+  await page.getByLabel('Naam', { exact: true }).fill('Basisschool Zuid');
+  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(page.locator('li.st-row').filter({ hasText: 'Basisschool Zuid' })).toBeVisible();
+  await shot(page, '56-admin-steering-groups');
+
+  // Fatima works at two schools.
+  await openPeople(page);
+  await row(page, 'Fatima Test').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
+  const secondSchool = panel.getByRole('button', { name: second, exact: true });
+  // Start from a known state: Fatima works at the second school (linked here when she did not),
+  // and the block lists that school as soon as the link exists.
+  await expect(secondSchool).toHaveAttribute('aria-pressed', /^(true|false)$/);
+  const addedSecond = (await secondSchool.getAttribute('aria-pressed')) === 'false';
+  if (addedSecond) {
+    await secondSchool.click();
+  }
+  await expect(secondSchool).toHaveAttribute('aria-pressed', 'true');
+  const standard = panel.getByLabel('Standaard', { exact: true });
+  const atSecond = panel.getByLabel(second, { exact: true });
+  await expect(atSecond).toBeVisible();
+  const chosen = (select: typeof standard) => select.locator('option:checked');
+  const yes = panel.getByRole('button', { name: 'Ja', exact: true });
+
+  // The default: asked first, then saved.
+  await standard.selectOption({ label: north });
+  await expect(panel.getByText(`naar ${north}, in plaats van geen sturingsgroep?`)).toBeVisible();
+  await yes.click();
+  await expect(chosen(standard)).toHaveText(north);
+
+  // A different group for the second school; the question names the school.
+  await atSecond.selectOption({ label: south });
+  await expect(panel.getByText(`Uren op ${second} vanaf`)).toBeVisible();
+  await expect(panel.getByText(`naar ${south}, in plaats van ${north}?`)).toBeVisible();
+  await yes.click();
+  await expect(chosen(atSecond)).toHaveText(south);
+  await shot(page, '57-admin-person-steering-groups');
+
+  // Taking it away asks first; "Nee" keeps it, "Ja" goes back to the default.
+  await atSecond.selectOption({ label: `Zoals standaard (${north})` });
+  await expect(panel.getByText(`Sturingsgroep 5678 weghalen bij ${second}?`)).toBeVisible();
+  await panel.getByRole('button', { name: 'Nee', exact: true }).click();
+  await expect(chosen(atSecond)).toHaveText(south);
+  await atSecond.selectOption({ label: `Zoals standaard (${north})` });
+  await yes.click();
+  await expect(chosen(atSecond)).toHaveText(`Zoals standaard (${north})`);
+  await atSecond.selectOption({ label: south });
+  await yes.click();
+  await expect(chosen(atSecond)).toHaveText(south);
+
+  // The API shows the codes of today.
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Integraties', exact: true }).click();
+  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await page.getByLabel('Naam', { exact: true }).fill('Sturing e2e');
+  await page.getByRole('checkbox', { name: /Mensen lezen/ }).check();
+  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  const key = await page.locator('#new-api-key').inputValue();
+  const auth = { Authorization: `Bearer ${key}` };
+  const people = await (await request.get(origin() + '/api/v1/people', { headers: auth })).json();
+  const fatimaDto = people.find((p: { name: string }) => p.name === 'Fatima Test');
+  expect(fatimaDto.steering_groups.default).toBe('1234');
+  expect(fatimaDto.steering_groups.sites.map((s: { code: string }) => s.code).sort()).toEqual(['1234', '5678']);
+  const groups = await (await request.get(origin() + '/api/v1/steering-groups', { headers: auth })).json();
+  expect(groups.map((g: { code: string }) => g.code)).toEqual(['1234', '5678']);
+  await page.getByRole('button', { name: 'Ik heb de sleutel bewaard' }).click();
+  const keyRow = page.locator('li.st-key').filter({ hasText: 'Sturing e2e' });
+  await keyRow.getByRole('button', { name: 'Intrekken' }).click();
+  await keyRow.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(keyRow).toContainText('Ingetrokken');
+
+  // Leave Fatima at the schools she had.
+  if (addedSecond) {
+    await openPeople(page);
+    await row(page, 'Fatima Test').getByRole('button').click();
+    await panel.getByRole('button', { name: second, exact: true }).click();
+    await panel
+      .getByRole('group')
+      .filter({ hasText: `Koppeling met ${second} verwijderen?` })
+      .getByRole('button', { name: 'Ja', exact: true })
+      .click();
+    await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  }
+
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT action FROM audit_log
+       WHERE action LIKE 'steering_group.%' OR action = 'person.steering_group_changed'
+       ORDER BY at, id`,
+    );
+    expect(res.rows.map((r) => r.action)).toEqual([
+      'steering_group.created',
+      'steering_group.created',
+      'person.steering_group_changed',
+      'person.steering_group_changed',
+      'person.steering_group_changed',
+      'person.steering_group_changed',
+    ]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('7x. admin exports per steering group: days without a link block, the chosen group previews and is recorded', async () => {
+  const { page } = admin;
+  const preview = page.getByRole('button', { name: 'Voorbeeld', exact: true });
+  const download = page.getByRole('button', { name: 'Downloaden', exact: true });
+  const problems = page.getByRole('alert').filter({ hasText: 'Dit moet eerst nog in orde' });
+  const sql = async (statement: string) => {
+    const db = new Client({ connectionString: process.env.E2E_DB_URL });
+    await db.connect();
+    try {
+      await db.query(statement);
+    } finally {
+      await db.end();
+    }
+  };
+
+  // The groups of 7w start today: yesterday is from before the organisation used them, so nothing
+  // is missing there. HR back-dates the first link (here: the database does it) and yesterday
+  // counts: everybody without any link now blocks an export that needs a group.
+  await openExportForYesterday(page);
+  await preview.click();
+  await expect(page.getByRole('heading', { name: 'Voorbeeld', exact: true })).toBeVisible();
+  await expect(problems).toHaveCount(0);
+  await sql('UPDATE person_steering_group SET valid_from = valid_from - 10');
+  await openExportForYesterday(page);
+  const choice = page.getByRole('group', { name: 'Sturingsgroepen', exact: true });
+  await expect(choice).toBeVisible();
+  await preview.click();
+  await expect(problems).toContainText('dagen zonder sturingsgroep');
+  await expect(download).toBeDisabled();
+  await shot(page, '58-admin-export-missing-steering-group');
+
+  // Everybody gets the group (the people panel does this one by one); an export per group then
+  // holds all of yesterday's days, and an export per school the same, with the group column.
+  await sql(`INSERT INTO person_steering_group (person_id, site_id, steering_group_id, valid_from)
+    SELECT p.id, NULL, g.id, current_date - 10 FROM person p, steering_group g
+    WHERE g.code = '1234'
+      AND NOT EXISTS (SELECT 1 FROM person_steering_group l WHERE l.person_id = p.id)`);
+  await openExportForYesterday(page);
+  await preview.click();
+  await expect(page.getByRole('heading', { name: 'Voorbeeld', exact: true })).toBeVisible();
+  await expect(problems).toHaveCount(0);
+  await choice.getByRole('button', { name: /1234 · Basisschool Noord/ }).click();
+  await expect(choice.getByRole('button', { name: /1234 · Basisschool Noord/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Alle vestigingen' })).toHaveAttribute('aria-pressed', 'false');
+  await preview.click();
+  await expect(page.getByRole('heading', { name: 'Voorbeeld', exact: true })).toBeVisible();
+  await expect(problems).toHaveCount(0);
+  await expect(page.locator('table.st-table-preview tbody tr').first()).toBeVisible();
+  await expect(download).toBeEnabled();
+  await shot(page, '59-admin-export-steering-group');
+
+  const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
+  expect(file.suggestedFilename()).toMatch(/^[^/\\]+\.(csv|xlsx)$/);
+  const history = page.locator('table').last();
+  await expect(history.locator('tbody tr').first()).toContainText('Sturingsgroepen: 1234');
+  await shot(page, '60-admin-export-history-steering-group');
+
+  // Choosing a school again leaves the steering group.
+  await page.getByRole('button', { name: 'Alle vestigingen' }).click();
+  await expect(choice.getByRole('button', { name: /1234 · Basisschool Noord/ })).toHaveAttribute('aria-pressed', 'false');
+
+  // Uren shows the group on the days of that period.
+  await page.goto('/beheer/uren');
+  await page.getByRole('button', { name: 'Andere periode', exact: true }).click();
+  const yesterday = await orgYesterday(page);
+  await page.locator('#hours-from').fill(yesterday);
+  await page.locator('#hours-to').fill(yesterday);
+  await expect(page.locator('.st-chip', { hasText: '1234' }).first()).toBeVisible();
+  await shot(page, '61-admin-hours-steering-group');
+});
+
+test('7y. admin makes a manager responsible for a steering group: asked before it is taken away, the group view has no validation', async () => {
+  const { page } = admin;
+  const group = '1234 · Basisschool Noord';
+  await addManager(page, 'Gert Groepsbeheer', 'Basisschool Voorbeeld');
+  await openPeople(page);
+  await row(page, 'Gert Groepsbeheer').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('heading', { name: 'Verantwoordelijke van sturingsgroepen' })).toBeVisible();
+  await expect(
+    panel.getByText('Ziet en controleert de uren van iedereen in deze sturingsgroepen, ook op andere vestigingen.'),
+  ).toBeVisible();
+  const chip = panel.getByRole('button', { name: group, exact: true });
+  await chip.click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'true');
+  await shot(page, '62-admin-manager-steering-group');
+
+  // Taking it away asks first; "Nee" keeps it.
+  await chip.click();
+  await expect(panel.getByText(`Gert Groepsbeheer is dan geen verantwoordelijke meer van ${group}. Zeker?`)).toBeVisible();
+  await panel.getByRole('button', { name: 'Nee', exact: true }).click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'true');
+
+  // The group view in Uren: a note instead of the validation bar.
+  await page.goto('/beheer/uren');
+  await page.getByRole('group', { name: 'Sturingsgroepen' }).getByRole('button', { name: group }).click();
+  await expect(
+    page.getByText('Je ziet alleen de dagen die bij deze sturingsgroep horen. Valideren doe je per vestiging.'),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Valideren' })).toHaveCount(0);
+  await shot(page, '63-admin-hours-steering-group-view');
+
+  // Leave the manager as found.
+  await openPeople(page);
+  await row(page, 'Gert Groepsbeheer').getByRole('button').click();
+  await chip.click();
+  await panel.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'false');
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT count(*)::int AS n FROM audit_log WHERE action = 'person.steering_groups_managed_changed'`,
+    );
+    expect(res.rows[0].n).toBe(2);
+  } finally {
+    await db.end();
+  }
 });
 
 test('8. security headers and no CSP violations', async ({ request }) => {

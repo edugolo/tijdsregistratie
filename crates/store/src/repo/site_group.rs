@@ -116,7 +116,10 @@ pub async fn delete(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> 
                 DeleteOutcome::NotFound
             })
         }
-        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+        // `ON DELETE RESTRICT` reports restrict_violation (23001), not foreign_key_violation.
+        Err(sqlx::Error::Database(e))
+            if e.is_foreign_key_violation() || e.code().as_deref() == Some("23001") =>
+        {
             Ok(DeleteOutcome::NotEmpty)
         }
         Err(e) => Err(e.into()),

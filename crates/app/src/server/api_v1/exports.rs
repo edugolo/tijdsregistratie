@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 use store::repo::api_key::{ApiKey, ApiScope};
+use store::repo::steering_group;
 use uuid::Uuid;
 
 use super::auth::{ApiAuth, ApiState};
@@ -19,7 +20,8 @@ use crate::api::export::TimeBasisDto;
 use crate::server::AppState;
 use crate::server::auth::http::RateLimiter;
 use crate::server::export::{
-    Actor, Produced, Selection, export_slot, produce, resolve_profile, resolve_sites,
+    Actor, ExportError, Produced, Selection, export_slot, produce, resolve_profile,
+    resolve_selection,
 };
 use crate::server::staff::StaffEnv;
 
@@ -63,6 +65,31 @@ pub struct ExportQuery {
     pub site: Option<Uuid>,
     /// Time basis of the profile's `amount` field. Default: the profile's own.
     pub basis: Option<BasisParam>,
+    /// Export the days of these steering groups instead of the people of sites: codes, separated
+    /// by commas. Not together with `site`, and not for a key restricted to sites (`403`).
+    pub steering_groups: Option<String>,
+}
+
+/// The most steering groups one export may name.
+const MAX_STEERING_GROUPS: usize = 50;
+
+/// The ids of the steering groups named by `codes` (comma separated); an unknown code or no code
+/// at all is invalid.
+async fn steering_group_ids(state: &AppState, codes: &str) -> Result<Vec<Uuid>, ApiError> {
+    let codes: Vec<&str> = codes.split(',').map(str::trim).collect();
+    if codes.is_empty() || codes.len() > MAX_STEERING_GROUPS || codes.contains(&"") {
+        return Err(ExportError::Invalid("steering_groups").into());
+    }
+    let mut lower: Vec<String> = codes.iter().map(|c| c.to_lowercase()).collect();
+    lower.sort();
+    lower.dedup();
+    let found = steering_group::find_by_codes(&state.pool, &lower)
+        .await
+        .map_err(ExportError::from)?;
+    if found.len() != lower.len() {
+        return Err(ExportError::Invalid("steering_groups").into());
+    }
+    Ok(found.into_iter().map(|g| g.id).collect())
 }
 
 /// The export of `profile` for the days in `[from, to]`, as a file download. Records an export
@@ -76,11 +103,17 @@ pub async fn export(
 ) -> Result<Produced, ApiError> {
     let profile = resolve_profile(&state.pool, profile, false).await?;
     let requested: Vec<Uuid> = query.site.into_iter().collect();
-    let sites = resolve_sites(&state.pool, &requested, key.site_ids.as_deref()).await?;
+    let groups = match &query.steering_groups {
+        Some(codes) => steering_group_ids(state, codes).await?,
+        None => Vec::new(),
+    };
+    let (sites, groups) =
+        resolve_selection(&state.pool, &requested, &groups, key.site_ids.as_deref()).await?;
     let sel = Selection {
         from: query.from,
         to: query.to,
         site_ids: &sites,
+        steering_group_ids: &groups,
         basis: query.basis.map(TimeBasisDto::from),
     };
     Ok(produce(
@@ -105,6 +138,11 @@ pub async fn export(
 /// `-`, `@`, tab or carriage return) get a leading `'` in CSV files. At most 200 000 rows per
 /// export (`400` otherwise), 10 exports per minute per key and 2 exports at a time on the server
 /// (`429`). The same inputs give the same bytes and checksum.
+///
+/// With `steering_groups` (codes, comma separated) the export holds the days that belong to those
+/// steering groups, whichever site they were worked at: each such day must be validated at the
+/// site where it started, and every person with a day in the period that belongs to no steering
+/// group blocks it (`409`). Only keys that are not restricted to sites may do this.
 #[utoipa::path(
     get,
     path = "/api/v1/exports/{profile}",
@@ -129,7 +167,7 @@ pub async fn export(
         (status = 401, description = "Missing, unknown, revoked or expired key", body = ErrorBody),
         (status = 403, description = "Scope missing or site not allowed for this key", body = ErrorBody),
         (status = 404, description = "Unknown or inactive profile or unknown site", body = ErrorBody),
-        (status = 409, description = "Not every site is validated for the whole period, someone has no payroll number or a value the file encoding cannot hold, or the profile cannot be applied", body = ErrorBody),
+        (status = 409, description = "Not every site is validated for the whole period, someone has no payroll number or a value the file encoding cannot hold, or the profile cannot be applied (`conflict`); an export per steering group without a single row (`empty_export`)", body = ErrorBody),
         (status = 429, description = "Rate limit exceeded (10 exports per minute per key) or the server is busy with other exports", body = ErrorBody),
     )
 )]

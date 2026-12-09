@@ -68,6 +68,11 @@ mod imp {
         platform::is_ios_safari()
     }
 
+    /// An iPhone or iPad, in Safari or as the app on the home screen.
+    pub fn is_ios() -> bool {
+        platform::platform() == platform::Platform::Ios
+    }
+
     /// Moves the focus to the first element that matches the CSS `selector`.
     pub fn focus(selector: &str) {
         platform::focus(selector);
@@ -102,6 +107,19 @@ mod imp {
     /// One reading; `None` when denied, unavailable or timed out.
     pub async fn current_fix(timeout_ms: u32) -> Option<FixDto> {
         let fix = geolocation::current_position(timeout_ms).await.ok()?;
+        Some(FixDto {
+            lat: fix.lat,
+            lng: fix.lng,
+            accuracy_m: fix.accuracy_m,
+        })
+    }
+
+    /// The best reading within `timeout_ms`, ending early at `good_enough_m` accuracy; `None`
+    /// when there was none at all.
+    pub async fn best_fix(timeout_ms: u32, good_enough_m: f64) -> Option<FixDto> {
+        let fix = geolocation::best_position(timeout_ms, good_enough_m)
+            .await
+            .ok()?;
         Some(FixDto {
             lat: fix.lat,
             lng: fix.lng,
@@ -210,6 +228,10 @@ mod imp {
         false
     }
 
+    pub fn is_ios() -> bool {
+        false
+    }
+
     pub fn focus(_selector: &str) {}
 
     pub fn focus_is_lost() -> bool {
@@ -231,6 +253,10 @@ mod imp {
     }
 
     pub async fn current_fix(_timeout_ms: u32) -> Option<FixDto> {
+        None
+    }
+
+    pub async fn best_fix(_timeout_ms: u32, _good_enough_m: f64) -> Option<FixDto> {
         None
     }
 

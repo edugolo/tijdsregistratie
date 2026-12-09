@@ -52,6 +52,15 @@ pub fn format_duration(total_minutes: u32) -> String {
     }
 }
 
+/// "340 m" below a kilometre, "1,2 km" above.
+pub fn format_distance(metres: u32) -> String {
+    if metres < 1_000 {
+        format!("{metres} m")
+    } else {
+        format!("{},{} km", metres / 1_000, metres % 1_000 / 100)
+    }
+}
+
 /// The site's break rule for the working screen, e.g. `Na 6 u wordt 30 min pauze afgetrokken.`.
 /// `None` when the rule deducts nothing.
 pub fn break_rule_note(break_minutes: u32, after_minutes: u32) -> Option<String> {
@@ -101,6 +110,13 @@ mod tests {
             Some("Na 6 u 30 wordt 45 min pauze afgetrokken.")
         );
         assert_eq!(break_rule_note(0, 360), None);
+    }
+
+    #[test]
+    fn distances_read_in_metres_and_kilometres() {
+        assert_eq!(format_distance(340), "340 m");
+        assert_eq!(format_distance(1_200), "1,2 km");
+        assert_eq!(format_distance(12_000), "12,0 km");
     }
 
     #[test]

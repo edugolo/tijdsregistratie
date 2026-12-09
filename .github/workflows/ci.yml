@@ -1,13 +1,13 @@
 # A draft pull request gets the quick check only: formatting, lints for the server and the browser
-# build, and the tests that need no database. A pull request that is ready for review, every push to
-# main and the release workflow get the full gates: database tests and the browser tests.
+# build, and the tests that need no database. A pull request that is ready for review gets the full
+# gates: database tests and the browser tests. A push to main runs no CI of its own: the release
+# workflow calls these gates once, and only when the merged code was not already tested in its pull
+# request (the same code is never tested twice).
 name: CI
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_call:
 
 permissions:

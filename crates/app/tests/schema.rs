@@ -251,3 +251,69 @@ async fn contract_type_code_is_short_plain_and_unique(pool: PgPool) {
         .unwrap();
     assert!(active);
 }
+
+async fn steering_group(pool: &PgPool, code: &str, name: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO steering_group (code, name) VALUES ($1, $2)")
+        .bind(code)
+        .bind(name)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+async fn steering_link(
+    pool: &PgPool,
+    person: Uuid,
+    site: Option<Uuid>,
+    date: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO person_steering_group (person_id, site_id, valid_from) \
+         VALUES ($1, $2, $3::date)",
+    )
+    .bind(person)
+    .bind(site)
+    .bind(date)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn steering_groups_are_plain_unique_and_links_are_versioned(pool: PgPool) {
+    let too_long = "1".repeat(21);
+    for bad in ["", "-1", "12 a", "12_a", "é1", too_long.as_str()] {
+        assert!(steering_group(&pool, bad, "Naam").await.is_err(), "{bad:?}");
+    }
+    assert!(
+        steering_group(&pool, "1234", "Basisschool Noord")
+            .await
+            .is_ok()
+    );
+    // Code and name are unique without regard to case.
+    assert!(steering_group(&pool, "1234", "Andere").await.is_err());
+    assert!(
+        steering_group(&pool, "ab-1", "basisschool noord")
+            .await
+            .is_err()
+    );
+    assert!(
+        steering_group(&pool, "AB-1", "Basisschool Zuid")
+            .await
+            .is_ok()
+    );
+    assert!(steering_group(&pool, "ab-1", "Derde").await.is_err());
+
+    // One link per (person, site, date), also for the default (site NULL).
+    let p = person(&pool).await;
+    let s = site(&pool).await;
+    assert!(steering_link(&pool, p, None, "2026-03-01").await.is_ok());
+    assert!(steering_link(&pool, p, None, "2026-03-01").await.is_err());
+    assert!(steering_link(&pool, p, None, "2026-03-02").await.is_ok());
+    assert!(steering_link(&pool, p, Some(s), "2026-03-01").await.is_ok());
+    assert!(
+        steering_link(&pool, p, Some(s), "2026-03-01")
+            .await
+            .is_err()
+    );
+}
