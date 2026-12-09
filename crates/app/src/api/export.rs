@@ -117,12 +117,7 @@ pub struct MissingSteeringGroupDto {
 }
 
 /// A steering group to choose for an export per steering group.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct ExportSteeringGroupDto {
-    pub id: Uuid,
-    pub code: String,
-    pub name: String,
-}
+pub type ExportSteeringGroupDto = crate::api::staff::SteeringGroupOption;
 
 /// A person whose data (name, payroll number or a cost centre) holds a character that the
 /// profile's file encoding (windows-1252) cannot represent. HR fixes the data and tries again.

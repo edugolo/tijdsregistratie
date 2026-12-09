@@ -23,6 +23,7 @@ mod integrations;
 pub mod layout;
 mod load;
 mod location_hint;
+mod managed_groups;
 mod map;
 mod messages;
 pub mod people;

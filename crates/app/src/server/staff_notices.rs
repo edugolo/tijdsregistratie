@@ -516,6 +516,7 @@ async fn follow_up_recipients(ctx: &StaffEnv<'_>, channels: Channels) -> Result<
             person_id,
             kind: ScopeKind::Hr,
             site_ids: Vec::new(),
+            steering_group_ids: Vec::new(),
         })
         .collect();
     // Sorted by person, so the schools of one manager follow each other.
@@ -529,6 +530,7 @@ async fn follow_up_recipients(ctx: &StaffEnv<'_>, channels: Channels) -> Result<
                 person_id,
                 kind: ScopeKind::Manager,
                 site_ids: vec![site_id],
+                steering_group_ids: Vec::new(),
             }),
         }
     }
@@ -549,6 +551,7 @@ async fn people_outside_margin(
         person_id: Uuid::nil(),
         kind: ScopeKind::Hr,
         site_ids: Vec::new(),
+        steering_group_ids: Vec::new(),
     };
     let mut people = HashSet::new();
     for site in sites {

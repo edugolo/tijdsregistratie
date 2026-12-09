@@ -564,6 +564,7 @@ fn admin_scope(f: &Fixture) -> StaffScope {
         person_id: f.admin,
         kind: ScopeKind::Admin,
         site_ids: Vec::new(),
+        steering_group_ids: Vec::new(),
     }
 }
 
@@ -663,6 +664,7 @@ async fn only_admins_manage_keys_and_input_is_validated(pool: PgPool) {
             person_id: f.carla,
             kind,
             site_ids: vec![f.site_a],
+            steering_group_ids: Vec::new(),
         };
         assert_eq!(keys::list(&pool, &scope).await, Err(StaffError::Forbidden));
         assert_eq!(

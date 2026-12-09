@@ -52,6 +52,14 @@ pub enum NoticeAudience {
     None,
 }
 
+/// A steering group to choose in a filter or a list: its code and name.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SteeringGroupOption {
+    pub id: Uuid,
+    pub code: String,
+    pub name: String,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct StaffContext {
     pub person_id: Uuid,
@@ -63,6 +71,9 @@ pub struct StaffContext {
     pub sites: Vec<SiteOption>,
     /// The groups of sites with at least one of the caller's sites, for the filters.
     pub groups: Vec<GroupOption>,
+    /// The steering groups for the filters: the active ones for admins and HR, the ones a manager
+    /// is responsible for (also a deactivated one: its days still need checking).
+    pub steering_groups: Vec<SteeringGroupOption>,
     /// IANA name of the organisation time zone: all times on the staff pages are shown in it,
     /// whatever the zone of the browser.
     pub timezone: String,
@@ -229,6 +240,9 @@ pub struct PersonRowDto {
     pub device_linked: bool,
     /// Whether the caller may run identity actions (device, deactivate, sites) on this person.
     pub can_manage: bool,
+    /// The person is in the caller's site scope (or the caller sees every site). A manager also
+    /// lists, read only, people reached through a steering group: for those this is false.
+    pub site_reach: bool,
     pub roles: Vec<RoleRowDto>,
 }
 
@@ -279,13 +293,56 @@ pub async fn today_signal_count() -> Result<u32, ServerFnError> {
     )
 }
 
-/// Everyone in the caller's scope, optionally limited to one site.
+/// Everyone in the caller's scope, optionally limited to one site or to the people whose steering
+/// group is `group_filter` today. A manager also gets, read only, the people whose steering group
+/// today is one they are responsible for.
 #[post("/api/staff/people")]
-pub async fn people(site_filter: Option<Uuid>) -> Result<Vec<PersonRowDto>, ServerFnError> {
+pub async fn people(
+    site_filter: Option<Uuid>,
+    group_filter: Option<Uuid>,
+) -> Result<Vec<PersonRowDto>, ServerFnError> {
     use crate::server::{app_state, auth, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
-    Ok(staff::people(&staff::StaffEnv::new(&state), &scope, site_filter).await?)
+    Ok(staff::people(
+        &staff::StaffEnv::new(&state),
+        &scope,
+        site_filter,
+        group_filter,
+        chrono::Utc::now(),
+    )
+    .await?)
+}
+
+/// The steering groups a person is responsible for as a manager. HR and admins only.
+#[post("/api/staff/people/managed-steering-groups")]
+pub async fn person_managed_steering_groups(
+    person_id: Uuid,
+) -> Result<Vec<SteeringGroupOption>, ServerFnError> {
+    use crate::server::{app_state, auth, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    Ok(staff::managed_steering_groups(&staff::StaffEnv::new(&state), &scope, person_id).await?)
+}
+
+/// HR and admins, on managers they may manage. Makes the given groups the ones the manager is
+/// responsible for: they see and check the days of those groups on every site, nothing else.
+/// 400 when the person is no manager, 409 (`inactive`) for a new group that is not active.
+#[post("/api/staff/people/managed-steering-groups/set")]
+pub async fn set_managed_steering_groups(
+    person_id: Uuid,
+    steering_group_ids: Vec<Uuid>,
+) -> Result<(), ServerFnError> {
+    use crate::server::{app_state, auth, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    Ok(staff::set_managed_steering_groups(
+        &staff::StaffEnv::new(&state),
+        &scope,
+        person_id,
+        steering_group_ids,
+    )
+    .await?)
 }
 
 /// Admins and HR; the logic limits which roles each may give and to whom.

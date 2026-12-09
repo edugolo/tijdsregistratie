@@ -73,6 +73,10 @@ pub struct HoursDto {
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub people: Vec<PersonHoursDto>,
+    /// Only in the overview of a steering group: the names of the sites that decide a day that is
+    /// not validated yet. Validation is per site, so those sites still have to validate.
+    #[serde(default)]
+    pub waiting_sites: Vec<String>,
 }
 
 /// Where a flagged registration happened, relative to a site. Never holds coordinates: only the
@@ -208,13 +212,28 @@ pub async fn hours_group(
     Ok(logic::hours_group(&env, &scope, from, to, group_id, chrono::Utc::now()).await?)
 }
 
+/// The days of one steering group, of everyone linked to it. Admin and HR for any group, a
+/// manager for the groups they are responsible for.
+#[post("/api/hours/overview/steering-group")]
+pub async fn hours_steering_group(
+    from: NaiveDate,
+    to: NaiveDate,
+    group_id: Uuid,
+) -> Result<HoursDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::hours_steering_group(&env, &scope, from, to, group_id, chrono::Utc::now()).await?)
+}
+
 #[post("/api/hours/day")]
 pub async fn day_detail(person_id: Uuid, date: NaiveDate) -> Result<DayDetailDto, ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::day_detail(&env, &scope, person_id, date).await?)
+    Ok(logic::day_detail(&env, &scope, person_id, date, chrono::Utc::now()).await?)
 }
 
 /// Refused (409 `period validated`) when the day lies in a validated period; reopen it first.

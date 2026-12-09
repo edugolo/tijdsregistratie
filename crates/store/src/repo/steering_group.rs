@@ -2,7 +2,8 @@
 //! processing, and the links of people to them. The groups are organisation configuration in
 //! plaintext, not personal data. A link is versioned: it is valid from a date, so a change never
 //! rewrites a past day. Deactivating a group keeps every link; only the caller decides that an
-//! active group may be newly assigned.
+//! active group may be newly assigned. A manager can also be responsible for a group (see
+//! [`managed_by`]): that counts as use too.
 
 use std::collections::{HashMap, HashSet};
 
@@ -102,10 +103,11 @@ pub async fn update(conn: &mut PgConnection, id: Uuid, code: &str, name: &str) -
     Ok(Updated::Saved(row))
 }
 
-/// Whether a link uses the group.
+/// Whether a link or a manager uses the group.
 async fn is_used(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM person_steering_group WHERE steering_group_id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM person_steering_group WHERE steering_group_id = $1) \
+             OR EXISTS (SELECT 1 FROM steering_group_manager WHERE steering_group_id = $1)",
     )
     .bind(id)
     .fetch_one(conn)
@@ -196,11 +198,11 @@ pub async fn set_active<'e>(
     Ok((found > 0).then_some(changed > 0))
 }
 
-/// The groups that at least one link uses.
+/// The groups that at least one link or manager uses.
 pub async fn used_ids<'e>(db: impl PgExecutor<'e>) -> Result<HashSet<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT DISTINCT steering_group_id FROM person_steering_group \
-         WHERE steering_group_id IS NOT NULL",
+        "SELECT steering_group_id FROM person_steering_group WHERE steering_group_id IS NOT NULL \
+         UNION SELECT steering_group_id FROM steering_group_manager",
     )
     .fetch_all(db)
     .await?
@@ -208,12 +210,13 @@ pub async fn used_ids<'e>(db: impl PgExecutor<'e>) -> Result<HashSet<Uuid>> {
     .collect())
 }
 
-/// Deletes a group that no link uses. After [`DeleteOutcome::InUse`] from a concurrent
+/// Deletes a group that no link or manager uses. After [`DeleteOutcome::InUse`] from a concurrent
 /// assignment the statement may have failed inside a transaction: the caller rolls back.
 pub async fn delete_unused(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
     let done = sqlx::query(
         "DELETE FROM steering_group g WHERE g.id = $1 \
-         AND NOT EXISTS (SELECT 1 FROM person_steering_group l WHERE l.steering_group_id = g.id)",
+         AND NOT EXISTS (SELECT 1 FROM person_steering_group l WHERE l.steering_group_id = g.id) \
+         AND NOT EXISTS (SELECT 1 FROM steering_group_manager m WHERE m.steering_group_id = g.id)",
     )
     .bind(id)
     .execute(&mut *conn)
@@ -228,6 +231,19 @@ pub async fn delete_unused(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOu
         Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => Ok(DeleteOutcome::InUse),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The people that were ever linked to one of `group_ids`, at a site or as default, whatever the
+/// start date, sorted. A person whose later link changed the group is still listed: the days
+/// before that change may belong to the group.
+pub async fn people_ever_in<'e>(db: impl PgExecutor<'e>, group_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT person_id FROM person_steering_group \
+         WHERE steering_group_id = ANY($1) ORDER BY person_id",
+    )
+    .bind(group_ids)
+    .fetch_all(db)
+    .await?)
 }
 
 /// The code and name of every group by id, deleted groups excepted.
@@ -266,6 +282,69 @@ pub async fn find_by_codes<'e>(
     .bind(codes)
     .fetch_all(db)
     .await?)
+}
+
+/// The groups the person is responsible for as a manager, by id. Whether the person still holds
+/// the manager role is for the caller to check.
+pub async fn managed_by<'e>(db: impl PgExecutor<'e>, person_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT steering_group_id FROM steering_group_manager \
+         WHERE person_id = $1 ORDER BY steering_group_id",
+    )
+    .bind(person_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Makes `group_ids` the groups the person is responsible for. Returns `(added, removed)`, both
+/// sorted; nothing is written for what stays. `NotFound` when a group does not exist. The caller
+/// checks the rules (role, active groups) first, in the same transaction; `by` is who changed it.
+pub async fn set_managed(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    group_ids: &[Uuid],
+    by: Option<Uuid>,
+) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+    let current = managed_by(&mut *conn, person_id).await?;
+    let mut wanted = group_ids.to_vec();
+    wanted.sort();
+    wanted.dedup();
+    let added: Vec<Uuid> = wanted
+        .iter()
+        .copied()
+        .filter(|id| !current.contains(id))
+        .collect();
+    let removed: Vec<Uuid> = current
+        .iter()
+        .copied()
+        .filter(|id| !wanted.contains(id))
+        .collect();
+    sqlx::query(
+        "DELETE FROM steering_group_manager WHERE person_id = $1 AND steering_group_id = ANY($2)",
+    )
+    .bind(person_id)
+    .bind(&removed)
+    .execute(&mut *conn)
+    .await?;
+    for id in &added {
+        let done = sqlx::query(
+            "INSERT INTO steering_group_manager (person_id, steering_group_id, created_by) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(person_id)
+        .bind(id)
+        .bind(by)
+        .execute(&mut *conn)
+        .await;
+        match done {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+                return Err(RepoError::NotFound);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((added, removed))
 }
 
 #[derive(sqlx::FromRow)]
@@ -622,6 +701,58 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].code, "AB-2");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_group_with_a_manager_is_in_use_and_the_set_is_replaced(pool: PgPool) {
+        let (one, two) = (
+            create(&pool, "1", "Een").await.unwrap(),
+            create(&pool, "2", "Twee").await.unwrap(),
+        );
+        let (m, by) = (mk_person(&pool).await, mk_person(&pool).await);
+        let mut conn = pool.acquire().await.unwrap();
+        let (added, removed) = set_managed(&mut conn, m, &[two.id, one.id, one.id], Some(by))
+            .await
+            .unwrap();
+        assert_eq!((added.len(), removed.len()), (2, 0));
+        let (added, removed) = set_managed(&mut conn, m, &[two.id], Some(by))
+            .await
+            .unwrap();
+        assert_eq!((added, removed), (vec![], vec![one.id]));
+        assert_eq!(managed_by(&pool, m).await.unwrap(), vec![two.id]);
+        // In use for the used list, the code and the delete; the other group is free.
+        assert_eq!(
+            used_ids(&pool).await.unwrap(),
+            [two.id].into_iter().collect()
+        );
+        assert_eq!(
+            delete_unused(&mut conn, two.id).await.unwrap(),
+            DeleteOutcome::InUse
+        );
+        assert!(matches!(
+            update(&mut conn, two.id, "9", "Twee").await.unwrap(),
+            Updated::CodeInUse
+        ));
+        assert_eq!(
+            delete_unused(&mut conn, one.id).await.unwrap(),
+            DeleteOutcome::Deleted
+        );
+        let mut tx = pool.begin().await.unwrap();
+        let err = set_managed(&mut tx, m, &[Uuid::new_v4()], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RepoError::NotFound), "{err:?}");
+        // The rows go with the person; whoever made one is history.
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            person::delete_without_history(&mut tx, by).await.unwrap(),
+            person::DeleteOutcome::HasHistory
+        );
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            person::delete_without_history(&mut tx, m).await.unwrap(),
+            person::DeleteOutcome::Deleted
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

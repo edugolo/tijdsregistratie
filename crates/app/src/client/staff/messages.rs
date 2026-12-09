@@ -137,11 +137,12 @@ pub fn check(
     }
 }
 
-/// The people the picker offers: active, and not the sender (nobody writes to themselves).
+/// The people the picker offers: active, within the sender's sites (a person only reached
+/// through a steering group gets no message), and not the sender (nobody writes to themselves).
 pub fn pickable(people: &[PersonRowDto], me: Uuid) -> Vec<PersonRowDto> {
     people
         .iter()
-        .filter(|p| p.active && p.id != me)
+        .filter(|p| p.active && p.site_reach && p.id != me)
         .cloned()
         .collect()
 }
@@ -203,7 +204,7 @@ fn ComposeForm(preselected: Option<Uuid>, on_sent: EventHandler<()>) -> Element 
     let everyone = ctx.can_view_all_sites();
     // Everyone in scope for the picker: the school filter of the page limits the list, not who
     // may get a message.
-    let people = use_loaded(move || fetch_people(None));
+    let people = use_loaded(move || fetch_people(None, None));
     let mut preselected = use_signal(|| preselected);
     let mut to = use_signal(|| To::Person);
     let mut person = use_signal(|| None::<PersonRowDto>);
@@ -611,6 +612,7 @@ mod tests {
             active,
             device_linked: false,
             can_manage: true,
+            site_reach: true,
             roles: vec![],
         }
     }

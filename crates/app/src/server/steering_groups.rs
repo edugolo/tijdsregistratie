@@ -1,7 +1,8 @@
 //! Steering groups ("sturingsgroepen"): which school the hours of a day belong to for the payroll
 //! processing. Admins manage the groups; HR and admins link people to them. A link is valid from a
 //! date and never rewrites a past day: a change that reaches back into validated days is refused.
-//! In this step the links only exist; they change no hours, export or scope.
+//! A manager can also be made responsible for groups (see `staff::set_managed_steering_groups`):
+//! that is a reach for checking days, decided in `hours`.
 
 use std::collections::HashSet;
 
@@ -19,6 +20,7 @@ use super::staff::{
     Result, StaffEnv, StaffError, audit, begin, commit, require_admin, roles_for_change,
     validate_name,
 };
+use crate::api::staff::SteeringGroupOption;
 use crate::api::steering_groups::{
     ComingSteeringDto, PersonSteeringDto, SiteSteeringDto, SteeringGroupDto, SteeringGroupFormDto,
     SteeringStateDto,
@@ -36,6 +38,43 @@ fn validate_group_name(name: &str) -> Result<String> {
         return Err(StaffError::Invalid("name"));
     }
     Ok(name)
+}
+
+/// A group as a choice in a filter or list: its code and name.
+pub(super) fn option(group: SteeringGroup) -> SteeringGroupOption {
+    SteeringGroupOption {
+        id: group.id,
+        code: group.code,
+        name: group.name,
+    }
+}
+
+/// The groups the caller can choose in the filters: the active ones for admins and HR, the ones a
+/// manager is responsible for (a deactivated one too: its days still need checking).
+pub(super) async fn options(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+) -> Result<Vec<SteeringGroupOption>> {
+    if scope.can_view_all_sites() {
+        options_of(env, true, &[]).await
+    } else {
+        options_of(env, false, &scope.steering_group_ids).await
+    }
+}
+
+/// The groups as choices, by code: with `active_only` every active one, otherwise only those in
+/// `ids` (deactivated ones included).
+pub(super) async fn options_of(
+    env: &StaffEnv<'_>,
+    active_only: bool,
+    ids: &[Uuid],
+) -> Result<Vec<SteeringGroupOption>> {
+    Ok(steering_group::list(env.pool, active_only)
+        .await?
+        .into_iter()
+        .filter(|g| active_only || ids.contains(&g.id))
+        .map(option)
+        .collect())
 }
 
 fn group_dto(group: SteeringGroup, used: &HashSet<Uuid>) -> SteeringGroupDto {

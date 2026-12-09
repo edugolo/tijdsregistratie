@@ -134,7 +134,7 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
   revoke devices and deactivate, but not for people who hold the admin or HR role (those are
   view-only for HR). Settings, sites, branding and geocoding stay admin only; HR only gets
   "Weergave" under Instellingen. HR does not count as a working admin for the lockout protection.
-  The scope is `StaffScope { kind: Admin | Hr | Manager, site_ids }` with `can_view_all_sites()`,
+  The scope is `StaffScope { kind: Admin | Hr | Manager, site_ids, steering_group_ids }` with `can_view_all_sites()`,
   `can_manage_settings()` and `can_grant_role(role)`; future hour views and exports for all sites
   check `can_view_all_sites()`.
 - Removing a person (decided 2026-12-08): `delete_person` deletes a person that was added or linked
@@ -711,7 +711,7 @@ processing, for example the code of the social secretariat (tables `steering_gro
 `person_steering_group`; migration `steering_group`). It is separate from `site.cost_centre` and
 `site_group.cost_centre`, which belong to a place and keep their export fields. Built in three
 steps; the first is the configuration and the links of people, the second the group per day in
-hours, export and API (below). Validation and manager scope are unchanged.
+hours, export and API (below). Validation stays per site; manager scope is step 3 (below).
 
 Decisions:
 
@@ -797,7 +797,56 @@ employee sites of a person can move the group of past days without registrations
 their sites agree on), also in validated periods. Renaming a group changes the output of profiles
 that include `steering_group_name`, so `verify` of older batches is then false.
 
-Next step (not built yet): managers per steering group with work-site reach (step 3).
+### Scope: managers per steering group and work-site reach (step 3)
+
+A manager reaches day (P, D) of a person P in three ways (`hours::check_day`, `hours::Reach`):
+
+- R1 (as before): P has an employee link at a site the manager manages: all of P's days.
+- R2: an event recorded that day (voided or not) is at a site the manager manages: that day only.
+  So when P's link with the school ends, the old school keeps the days worked there.
+- R3: the steering group of that day (`domain::day_steering_group`) is one the manager is
+  responsible for (table `steering_group_manager(person_id, steering_group_id, created_by,
+  created_at)`, migration `steering_group_manager`; a group with such a row counts as in use):
+  that day only, on every site.
+
+R2 and R3 give the right to check: see the day, open the day detail, correct with a reason
+(audited, never one's own hours). Never identity actions (devices, deactivating, sites, role),
+contract or payroll data, steering links, messages or notices; those stay on `may_manage` /
+`scope_allows_sites` (R1 only) or HR and admins. A manager role still needs at least one site.
+`StaffScope.steering_group_ids` is filled by `auth::staff_scope_of` for a Manager only
+(`steering_group::managed_by`, read on every request: losing the role or a row takes effect at
+once); `scope_from_roles` leaves it empty and no site or identity check looks at it. Answers for a
+day out of reach look like an unknown person (403 for a manager).
+
+The day detail is limited for a reach by R2/R3 only (`Reach::Day`): the notes and the location
+hints of events at a site outside the manager's own sites are left out (times, kinds, sites, zone
+status and the corrections with their reasons stay: checking a correction needs them), a hint of an
+event is measured from the site where it was recorded, and a day after today is refused like a day
+out of reach. Rows of `steering_group_manager` never outlive the manager role: every mutation that
+can remove it (`set_person_role`, `set_person_sites`) calls `clear_managed_groups_if_no_manager`
+in the same transaction and adds `removed_managed_group:<id>` fields to its audit row (apart
+from the `removed:<site id>` fields of a site change).
+
+`correct` checks the reach again after the correction is applied (in the same transaction, from
+the re-read day): someone who reaches the day by R2/R3 only keeps it, else 403 and nothing is
+written (a correction can change the first event of the day and with it its group).
+
+Overviews (`hours::DayFilter` per person: `All`, `Events(sites)` for a restricted API key,
+`Reach { sites, groups }`): the site, group and "all" views of a manager list the R1 people with
+all days, plus R2 people (`time_event::people_at_sites_between`) with only the days that have an
+event at the shown sites, plus, in the "all" view, R3 people with the days of their groups; nobody
+twice. `hours::hours_steering_group` (`/api/hours/overview/steering-group`) lists the days of one
+group for everyone ever linked to it (HR and admins any group, a manager their own, else 403);
+`HoursDto.waiting_sites` names the sites that still have to validate. Validation stays per site.
+The follow-up (`hours::hours_of_people`), Vandaag and its badge, notices, signals, forgotten stop,
+messages and API v1 scopes are R1 only. Mensen (`staff::people`) lists, read only and with
+`site_reach` false, the people whose steering group today is one of the manager's (optional steering
+group filter).
+
+`staff::set_managed_steering_groups` (HR and admins, under the admin-change lock, target must hold
+the manager role, new groups must be active; audit `person.steering_groups_managed_changed` with
+`added:<id>` / `removed:<id>`); `set_person_role` removes the rows of someone who no longer holds
+the manager role in the same transaction (audit fields `removed_managed_group:<id>`).
 
 ## Days off
 
@@ -1069,7 +1118,7 @@ clocks, notes or changes anything as someone else.
   `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,
   `/api/days-off`, `/api/follow-up`, `/api/staff/context`, `/api/staff/today`,
   `/api/staff/today/group`, `/api/staff/today/signal-count`, `/api/staff/people`,
-  `/api/staff/devices`, `/api/hours/overview`, `/api/hours/overview/group`, `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
+  `/api/staff/devices`, `/api/hours/overview`, `/api/hours/overview/group`, `/api/hours/overview/steering-group`, `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
   `/api/hours/period-status`.
 - **Audit**: table `impersonation` (id, admin_id, target_id, reason_enc, started_at, expires_at,
   ended_at, end_reason `ended|expired|logout|revoked|replaced`); the only allowed update ends a row once (trigger),

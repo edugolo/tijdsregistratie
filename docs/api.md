@@ -54,6 +54,11 @@ and events recorded at the key's sites are returned, also for people who work at
 included for people who work exclusively at the key's sites. Without the restriction everything
 is returned.
 
+The managers' reach through steering groups or work sites (checking the days of a steering group,
+or the days worked at a school after the person left it) belongs to the staff app only. API keys
+keep their scopes and sites as described here: a restricted key never gains days through a
+steering group.
+
 Failed authentications (unknown, revoked or expired key) are audited as `api.auth_failed` with a
 keyed hash of the client address, at most a few rows per client and period. Successful `PUT`
 calls are audited in the same transaction as the change; reads and refused calls by the API layer

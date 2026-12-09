@@ -520,7 +520,7 @@ pub enum DeleteOutcome {
 
 /// Tables with rows that only exist because the person was set up: they go with the person.
 /// Everything else that refers to a person is history, and the database refuses the delete.
-const SETUP_DELETES: [&str; 8] = [
+const SETUP_DELETES: [&str; 9] = [
     "DELETE FROM role_assignment WHERE person_id = $1",
     "DELETE FROM enrollment_token WHERE person_id = $1",
     "DELETE FROM passkey WHERE person_id = $1",
@@ -529,6 +529,7 @@ const SETUP_DELETES: [&str; 8] = [
     "DELETE FROM work_schedule WHERE person_id = $1",
     "DELETE FROM email_verification WHERE person_id = $1",
     "DELETE FROM person_steering_group WHERE person_id = $1",
+    "DELETE FROM steering_group_manager WHERE person_id = $1",
 ];
 
 /// Things that refer to a person without a foreign key: the audit trail they acted in, and the

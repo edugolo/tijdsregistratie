@@ -1,7 +1,7 @@
 //! "Sturingsgroepen" of the person panel: the steering group of the person's default and of each
 //! of their schools. HR and admins change it (each change is asked about first and starts today,
-//! or on a date they choose); managers see it read only. Hours, export and scope do not use it
-//! yet.
+//! or on a date they choose); managers see it read only. The hours and the export use it; the days of
+//! a steering group are checked by its managers (see `managed_groups`).
 
 use chrono::NaiveDate;
 use dioxus::prelude::*;
