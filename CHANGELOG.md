@@ -16,6 +16,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Settings, E-mail: "Vervangen" and "Verwijderen" under the stored password sit on one line
+  instead of two buttons stacked with a large gap.
 - Clocking on a phone waits up to 10 seconds for an accurate location instead of taking the first,
   often coarse, reading (an iPhone with "Exacte locatie" off gave 1 to 9 km and a "Locatie
   onzeker" flag), and a reading that stays too coarse now says so, with how to switch on the exact
