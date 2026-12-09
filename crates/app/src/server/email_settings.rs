@@ -361,6 +361,7 @@ mod tests {
             person_id: id,
             kind,
             site_ids: Vec::new(),
+            steering_group_ids: Vec::new(),
         }
     }
 

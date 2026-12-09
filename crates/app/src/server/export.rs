@@ -33,10 +33,11 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use super::hours::{
-    HoursError, MAX_PERIOD_DAYS, PersonDays, check_period, day_bounds, day_dto, day_facts,
-    employee_sites_of,
+    DayFilters, HoursError, MAX_PERIOD_DAYS, PersonDays, check_period, day_bounds, day_dto,
+    day_facts, employee_sites_of,
 };
 use super::staff::StaffEnv;
+use super::steering_groups;
 use crate::api::export::{
     ExportBatchDto, ExportFileDto, ExportPreviewDto, ExportProblemsDto, ExportProfileDto,
     ExportSteeringGroupDto, MissingPayrollDto, MissingSteeringGroupDto, SupersededDto,
@@ -371,11 +372,7 @@ pub async fn list_steering_groups(
     Ok(steering_group::list(pool, false)
         .await?
         .into_iter()
-        .map(|g| ExportSteeringGroupDto {
-            id: g.id,
-            code: g.code,
-            name: g.name,
-        })
+        .map(steering_groups::option)
         .collect())
 }
 
@@ -689,11 +686,12 @@ pub async fn export_rows(
     };
     check_scan(people.len(), (to - from).num_days() + 1)?;
     let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
-    let mut facts: HashMap<Uuid, PersonDays> = day_facts(env, tz, &ids, from, to, now, None)
-        .await?
-        .into_iter()
-        .map(|p| (p.person_id, p))
-        .collect();
+    let mut facts: HashMap<Uuid, PersonDays> =
+        day_facts(env, tz, &ids, from, to, now, &DayFilters::all())
+            .await?
+            .into_iter()
+            .map(|p| (p.person_id, p))
+            .collect();
     let payroll = person::payroll_numbers(env.pool, env.keys, &ids).await?;
     let contract_types = contract_type::codes_for(env.pool, &ids).await?;
 

@@ -51,9 +51,12 @@ pub const VIEW_ONLY_ALLOWED: &[&str] = &[
     "/api/staff/today/group",
     "/api/staff/today/signal-count",
     "/api/staff/people",
+    "/api/staff/people/managed-steering-groups",
+    "/api/staff/people/steering-groups",
     "/api/staff/devices",
     "/api/hours/overview",
     "/api/hours/overview/group",
+    "/api/hours/overview/steering-group",
     "/api/hours/day",
     "/api/hours/contract-types",
     "/api/hours/contract/get",
@@ -71,6 +74,10 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/admin/site-groups",
     "/api/admin/site-groups/delete",
     "/api/admin/site-groups/save",
+    "/api/admin/steering-groups",
+    "/api/admin/steering-groups/active",
+    "/api/admin/steering-groups/delete",
+    "/api/admin/steering-groups/save",
     "/api/admin/sites",
     "/api/admin/sites/group",
     "/api/admin/sites/active",
@@ -96,6 +103,7 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/export/profiles",
     "/api/export/profiles/deactivate",
     "/api/export/profiles/save",
+    "/api/export/steering-groups",
     "/api/export/verify",
     "/api/geocode",
     "/api/hours/contract",
@@ -128,8 +136,10 @@ pub const KNOWN_REFUSED: &[&str] = &[
     "/api/staff/members/add",
     "/api/staff/people/active",
     "/api/staff/people/delete",
+    "/api/staff/people/managed-steering-groups/set",
     "/api/staff/people/role",
     "/api/staff/people/sites",
+    "/api/staff/people/steering-groups/set",
 ];
 
 /// The banner polls this one; it is not audited per request.
@@ -618,6 +628,7 @@ mod tests {
         "push",
         "setup",
         "staff",
+        "steering_groups",
     );
 
     /// Every server function route declared under `src/api`.

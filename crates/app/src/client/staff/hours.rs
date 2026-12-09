@@ -27,7 +27,8 @@ use super::unsaved::{text_changed, use_unsaved, use_unsaved_guard};
 use crate::api::hours::{
     CorrectionChangeDto, CorrectionDto, CorrectionKindDto, DayDetailDto, DayHoursDto,
     EffectiveEventDto, ExportedBatchDto, PersonHoursDto, ValidationDto, correct, day_detail, hours,
-    hours_group, period_status, reopen_exported_period, reopen_period, validate_period,
+    hours_group, hours_steering_group, period_status, reopen_exported_period, reopen_period,
+    validate_period,
 };
 use crate::client::fmt::{Sign, day_label, format_deviation, format_duration, sign_of};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -177,6 +178,8 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
     });
     // A group of schools instead of one school; the server limits it to the caller's schools.
     let mut group = use_signal(|| None::<Uuid>);
+    // A steering group instead of a school: only the days that belong to it, nothing to validate.
+    let mut steering = use_signal(|| None::<Uuid>);
     // Bumped after every change so an open day panel loads the day again.
     let generation = use_signal(|| 0u32);
     let mut query = use_signal(String::new);
@@ -193,11 +196,13 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
         let range = range();
         let site = site();
         let group = group();
+        let steering = steering();
         async move {
-            match (range, group) {
-                (Some((from, to)), Some(group_id)) => hours_group(from, to, group_id).await,
-                (Some((from, to)), None) => hours(from, to, site, None).await,
-                (None, _) => Err(ServerFnError::new("range")),
+            match (range, steering, group) {
+                (Some((from, to)), Some(id), _) => hours_steering_group(from, to, id).await,
+                (Some((from, to)), None, Some(group_id)) => hours_group(from, to, group_id).await,
+                (Some((from, to)), None, None) => hours(from, to, site, None).await,
+                (None, _, _) => Err(ServerFnError::new("range")),
             }
         }
     });
@@ -312,22 +317,24 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                     div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "people-filter"),
                         FilterChip {
                             label: fl!(LANGUAGE_LOADER, "people-all-sites"),
-                            active: site().is_none() && group().is_none(),
+                            active: site().is_none() && group().is_none() && steering().is_none(),
                             on_click: move |_| {
                                 site.set(None);
                                 group.set(None);
+                                steering.set(None);
                             },
                         }
                         for option in ctx.sites.iter() {
                             FilterChip {
                                 key: "{option.id}",
                                 label: option.name.clone(),
-                                active: site() == Some(option.id),
+                                active: site() == Some(option.id) && steering().is_none(),
                                 on_click: {
                                     let id = option.id;
                                     move |_| {
                                         site.set(Some(id));
                                         group.set(None);
+                                        steering.set(None);
                                     }
                                 },
                             }
@@ -342,6 +349,7 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                                     move |_| {
                                         group.set(Some(id));
                                         site.set(None);
+                                        steering.set(None);
                                     }
                                 },
                             }
@@ -349,7 +357,33 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
                     }
                 }
             }
-            if let (Some(site_id), Some(site_name), Some((from, to))) = (site(), site_name, range_now) {
+            if !ctx.steering_groups.is_empty() {
+                div { class: "st-toolbar",
+                    div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "hours-steering-filter"),
+                        for option in ctx.steering_groups.iter() {
+                            FilterChip {
+                                key: "{option.id}",
+                                label: format!("{} · {}", option.code, option.name),
+                                active: steering() == Some(option.id),
+                                on_click: {
+                                    let id = option.id;
+                                    move |_| {
+                                        steering.set(Some(id));
+                                        site.set(None);
+                                        group.set(None);
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            if steering().is_some() {
+                p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-steering-note")} }
+                if let Some(waiting) = data.as_ref().map(|d| d.waiting_sites.join(", ")).filter(|s| !s.is_empty()) {
+                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-steering-waiting", sites = waiting)} }
+                }
+            } else if let (Some(site_id), Some(site_name), Some((from, to))) = (site(), site_name, range_now) {
                 ValidationBar {
                     // A new site or range starts without the warning, the form and the reason.
                     key: "{site_id}-{from}-{to}",

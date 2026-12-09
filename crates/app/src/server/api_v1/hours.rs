@@ -13,7 +13,9 @@ use super::auth::{ApiAuth, ApiState};
 use super::error::{ApiError, ErrorBody};
 use crate::server::AppState;
 use crate::server::export::{ExportError, uncovered};
-use crate::server::hours::{MAX_PERIOD_DAYS, MAX_RANGE_DAYS, check_period, hours_of_sites};
+use crate::server::hours::{
+    DayFilters, MAX_PERIOD_DAYS, MAX_RANGE_DAYS, check_period, hours_of_sites,
+};
 use crate::server::staff::StaffEnv;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -121,7 +123,16 @@ pub async fn hours(
     // A restricted key only gets what was recorded at its sites, also for people who work
     // elsewhere too.
     let restrict = key.site_ids.as_ref().and(sites.as_deref());
-    let overview = hours_of_sites(&env, tz, people, query.from, query.to, now, restrict).await?;
+    let overview = hours_of_sites(
+        &env,
+        tz,
+        people,
+        query.from,
+        query.to,
+        now,
+        &DayFilters::events(restrict),
+    )
+    .await?;
     let ids: Vec<Uuid> = overview.people.iter().map(|p| p.person_id).collect();
     let payroll = person::payroll_numbers(env.pool, env.keys, &ids).await?;
     Ok(overview

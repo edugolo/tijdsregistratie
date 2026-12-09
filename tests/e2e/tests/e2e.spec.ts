@@ -2012,6 +2012,55 @@ test('7x. admin exports per steering group: days without a group block, the chos
   }
 });
 
+test('7y. admin makes a manager responsible for a steering group: asked before it is taken away, the group view has no validation', async () => {
+  const { page } = admin;
+  const group = '1234 · Basisschool Noord';
+  await addManager(page, 'Gert Groepsbeheer', 'Basisschool Voorbeeld');
+  await openPeople(page);
+  await row(page, 'Gert Groepsbeheer').getByRole('button').click();
+  const panel = page.locator('aside.st-panel');
+  await expect(panel.getByRole('heading', { name: 'Verantwoordelijke van sturingsgroepen' })).toBeVisible();
+  await expect(
+    panel.getByText('Ziet en controleert de uren van iedereen in deze sturingsgroepen, ook op andere vestigingen.'),
+  ).toBeVisible();
+  const chip = panel.getByRole('button', { name: group, exact: true });
+  await chip.click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'true');
+  await shot(page, '62-admin-manager-steering-group');
+
+  // Taking it away asks first; "Nee" keeps it.
+  await chip.click();
+  await expect(panel.getByText(`Gert Groepsbeheer is dan geen verantwoordelijke meer van ${group}. Zeker?`)).toBeVisible();
+  await panel.getByRole('button', { name: 'Nee', exact: true }).click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'true');
+
+  // The group view in Uren: a note instead of the validation bar.
+  await page.goto('/beheer/uren');
+  await page.getByRole('group', { name: 'Sturingsgroepen' }).getByRole('button', { name: group }).click();
+  await expect(
+    page.getByText('Je ziet alleen de dagen die bij deze sturingsgroep horen. Valideren doe je per vestiging.'),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Valideren' })).toHaveCount(0);
+  await shot(page, '63-admin-hours-steering-group-view');
+
+  // Leave the manager as found.
+  await openPeople(page);
+  await row(page, 'Gert Groepsbeheer').getByRole('button').click();
+  await chip.click();
+  await panel.getByRole('button', { name: 'Ja', exact: true }).click();
+  await expect(chip).toHaveAttribute('aria-pressed', 'false');
+  const db = new Client({ connectionString: process.env.E2E_DB_URL });
+  await db.connect();
+  try {
+    const res = await db.query(
+      `SELECT count(*)::int AS n FROM audit_log WHERE action = 'person.steering_groups_managed_changed'`,
+    );
+    expect(res.rows[0].n).toBe(2);
+  } finally {
+    await db.end();
+  }
+});
+
 test('8. security headers and no CSP violations', async ({ request }) => {
   const res = await request.get(origin() + '/');
   const h = res.headers();

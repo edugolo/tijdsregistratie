@@ -9,6 +9,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Managers per steering group: HR and admins make a manager responsible for steering groups in the
+  person panel ("Verantwoordelijke van sturingsgroepen"). That manager sees and checks (with a
+  reason, never their own hours) the days of those groups on every school, in Uren under the chip
+  group "Sturingsgroepen" and in the day panel; validation stays per school. A school's manager
+  also keeps the days that were worked at their school when the person's link with it ends. This
+  never gives devices, deactivating, schools, contract, messages or Vandaag for those people.
+  Mensen lists them read only and has a steering group filter. API: `POST
+  /api/hours/overview/steering-group`, `/api/staff/people/managed-steering-groups` (and `/set`).
+
 - Steering groups ("sturingsgroepen"): admins keep a list under Instellingen › Sturingsgroepen
   (code of 1 to 20 letters, digits or `-`, and a name), and HR and admins link a person to one in
   the person panel: a default and, per school, an own group. A link starts today or on a chosen

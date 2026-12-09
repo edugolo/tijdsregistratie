@@ -61,7 +61,8 @@ fn split(people: Vec<PersonHoursDto>) -> (Vec<FollowUpRowDto>, Vec<FollowUpRowDt
 }
 
 /// The follow-up of the closed period `back` periods before the last one. A manager sees the
-/// people of their own sites; another school is forbidden.
+/// people of their own sites; another school is forbidden. Only the people of the sites count,
+/// never the days a manager reaches through a single day or a steering group.
 pub async fn follow_up(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -85,7 +86,7 @@ pub async fn follow_up(
     };
     let period = own.unwrap_or(org.follow_up_period);
     let (from, to) = closed_period(period, local_date(org.timezone, now), back);
-    let overview = hours::hours(env, scope, from, to, site_id, None, now).await?;
+    let overview = hours::hours_of_people(env, scope, from, to, site_id, now).await?;
     let (over, under) = split(overview.people);
     Ok(FollowUpDto {
         period,

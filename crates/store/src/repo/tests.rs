@@ -667,6 +667,7 @@ fn scope(kind: ScopeKind, sites: Vec<Uuid>) -> StaffScope {
         person_id: Uuid::new_v4(),
         kind,
         site_ids: sites,
+        steering_group_ids: vec![],
     }
 }
 

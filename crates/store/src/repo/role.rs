@@ -218,11 +218,15 @@ pub enum ScopeKind {
 
 /// What a manager, HR member or admin may see and do: all sites (admin, HR) or the sites they
 /// manage. `site_ids` are the managed sites, also kept for admin and HR who manage some.
+/// `steering_group_ids` are the steering groups a manager checks the days of (empty for admin
+/// and HR, who see everything, and for a scope built from roles alone: the caller fills it in).
+/// Only the hours checks look at it, never a site or identity check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaffScope {
     pub person_id: Uuid,
     pub kind: ScopeKind,
     pub site_ids: Vec<Uuid>,
+    pub steering_group_ids: Vec<Uuid>,
 }
 
 impl StaffScope {
@@ -277,6 +281,7 @@ pub fn scope_from_roles(person_id: Uuid, roles: &[RoleAssignment]) -> Option<Sta
         person_id,
         kind,
         site_ids,
+        steering_group_ids: Vec::new(),
     })
 }
 
@@ -349,6 +354,7 @@ mod tests {
             person_id: Uuid::new_v4(),
             kind: ScopeKind::Manager,
             site_ids: vec![s1],
+            steering_group_ids: vec![],
         };
         let admin = StaffScope {
             kind: ScopeKind::Admin,
