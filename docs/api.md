@@ -125,7 +125,7 @@ roles at other sites are removed) and `active` (`false` deactivates and ends ses
 reactivates). An identical repeat changes nothing.
 
 Optional: `steering_group` is the person's default steering group by code (`null` clears it) and
-`site_steering_groups` an object from site id to code (`null`: as the default) for sites in
+`site_steering_groups` an object from site id (a UUID) to code (`null`: as the default) for sites in
 `site_ids`. A field that is absent leaves the groups as they are. A change starts today and never
 rewrites a past day. An unknown or deactivated code (the one the person already has stays
 allowed), a site that is not in `site_ids` and a malformed code are `400`. Audit: `person.created`

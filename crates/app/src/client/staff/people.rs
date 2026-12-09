@@ -492,6 +492,11 @@ fn PersonPanel(
     let role = highest_role(&person);
     let chosen = person_sites(&person);
     let manageable = person.can_manage;
+    let sites_key = chosen
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     // Staff may have several devices (phone and desktop); employees keep exactly one.
     let multiple_devices = role != RoleDto::Employee;
     // Only admins and HR change roles, and only on people they may manage. The current role is
@@ -700,7 +705,12 @@ fn PersonPanel(
             }
 
             if !is_organisation_role(role) {
-                SteeringSection { key: "{id}", person_id: id, can_edit: can_view_all && manageable }
+                // Keyed on the schools too: the block lists them, so it loads again when they change.
+                SteeringSection {
+                    key: "{id}-{sites_key}",
+                    person_id: id,
+                    can_edit: can_view_all && manageable,
+                }
             }
 
             if can_view_all {

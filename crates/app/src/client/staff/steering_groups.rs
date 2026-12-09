@@ -4,7 +4,7 @@
 //! school, which belongs to a place.
 
 use dioxus::prelude::*;
-use domain::single_line_allowed;
+use domain::{STEERING_NAME_MAX_CHARS, single_line_allowed, steering_code};
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
@@ -19,10 +19,6 @@ use crate::api::steering_groups::{
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
 
-/// Longest code and name, in characters (the server refuses more).
-const CODE_MAX_CHARS: usize = 20;
-const NAME_MAX_CHARS: usize = 100;
-
 /// What is wrong with a typed steering group.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GroupFormError {
@@ -30,22 +26,17 @@ enum GroupFormError {
     Name,
 }
 
-/// The code and the name to submit, trimmed; `Err` says which one is not acceptable. The code is
-/// what an export hands out, so only letters, digits and `-` are allowed. The name follows the
-/// character rule of free text (no invisible characters) and is one line.
+/// The code and the name to submit, trimmed; `Err` says which one is not acceptable (the rule of
+/// the code is `domain::steering_code`). The name follows the character rule of free text (no
+/// invisible characters) and is one line.
 fn check_group_form(code: &str, name: &str) -> Result<(String, String), GroupFormError> {
-    let code = code.trim();
-    let length = code.chars().count();
-    let plain = code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    if length == 0 || length > CODE_MAX_CHARS || !plain {
-        return Err(GroupFormError::Code);
-    }
+    let code = steering_code(code).ok_or(GroupFormError::Code)?;
     let name = name.trim();
     let length = name.chars().count();
-    if length == 0 || length > NAME_MAX_CHARS || !single_line_allowed(name) {
+    if length == 0 || length > STEERING_NAME_MAX_CHARS || !single_line_allowed(name) {
         return Err(GroupFormError::Name);
     }
-    Ok((code.to_string(), name.to_string()))
+    Ok((code, name.to_string()))
 }
 
 /// A steering group being written: `id` is `None` for one that is not saved yet.
@@ -345,7 +336,7 @@ mod tests {
         );
         assert_eq!(check_group_form("ab-12", "x").unwrap().0, "ab-12");
         assert!(check_group_form(&"1".repeat(20), "x").is_ok());
-        for bad in ["", "   ", "12 a", "12_a", "bevé", "a.b", "a\nb"] {
+        for bad in ["", "   ", "-1", "12 a", "12_a", "bevé", "a.b", "a\nb"] {
             assert_eq!(
                 check_group_form(bad, "x").unwrap_err(),
                 GroupFormError::Code,

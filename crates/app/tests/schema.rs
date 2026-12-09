@@ -282,7 +282,7 @@ async fn steering_link(
 #[sqlx::test(migrations = "../../migrations")]
 async fn steering_groups_are_plain_unique_and_links_are_versioned(pool: PgPool) {
     let too_long = "1".repeat(21);
-    for bad in ["", "12 a", "12_a", "é1", too_long.as_str()] {
+    for bad in ["", "-1", "12 a", "12_a", "é1", too_long.as_str()] {
         assert!(steering_group(&pool, bad, "Naam").await.is_err(), "{bad:?}");
     }
     assert!(
