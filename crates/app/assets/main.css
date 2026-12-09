@@ -11,6 +11,27 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 
+/* Icons inside fields (the dropdown chevron, the clock and calendar of time and date fields)
+   sit as far from the right edge as from the top and bottom, in every staff (.st-input) and
+   setup (.su-input) field. A field is 48px high: a 6px-high chevron leaves 21px above and below,
+   a 16px picker icon 16px. */
+select.st-input, select.su-input {
+  appearance: none;
+  padding-right: 48px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--md-on-surface-variant) 50%),
+    linear-gradient(135deg, var(--md-on-surface-variant) 50%, transparent 50%);
+  background-position: calc(100% - 27px) 50%, calc(100% - 21px) 50%;
+  background-size: 6px 6px;
+  background-repeat: no-repeat;
+}
+:is(.st-input, .su-input):is([type="time"], [type="date"]) { padding-right: 16px; }
+:is(.st-input, .su-input)::-webkit-calendar-picker-indicator { margin: 0; padding: 0; }
+/* Forced colours drop background images: keep the native arrow there. */
+@media (forced-colors: active) {
+  select.st-input, select.su-input { appearance: auto; background-image: none; }
+}
+
 html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surface); font-family: var(--font); font-size: 16px; line-height: 1.4; }
 
 /* Layout: mobile first, centred column on larger screens. */
