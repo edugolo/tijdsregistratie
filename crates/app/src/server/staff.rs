@@ -2075,6 +2075,38 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_decides_when_a_forgotten_stop_is_nudged(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // The test day lies in the past: the person existed long before it.
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00' WHERE id = $1")
+            .bind(s.emp_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, s.emp_a, &[480; 7])
+            .await
+            .unwrap();
+        insert_event(&pool, s.emp_a, s.site_a, "start", ts(7, 30)).await;
+        // 07:30-16:15 is 525 gross: 495 net with the school's 30 minutes, which is short of the
+        // contract plus the grace; without a break it is 525, which is past it.
+        let now = ts(16, 15);
+        let nudge = || async { day_statuses(&e, &[s.emp_a], now).await.unwrap()[0].forgot_stop };
+        assert_eq!(nudge().await, None);
+        // Tuesday: no break.
+        contract::set_breaks(
+            &mut conn,
+            s.emp_a,
+            &[None, Some(0), None, None, None, None, None],
+        )
+        .await
+        .unwrap();
+        assert_eq!(nudge().await, Some(ts(7, 30)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn today_overview_none_is_limited_to_the_scope(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;

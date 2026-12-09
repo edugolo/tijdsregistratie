@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
-use super::hours_fmt::{format_hhmm, parse_hhmm, tidy_hhmm};
+use super::hours_fmt::{format_hhmm, parse_break, parse_hhmm, tidy_break, tidy_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
 use super::unsaved::{text_changed, texts_changed, use_unsaved};
@@ -20,8 +20,6 @@ use i18n_embed_fl::fl;
 
 /// Longest payroll number, in characters (the server refuses more).
 const PAYROLL_NUMBER_MAX_CHARS: usize = 20;
-/// Longest personal break, in minutes (the server refuses more).
-const MAX_BREAK_MINUTES: u32 = 600;
 
 fn weekday_label(index: usize) -> String {
     match index {
@@ -49,18 +47,14 @@ fn parse_week(texts: &[String; 7]) -> Option<[u32; 7]> {
 }
 
 /// Every weekday's personal break as typed. Empty follows the school's break (`None`); `Err`
-/// when one is not valid or longer than [`MAX_BREAK_MINUTES`].
+/// when one is not valid or longer than [`domain::MAX_BREAK_MINUTES`].
 fn parse_breaks(texts: &[String; 7]) -> Result<[Option<u32>; 7], ()> {
     let mut breaks = [None; 7];
     for (slot, text) in breaks.iter_mut().zip(texts) {
         if text.trim().is_empty() {
             continue;
         }
-        *slot = Some(
-            parse_hhmm(text)
-                .filter(|m| *m <= MAX_BREAK_MINUTES)
-                .ok_or(())?,
-        );
+        *slot = Some(parse_break(text).ok_or(())?);
     }
     Ok(breaks)
 }
@@ -341,11 +335,11 @@ fn ContractForm(
                             placeholder: fl!(LANGUAGE_LOADER, "contract-break-placeholder"),
                             disabled: !can_manage,
                             aria_describedby: "contract-break-hint",
-                            aria_invalid: break_problem() && parse_breaks(&break_texts.read()).is_err() && !break_texts.read()[index].trim().is_empty() && parse_hhmm(&break_texts.read()[index]).is_none_or(|m| m > MAX_BREAK_MINUTES),
+                            aria_invalid: break_problem() && parse_break(&break_texts.read()[index]).is_none() && !break_texts.read()[index].trim().is_empty(),
                             value: "{break_texts.read()[index]}",
                             oninput: move |e| break_texts.write()[index] = e.value(),
                             onblur: move |_| {
-                                let tidy = tidy_hhmm(&break_texts.read()[index]);
+                                let tidy = tidy_break(&break_texts.read()[index]);
                                 break_texts.write()[index] = tidy;
                             },
                         }
@@ -463,8 +457,8 @@ mod tests {
     #[test]
     fn personal_breaks_are_optional_per_weekday() {
         assert_eq!(
-            parse_breaks(&texts(["0:15", "", "0:00", "0:45", "", "10:00", ""])),
-            Ok([Some(15), None, Some(0), Some(45), None, Some(600), None])
+            parse_breaks(&texts(["0:15", "", "0:00", "45", "", "10:00", "10"])),
+            Ok([Some(15), None, Some(0), Some(45), None, Some(600), Some(10)])
         );
         assert_eq!(parse_breaks(&texts([""; 7])), Ok([None; 7]));
         assert_eq!(parse_breaks(&texts(["x", "", "", "", "", "", ""])), Err(()));

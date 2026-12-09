@@ -621,6 +621,15 @@ mod tests {
         let all = contract::breaks(&mut *conn, &[a, b]).await.unwrap();
         assert_eq!(all[&a], own);
         assert!(!all.contains_key(&b));
+        // Tuesday 3 March 2026: that weekday's minutes and break, in one query.
+        let tuesday = NaiveDate::from_ymd_opt(2026, 3, 3).unwrap();
+        let day_terms = |who, date| contract::day_terms(&pool, who, date);
+        assert_eq!(day_terms(a, tuesday).await.unwrap(), (456, None));
+        assert_eq!(
+            day_terms(a, tuesday.pred_opt().unwrap()).await.unwrap(),
+            (456, Some(15))
+        );
+        assert_eq!(day_terms(b, tuesday).await.unwrap(), (0, None));
         contract::set_breaks(&mut conn, a, &[None; 7])
             .await
             .unwrap();

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use chrono::{Datelike, NaiveDate};
 use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
@@ -13,9 +14,6 @@ pub type Schedule = [u32; 7];
 
 /// Personal break minutes per ISO weekday, Monday first; `None` follows the site's break.
 pub type Breaks = [Option<u32>; 7];
-
-/// Highest personal break in minutes (database CHECK).
-pub const MAX_BREAK_MINUTES: u32 = 600;
 
 /// Replaces the person's schedule. Takes a connection so it can share the audit transaction.
 pub async fn set_schedule(
@@ -58,6 +56,28 @@ pub async fn schedules<'e>(
         }
     }
     Ok(out)
+}
+
+/// The contract minutes and the personal break (if given) of one person on `date`; without a
+/// schedule row `(0, None)`. One query, for the paths that look at a single day.
+pub async fn day_terms<'e>(
+    executor: impl PgExecutor<'e>,
+    person_id: Uuid,
+    date: NaiveDate,
+) -> Result<(u32, Option<u32>)> {
+    let row: Option<(i32, Option<i16>)> = sqlx::query_as(
+        "SELECT minutes, break_minutes FROM work_schedule WHERE person_id = $1 AND weekday = $2",
+    )
+    .bind(person_id)
+    .bind(date.weekday().number_from_monday() as i16)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map_or((0, None), |(minutes, personal)| {
+        (
+            u32::try_from(minutes).unwrap_or(0),
+            personal.and_then(|m| u32::try_from(m).ok()),
+        )
+    }))
 }
 
 /// Replaces the person's personal breaks; the person's schedule rows must exist (see

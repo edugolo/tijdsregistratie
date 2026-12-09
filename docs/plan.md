@@ -274,7 +274,10 @@ Encrypted columns marked 🔒.
   break_minutes (0 to 600, NULL = the break of the site): the person's own fixed break on that
   weekday. A day's break rule is the site's rule (`break_minutes` after `break_after_minutes`,
   default 30 after 6 h) with the personal minutes in place of the site's when given; the threshold
-  always stays the site's, and 0 means no break that day (`domain::BreakRule::with_personal`).
+  always stays the site's, so the personal break is deducted from that threshold (a site with
+  threshold 0 deducts it from the first minute), and 0 means no break that day
+  (`domain::BreakRule::with_personal`; the maximum is `domain::MAX_BREAK_MINUTES`). In the
+  Contract block a break of one or two digits without a colon reads as minutes (`45` is 0:45).
   Contract types carry no per-weekday data, so personal breaks are kept per person only. Day totals
   (Vandaag, Uren, Mijn uren, Opvolging, the export) and the early/late stop and forgot-to-stop
   signals all use this one rule.

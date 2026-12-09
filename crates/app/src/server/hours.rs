@@ -11,14 +11,14 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
-    BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
-    SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
+    BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MAX_BREAK_MINUTES,
+    MissingSignal, SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
     bearing_and_distance, contract_minutes_on, correction_history, free_text, margined_deviation,
     missing_signal, personal_break_on, single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
-use store::repo::contract::{self, Breaks, MAX_BREAK_MINUTES, Schedule};
+use store::repo::contract::{self, Breaks, Schedule};
 use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
 use store::repo::export_batch::{self, BatchSummary};
@@ -863,14 +863,7 @@ async fn day_stop_deviation(
     let rules = site::break_rules(env.pool).await?;
     let overrides = site::signal_overrides(env.pool).await?;
     let organisation = settings::get_settings(env.pool).await?.signals;
-    let scheduled = contract::schedules(env.pool, &[person_id])
-        .await?
-        .get(&person_id)
-        .map_or(0, |schedule| contract_minutes_on(schedule, date));
-    let personal_break = contract::breaks(env.pool, &[person_id])
-        .await?
-        .get(&person_id)
-        .and_then(|breaks| personal_break_on(breaks, date));
+    let (scheduled, personal_break) = contract::day_terms(env.pool, person_id, date).await?;
     let days_off = DaysOff::load(env.pool, date, date).await?;
     Ok(stop_deviation_of(
         &data.raw,
@@ -2838,9 +2831,45 @@ mod tests {
         set_contract(&e, &s.hr, s.emp_a, week, [Some(600); 7])
             .await
             .unwrap();
-        let dump = audit_dump(&pool).await;
-        assert!(dump.contains("break_minutes"));
-        assert!(!dump.contains("600"));
+        // The whole row: the action, the entity and exactly the field names. Every other column
+        // is an id or the time; nothing else is stored, so no value can be in the row.
+        let rows: Vec<(String, String, Vec<String>, String)> = sqlx::query_as(
+            "SELECT action, entity, changed_fields, \
+             (to_jsonb(a) - ARRAY['id', 'actor_id', 'entity_id', 'at', 'action', 'entity', \
+              'changed_fields'])::text \
+             FROM audit_log a WHERE action = 'person.contract_changed'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                "person.contract_changed".to_string(),
+                "person".to_string(),
+                vec!["work_schedule".to_string(), "break_minutes".to_string()],
+                "{}".to_string(),
+            )]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_changes_the_early_or_late_stop_of_the_day_panel(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
+        eva_one_minute_short(&pool, &k, &s).await;
+        // 485 gross minutes: 455 net with the school's 30 minutes, 485 without a break.
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [Some(0); 7])
+            .await
+            .unwrap();
+        let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
+        assert_eq!(det.stop_deviation, Some(StopDeviation::Late(29)));
     }
 
     async fn audit_count(pool: &PgPool) -> i64 {

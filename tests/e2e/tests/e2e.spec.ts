@@ -825,6 +825,10 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await panel.locator('#contract-break-3').blur();
   await expect(panel.locator('#contract-break-3')).toHaveValue('0:45');
   await panel.locator('#contract-break-4').fill('0:00');
+  // One or two digits are minutes in a break field: 10 becomes 0:10.
+  await panel.locator('#contract-break-5').fill('10');
+  await panel.locator('#contract-break-5').blur();
+  await expect(panel.locator('#contract-break-5')).toHaveValue('0:10');
   await panel.getByRole('button', { name: 'Contract opslaan' }).click();
   await expect(panel.getByText('Opgeslagen')).toBeVisible();
 
@@ -840,6 +844,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await expect(panel.locator('#contract-day-0')).toHaveValue('7:36');
   await expect(panel.locator('#contract-break-3')).toHaveValue('0:45');
   await expect(panel.locator('#contract-break-4')).toHaveValue('0:00');
+  await expect(panel.locator('#contract-break-5')).toHaveValue('0:10');
   await expect(panel.locator('#contract-break-0')).toHaveValue('');
   await panel.getByRole('button', { name: 'Toon personeelsnummer' }).click();
   await expect(panel.locator('#payroll-number')).toHaveValue('P-100');

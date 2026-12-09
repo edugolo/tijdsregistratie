@@ -9,8 +9,7 @@ use crypto::DataKeys;
 use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, Event, EventKind, Fix, GeoPoint, SignalOverrides, SignalSettings, StopDeviation,
-    ZoneStatus, apply_corrections, classify, contract_minutes_on, free_text, next_action,
-    personal_break_on, summarize_day,
+    ZoneStatus, apply_corrections, classify, free_text, next_action, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use store::repo::RepoError;
@@ -170,14 +169,7 @@ async fn stop_deviation_at(
         return Ok(None);
     };
     let date = stop.server_ts.with_timezone(&ctx.tz).date_naive();
-    let scheduled = contract::schedules(&mut *conn, &[person_id])
-        .await?
-        .get(&person_id)
-        .map_or(0, |schedule| contract_minutes_on(schedule, date));
-    let personal_break = contract::breaks(&mut *conn, &[person_id])
-        .await?
-        .get(&person_id)
-        .and_then(|breaks| personal_break_on(breaks, date));
+    let (scheduled, personal_break) = contract::day_terms(&mut *conn, person_id, date).await?;
     let days_off = DaysOff::load(&mut *conn, date, date).await?;
     let rules: HashMap<Uuid, BreakRule> =
         ctx.sites.iter().map(|s| (s.id, s.break_rule())).collect();
@@ -393,10 +385,8 @@ pub async fn today_for(
     let ctx = context(pool, keys, person_id).await?;
     let events = events_today(pool, person_id, ctx.tz, now).await?;
     let first_site = ctx.sites.first().ok_or(ClockError::NoSites)?;
-    let personal_break = contract::breaks(pool, &[person_id])
-        .await?
-        .get(&person_id)
-        .and_then(|breaks| personal_break_on(breaks, now.with_timezone(&ctx.tz).date_naive()));
+    let (_, personal_break) =
+        contract::day_terms(pool, person_id, now.with_timezone(&ctx.tz).date_naive()).await?;
     let rule = first_site.break_rule().with_personal(personal_break);
     let day: Vec<Event> = events
         .iter()
@@ -1142,6 +1132,59 @@ mod tests {
             utc(2026, 3, day, stop.0, stop.1),
         )
         .await
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_changes_the_stop_deviation_at_clock_time(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        give_contract(&pool, p, 480).await;
+        set_margin(&pool, 5).await;
+        // Tuesday 10 March: no break at all; Wednesday 11 follows the school's 30 minutes.
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_breaks(&mut conn, p, &[None, Some(0), None, None, None, None, None])
+            .await
+            .unwrap();
+        drop(conn);
+        // 07:30-16:00 is 510 gross: 510 net without a break (30 late), 480 net with the school's.
+        let own = stop_at(&pool, &k, p, 10, (16, 0)).await;
+        assert_eq!(own.stop_deviation, Some(StopDeviation::Late(30)));
+        let school = stop_at(&pool, &k, p, 11, (16, 0)).await;
+        assert_eq!(school.stop_deviation, None);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_is_used_in_the_day_overview_of_the_employee(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, p, &[480; 7])
+            .await
+            .unwrap();
+        contract::set_breaks(
+            &mut conn,
+            p,
+            &[None, Some(45), None, None, None, None, None],
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        tap(&pool, &k, p, EventKind::Start, here(), T0()).await;
+        let stop = T0() + Duration::hours(8);
+        tap(&pool, &k, p, EventKind::Stop, here(), stop).await;
+        // Tuesday: 480 gross, 45 minutes break instead of the school's 30.
+        let t = today_for(&pool, &k, p, stop + Duration::minutes(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (t.break_rule_minutes, t.break_minutes, t.worked_minutes),
+            (45, 45, 435)
+        );
+        // The next day has none of its own: the school's rule.
+        let next = today_for(&pool, &k, p, stop + Duration::days(1))
+            .await
+            .unwrap();
+        assert_eq!(next.break_rule_minutes, 30);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

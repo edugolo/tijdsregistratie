@@ -17,7 +17,9 @@ pub use correction::{
     contract_minutes_on, correction_history, deviation_minutes, margined_deviation,
     personal_break_on, stop_deviation,
 };
-pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, summarize_day};
+pub use day::{
+    Anomaly, BreakRule, DaySummary, Event, EventKind, MAX_BREAK_MINUTES, next_action, summarize_day,
+};
 pub use follow_up::{FollowUpPeriod, period_containing, previous_period};
 pub use forgot_stop::{FORGOT_STOP_GRACE_MINUTES, forgot_stop_since};
 pub use geo::{Compass8, GeoPoint, bearing_and_distance, haversine_m, round_distance_m};

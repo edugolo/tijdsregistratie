@@ -53,6 +53,10 @@ pub struct BreakRule {
     pub applies_after_minutes: u32,
 }
 
+/// Longest personal break of a weekday, in minutes (also the database CHECK on
+/// `work_schedule.break_minutes`).
+pub const MAX_BREAK_MINUTES: u32 = 600;
+
 impl BreakRule {
     /// The rule of a person's day: their own break minutes of that weekday when given (0 is no
     /// break that day), with the threshold of the site; without personal minutes the site rule.
