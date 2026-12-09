@@ -174,11 +174,24 @@ pub fn scheme(seed: &str, dark: bool) -> Result<Roles, ThemeError> {
 }
 
 fn declarations(roles: &Roles, indent: &str) -> String {
-    roles
+    let colours: String = roles
         .entries()
         .into_iter()
         .map(|(name, value)| format!("{indent}--md-{name}: {value};\n"))
-        .collect()
+        .collect();
+    let chevron = chevron_down(&roles.on_surface_variant);
+    format!("{colours}{indent}--md-select-chevron: {chevron};\n")
+}
+
+/// The Lucide `chevron-down` icon as a CSS image in the given colour: dropdowns draw it as a
+/// background image, which cannot read custom properties, so each scheme carries its own copy.
+fn chevron_down(colour: &str) -> String {
+    let stroke = colour.replace('#', "%23");
+    format!(
+        "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' \
+         fill='none' stroke='{stroke}' stroke-width='2' stroke-linecap='round' \
+         stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")"
+    )
 }
 
 /// Stylesheet with the custom properties `--md-<role>`: light on `:root`, dark when the system
@@ -275,5 +288,19 @@ mod tests {
         assert!(css.contains(":root[data-theme=\"dark\"] {"));
         assert_eq!(css.matches("--md-primary: #b6c4ff;").count(), 2);
         assert!(css.contains("--md-on-surface-variant:"));
+    }
+
+    #[test]
+    fn every_scheme_carries_a_chevron_in_its_own_colour() {
+        let css = css("#1e3a8a").unwrap();
+        assert_eq!(css.matches("--md-select-chevron: url(").count(), 3);
+        let light = scheme("#1e3a8a", false).unwrap().on_surface_variant;
+        let dark = scheme("#1e3a8a", true).unwrap().on_surface_variant;
+        assert_ne!(light, dark);
+        for colour in [light, dark] {
+            let stroke = format!("stroke='{}'", colour.replace('#', "%23"));
+            assert!(css.contains(&stroke), "{stroke}");
+        }
+        assert!(!css.contains("stroke='#"), "a raw # would end the data URL");
     }
 }
