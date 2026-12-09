@@ -13,7 +13,9 @@ use super::auth::{ApiAuth, ApiState};
 use super::error::{ApiError, ErrorBody};
 use crate::server::AppState;
 use crate::server::export::{ExportError, uncovered};
-use crate::server::hours::{MAX_PERIOD_DAYS, MAX_RANGE_DAYS, check_period, hours_of_sites};
+use crate::server::hours::{
+    DayFilters, MAX_PERIOD_DAYS, MAX_RANGE_DAYS, check_period, hours_of_sites,
+};
 use crate::server::staff::StaffEnv;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -43,6 +45,10 @@ pub struct HoursDayDto {
     pub validated: bool,
     /// An event of the day was replaced, added or voided by a correction.
     pub corrected: bool,
+    /// Code of the steering group the day's hours belong to for payroll, `null` without one. A
+    /// day belongs to the group of the site where it started, also for a key restricted to other
+    /// sites.
+    pub steering_group: Option<String>,
 }
 
 /// One person's days: those with events or corrections, plus past days with contract minutes.
@@ -117,7 +123,16 @@ pub async fn hours(
     // A restricted key only gets what was recorded at its sites, also for people who work
     // elsewhere too.
     let restrict = key.site_ids.as_ref().and(sites.as_deref());
-    let overview = hours_of_sites(&env, tz, people, query.from, query.to, now, restrict).await?;
+    let overview = hours_of_sites(
+        &env,
+        tz,
+        people,
+        query.from,
+        query.to,
+        now,
+        &DayFilters::events(restrict),
+    )
+    .await?;
     let ids: Vec<Uuid> = overview.people.iter().map(|p| p.person_id).collect();
     let payroll = person::payroll_numbers(env.pool, env.keys, &ids).await?;
     Ok(overview
@@ -138,6 +153,7 @@ pub async fn hours(
                     contract_minutes: d.contract_minutes,
                     validated: d.flags.validated,
                     corrected: d.flags.corrected,
+                    steering_group: d.steering_group_code,
                 })
                 .collect(),
         })

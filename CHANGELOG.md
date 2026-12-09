@@ -7,6 +7,72 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+### Upgrade notes
+
+- Four migrations run at startup (personal break, steering groups, steering group on export
+  batches, steering group managers); all are quick.
+- The shipped `generic-csv` and `generic-xlsx` export profiles end with two new columns
+  (`steering_group_code`, `steering_group_name`). Payroll imports that read these files by column
+  position should be checked; `verify` reports older batches of these profiles as changed.
+- Installed apps load the new version on their next start; a staff screen left open from before
+  the upgrade must be reloaded before saving a contract.
+
+### Added
+
+- Managers per steering group: HR and admins make a manager responsible for steering groups in the
+  person panel ("Verantwoordelijke van sturingsgroepen"). That manager sees and checks (with a
+  reason, never their own hours) the days of those groups on every school, in Uren under the chip
+  group "Sturingsgroepen" and in the day panel; validation stays per school. A school's manager
+  also keeps the days that were worked at their school when the person's link with it ends. This
+  never gives devices, deactivating, schools, contract, messages or Vandaag for those people.
+  Mensen lists them read only and has a steering group filter. API: `POST
+  /api/hours/overview/steering-group`, `/api/staff/people/managed-steering-groups` (and `/set`).
+
+- Steering groups ("sturingsgroepen"): admins keep a list under Instellingen › Sturingsgroepen
+  (code of 1 to 20 letters, digits or `-`, and a name), and HR and admins link a person to one in
+  the person panel: a default and, per school, an own group. A link starts today or on a chosen
+  date and never rewrites a past day; a change that reaches into validated days is refused. The
+  links themselves change no access. The API shows them (`steering_groups` in
+  `GET /api/v1/people`), sets them (`steering_group` and `site_steering_groups` in `PUT
+  /api/v1/people/{external_id}`) and lists the groups (`GET /api/v1/steering-groups`).
+- The steering group of each day: Uren shows a neutral chip with the code on every day (the
+  name as its title). A day belongs to the group of the school where it started (a day without
+  registrations to the person's default), whoever looks. Exports can have the columns
+  `steering_group_code` and `steering_group_name` (also per period, then one line per person and
+  group; the shipped `generic-csv` and `generic-xlsx` profiles end with them, so `verify` is false
+  for their older batches), and HR and admins can export per steering group under Export ›
+  Sturingsgroepen: only the days of those groups, each validated by every school worked at
+  that day.
+  From the day the organisation first links anybody, a day without any link blocks such an export
+  and any export with a steering group column (a person put in no group on purpose does not); a
+  preview of another profile only counts the days without group. An export per group without rows
+  is refused (`409 empty_export` in the API). The
+  history names the groups of a batch. API v1: `steering_group` on the days of `GET /hours` and
+  `?steering_groups=1111,2222` on `GET /exports/{profile}` (not for keys restricted to sites).
+- A personal fixed break per weekday: in the Contract block of a person, HR and admins can give
+  each weekday its own break (for example 0:15 on Monday, none on Wednesday). A day left empty
+  keeps following the break of the school, which also keeps deciding after how many hours a break
+  is deducted. Vandaag, Uren, Mijn uren, the early and late stop, the forgotten stop and the export
+  all use it.
+
+### Changed
+
+- CI tests the same code once: a push to `main` no longer runs the CI workflow next to the
+  release workflow, and the release skips the gates when the merged code is exactly what its pull
+  request already passed. Release pull requests use a `wip/release-X.Y.Z` branch, because a
+  `release/...` branch starts the release workflow before the merge.
+
+### Fixed
+
+- Settings, E-mail: "Vervangen" and "Verwijderen" under the stored password sit on one line
+  instead of two buttons stacked with a large gap.
+- Clocking on a phone waits up to 10 seconds for an accurate location instead of taking the first,
+  often coarse, reading (an iPhone with "Exacte locatie" off gave 1 to 9 km and a "Locatie
+  onzeker" flag), and a reading that stays too coarse now says so, with how to switch on the exact
+  location.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added
@@ -225,7 +291,8 @@ passkeys, roles, hours, corrections, period validation, payroll export and the A
 - Clearer export feedback: why downloading is disabled, no empty exports, and the file name and
   row count after a download.
 
-[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/edugolo/tijdsregistratie/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/edugolo/tijdsregistratie/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/edugolo/tijdsregistratie/compare/v0.0.1...v0.1.0

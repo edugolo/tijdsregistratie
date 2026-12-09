@@ -16,6 +16,7 @@ pub mod my_hours;
 pub mod push;
 pub mod setup;
 pub mod staff;
+pub mod steering_groups;
 
 use dioxus::prelude::*;
 

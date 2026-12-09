@@ -7,7 +7,7 @@ use domain::Compass8;
 use i18n_embed_fl::fl;
 
 use crate::api::hours::LocationHintDto;
-use crate::client::i18n::LANGUAGE_LOADER;
+use crate::client::i18n::{LANGUAGE_LOADER, format_distance};
 
 const VIEW: f64 = 160.0;
 const CENTRE: f64 = VIEW / 2.0;
@@ -48,15 +48,6 @@ fn draw(hint: &LocationHintDto) -> Drawing {
         y: CENTRE - distance * cos,
         clamped,
         bearing,
-    }
-}
-
-/// "340 m" below a kilometre, "1,2 km" above.
-fn format_distance(metres: u32) -> String {
-    if metres < 1_000 {
-        format!("{metres} m")
-    } else {
-        format!("{},{} km", metres / 1_000, metres % 1_000 / 100)
     }
 }
 
@@ -161,13 +152,6 @@ mod tests {
             accuracy_m: 25,
             radius_m: 150,
         }
-    }
-
-    #[test]
-    fn distances_read_in_metres_and_kilometres() {
-        assert_eq!(format_distance(340), "340 m");
-        assert_eq!(format_distance(1_200), "1,2 km");
-        assert_eq!(format_distance(12_000), "12,0 km");
     }
 
     #[test]

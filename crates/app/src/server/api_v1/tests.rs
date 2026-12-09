@@ -564,6 +564,7 @@ fn admin_scope(f: &Fixture) -> StaffScope {
         person_id: f.admin,
         kind: ScopeKind::Admin,
         site_ids: Vec::new(),
+        steering_group_ids: Vec::new(),
     }
 }
 
@@ -663,6 +664,7 @@ async fn only_admins_manage_keys_and_input_is_validated(pool: PgPool) {
             person_id: f.carla,
             kind,
             site_ids: vec![f.site_a],
+            steering_group_ids: Vec::new(),
         };
         assert_eq!(keys::list(&pool, &scope).await, Err(StaffError::Forbidden));
         assert_eq!(
@@ -978,6 +980,7 @@ async fn export_endpoint_matches_the_server_function_and_records_a_batch(pool: P
         from: date(1),
         to: date(7),
         site_ids: &sites,
+        steering_group_ids: &[],
         basis: None,
     };
     let via_fn = file(&env, &admin_scope(&f), "generic-csv", &sel, Utc::now())
@@ -1082,6 +1085,152 @@ async fn export_endpoint_matches_the_server_function_and_records_a_batch(pool: P
     let res = bearer(&app, &format!("/api/v1/exports/generic-csv?{q}"), &k.raw).await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
     assert!(!text(res).await.contains("Anna"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hours_show_the_steering_group_and_exports_can_be_made_per_group(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = hours_fixture(&pool).await;
+    let app = router(&f, 100);
+    let group = steering_group::create(&pool, "1111", "Sturing Een")
+        .await
+        .unwrap();
+    let two = steering_group::create(&pool, "2222", "Sturing Twee")
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    steering_group::set_link(&mut conn, f.anna, None, Some(group.id), date(1), None)
+        .await
+        .unwrap();
+    steering_group::set_link(&mut conn, f.bram, None, Some(two.id), date(1), None)
+        .await
+        .unwrap();
+    drop(conn);
+    // Bram worked Tuesday at school B, which is validated too.
+    person::set_payroll_number(&pool, &f.state.keys, &f.state.blind, f.bram, Some("P002"))
+        .await
+        .unwrap();
+    for (kind, hour) in [(domain::EventKind::Start, 7), (domain::EventKind::Stop, 14)] {
+        store::repo::time_event::append(
+            &pool,
+            &f.state.keys,
+            store::repo::time_event::NewEvent {
+                person_id: f.bram,
+                kind,
+                server_ts: at(3, hour),
+                client_ts: None,
+                site_id: Some(f.site_b),
+                location: None,
+                zone_status: domain::ZoneStatus::InZone,
+                source: "personal",
+            },
+        )
+        .await
+        .unwrap();
+    }
+    validate(&pool, f.site_b, &f).await;
+    let q = "from=2026-03-01&to=2026-03-07";
+    let k = key(&pool, &[ApiScope::HoursRead, ApiScope::ExportRead], None).await;
+
+    // The hours carry the code of the day's group, also for a key restricted to the site.
+    let res = bearer(&app, &format!("/api/v1/hours?{q}"), &k.raw).await;
+    let body = json(res).await;
+    assert_eq!(body[0]["days"][0]["steering_group"], "1111");
+    let a_only = key(
+        &pool,
+        &[ApiScope::HoursRead, ApiScope::ExportRead],
+        Some(&[f.site_a]),
+    )
+    .await;
+    let res = bearer(&app, &format!("/api/v1/hours?{q}"), &a_only.raw).await;
+    assert_eq!(json(res).await[0]["days"][0]["steering_group"], "1111");
+
+    // An export per steering group (codes, any case) holds Anna's day with the group columns.
+    let res = bearer(
+        &app,
+        &format!("/api/v1/exports/generic-csv?{q}&steering_groups=1111"),
+        &k.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = text(res).await;
+    assert!(body.contains("P001;Anna Voorbeeld;;2026-03-02"), "{body}");
+    assert!(body.contains(";1111;Sturing Een\r\n"), "{body}");
+    let batch: (Vec<Uuid>, Option<Vec<Uuid>>) = sqlx::query_as(
+        "SELECT site_ids, steering_group_ids FROM export_batch WHERE api_key_id = $1",
+    )
+    .bind(k.key.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(batch, (Vec::new(), Some(vec![group.id])));
+    // Another group holds the day of somebody else, and none of Anna's.
+    let res = bearer(
+        &app,
+        &format!("/api/v1/exports/generic-csv?{q}&steering_groups=2222"),
+        &k.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = text(res).await;
+    assert!(body.contains("P002;Bram Voorbeeld;;2026-03-03"), "{body}");
+    assert!(!body.contains("P001"), "{body}");
+
+    // Not for a key restricted to sites; not together with a site; unknown codes are invalid.
+    let res = bearer(
+        &app,
+        &format!("/api/v1/exports/generic-csv?{q}&steering_groups=1111"),
+        &a_only.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    for bad in [
+        format!("steering_groups=1111&site={}", f.site_a),
+        "steering_groups=9999".to_string(),
+        "steering_groups=".to_string(),
+        "steering_groups=1111,".to_string(),
+    ] {
+        let res = bearer(
+            &app,
+            &format!("/api/v1/exports/generic-csv?{q}&{bad}"),
+            &k.raw,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_export_per_steering_group_without_rows_is_refused_with_its_own_code(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = hours_fixture(&pool).await;
+    let app = router(&f, 100);
+    let group = steering_group::create(&pool, "1111", "Sturing Een")
+        .await
+        .unwrap();
+    steering_group::create(&pool, "3333", "Sturing Drie")
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    steering_group::set_link(&mut conn, f.anna, None, Some(group.id), date(1), None)
+        .await
+        .unwrap();
+    drop(conn);
+    let k = key(&pool, &[ApiScope::ExportRead], None).await;
+    // Group 3333 has nobody: nothing to export, nothing recorded.
+    let res = bearer(
+        &app,
+        "/api/v1/exports/generic-csv?from=2026-03-01&to=2026-03-07&steering_groups=3333",
+        &k.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "empty_export");
+    let batches: i64 = sqlx::query_scalar("SELECT count(*) FROM export_batch")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(batches, 0);
 }
 
 fn upsert_body(name: &str, role: &str, sites: &[Uuid], active: bool) -> Value {
@@ -1767,7 +1916,10 @@ async fn openapi_lists_hours_periods_exports_and_the_people_upsert(pool: PgPool)
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(params, ["profile", "from", "to", "site", "basis"]);
+    assert_eq!(
+        params,
+        ["profile", "from", "to", "site", "basis", "steering_groups"]
+    );
     let put = &spec["paths"]["/api/v1/people/{external_id}"]["put"];
     assert!(put["requestBody"].is_object());
     assert!(put["responses"]["201"].is_object() && put["responses"]["200"].is_object());
@@ -2082,4 +2234,177 @@ async fn openapi_lists_the_export_profile_operations(pool: PgPool) {
             "{schema}"
         );
     }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn steering_groups_are_listed_and_set_through_people(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(&pool, &[ApiScope::PeopleWrite, ApiScope::PeopleRead], None).await;
+    steering_group::create(&pool, "1234", "Basisschool Noord")
+        .await
+        .unwrap();
+    steering_group::create(&pool, "5678", "Basisschool Zuid")
+        .await
+        .unwrap();
+    let off = steering_group::create(&pool, "9999", "Oud").await.unwrap();
+    steering_group::set_active(&pool, off.id, false)
+        .await
+        .unwrap();
+
+    let listed = json(bearer(&app, "/api/v1/steering-groups", &k.raw).await).await;
+    let codes: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["1234", "5678", "9999"]);
+    let read_only = key(&pool, &[ApiScope::HoursRead], None).await;
+    assert_eq!(
+        bearer(&app, "/api/v1/steering-groups", &read_only.raw)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Create with a default and a group for one site; both start today.
+    let site = f.site_b.to_string();
+    let mut body = upsert_body("Dora Nieuw", "employee", &[f.site_a, f.site_b], true);
+    body["steering_group"] = "1234".into();
+    body["site_steering_groups"] = serde_json::json!({ site.clone(): "5678" });
+    let res = send(
+        &app,
+        "PUT",
+        "/api/v1/people/EXT-9",
+        &k.raw,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = json(res).await;
+    assert_eq!(created["steering_groups"]["default"], "1234");
+    let at = |v: &Value, s: Uuid| {
+        v["steering_groups"]["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["site_id"] == s.to_string())
+            .unwrap()["code"]
+            .clone()
+    };
+    assert_eq!(at(&created, f.site_b), "5678");
+    assert_eq!(
+        at(&created, f.site_a),
+        "1234",
+        "a site without its own group has the default"
+    );
+
+    // The same body again changes nothing; absent fields leave the groups alone; null clears.
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM person_steering_group")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, 2);
+    let res = send(&app, "PUT", "/api/v1/people/EXT-9", &k.raw, Some(body)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(rows().await, 2);
+    let plain = upsert_body("Dora Nieuw", "employee", &[f.site_a, f.site_b], true);
+    let res = send(
+        &app,
+        "PUT",
+        "/api/v1/people/EXT-9",
+        &k.raw,
+        Some(plain.clone()),
+    )
+    .await;
+    assert_eq!(json(res).await["steering_groups"]["default"], "1234");
+    let mut clear = plain.clone();
+    clear["steering_group"] = Value::Null;
+    clear["site_steering_groups"] = serde_json::json!({ site: null });
+    let cleared = json(send(&app, "PUT", "/api/v1/people/EXT-9", &k.raw, Some(clear)).await).await;
+    assert_eq!(cleared["steering_groups"]["default"], Value::Null);
+    assert_eq!(at(&cleared, f.site_b), Value::Null);
+
+    // An unknown or deactivated code, a site outside the person's sites and a bad code are 400.
+    for (field, value) in [
+        ("steering_group", serde_json::json!("0000")),
+        ("steering_group", serde_json::json!("9999")),
+        ("steering_group", serde_json::json!("12 3")),
+        (
+            "site_steering_groups",
+            serde_json::json!({ Uuid::new_v4().to_string(): "1234" }),
+        ),
+        ("site_steering_groups", serde_json::json!({ "x": "1234" })),
+    ] {
+        let mut bad = plain.clone();
+        bad[field] = value;
+        let res = send(&app, "PUT", "/api/v1/people/EXT-9", &k.raw, Some(bad)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+    let actions = audit_actions_of(&pool, "person.").await;
+    assert!(actions.iter().all(|a| a.starts_with("person.")));
+    let fields: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT changed_fields FROM audit_log WHERE action = 'person.updated' ORDER BY at, id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(fields[0].iter().any(|f| f == "steering_group:default"));
+    assert!(
+        fields
+            .iter()
+            .flatten()
+            .all(|f| !f.contains("Dora") && !f.contains("Noord"))
+    );
+
+    // The OpenAPI document describes the field and the endpoint.
+    let spec = json(get(&app, "/api/v1/openapi.json", &[]).await).await;
+    assert!(spec["paths"]["/api/v1/steering-groups"]["get"].is_object());
+    assert!(
+        spec["components"]["schemas"]["PersonDto"]["properties"]["steering_groups"].is_object()
+    );
+    assert!(
+        spec["components"]["schemas"]["PersonUpsert"]["properties"]["steering_group"].is_object()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restricted_key_sees_and_sets_only_its_own_sites(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(
+        &pool,
+        &[ApiScope::PeopleWrite, ApiScope::PeopleRead],
+        Some(&[f.site_a]),
+    )
+    .await;
+    let g = steering_group::create(&pool, "1234", "Noord")
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    for site in [f.site_a, f.site_b] {
+        steering_group::set_link(&mut conn, f.carla, Some(site), Some(g.id), date(1), None)
+            .await
+            .unwrap();
+    }
+    let body = json(bearer(&app, "/api/v1/people", &k.raw).await).await;
+    let carla = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Carla Voorbeeld")
+        .unwrap();
+    let sites = carla["steering_groups"]["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0]["site_id"], f.site_a.to_string());
+    // A site outside the key is refused when it is set.
+    let mut set = upsert_body("Anna Voorbeeld", "employee", &[f.site_a], true);
+    set["site_steering_groups"] = serde_json::json!({ f.site_b.to_string(): "1234" });
+    let res = send(&app, "PUT", "/api/v1/people/EXT-1", &k.raw, Some(set)).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }

@@ -212,6 +212,7 @@ mod tests {
             active: true,
             device_linked: false,
             can_manage: true,
+            site_reach: true,
             roles: roles
                 .into_iter()
                 .map(|(role, site, name)| RoleRowDto {

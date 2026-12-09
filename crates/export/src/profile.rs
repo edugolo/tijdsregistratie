@@ -89,6 +89,10 @@ pub enum Field {
     GroupName,
     #[serde(rename = "group_cost_centre")]
     GroupCostCentre,
+    #[serde(rename = "steering_group_code")]
+    SteeringGroupCode,
+    #[serde(rename = "steering_group_name")]
+    SteeringGroupName,
     #[serde(rename = "date")]
     Date,
     #[serde(rename = "start")]
@@ -119,6 +123,11 @@ pub enum Field {
 }
 
 impl Field {
+    /// Whether the column carries the steering group of the day.
+    pub fn is_steering_group(self) -> bool {
+        matches!(self, Field::SteeringGroupCode | Field::SteeringGroupName)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Field::PersonKey => "person_key",
@@ -127,6 +136,8 @@ impl Field {
             Field::SiteCode => "site_code",
             Field::GroupName => "group_name",
             Field::GroupCostCentre => "group_cost_centre",
+            Field::SteeringGroupCode => "steering_group_code",
+            Field::SteeringGroupName => "steering_group_name",
             Field::Date => "date",
             Field::Start => "start",
             Field::Stop => "stop",

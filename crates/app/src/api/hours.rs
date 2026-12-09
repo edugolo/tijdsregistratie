@@ -46,6 +46,12 @@ pub struct DayHoursDto {
     /// `worked_minutes - contract_minutes`.
     pub deviation_minutes: i32,
     pub flags: DayFlagsDto,
+    /// Code and name of the steering group the day's hours belong to for payroll; `None` without
+    /// one. A day belongs to the group of the site where it started, whoever asks.
+    #[serde(default)]
+    pub steering_group_code: Option<String>,
+    #[serde(default)]
+    pub steering_group_name: Option<String>,
 }
 
 /// One person's days (only days with events or corrections, plus past days with contract
@@ -67,6 +73,10 @@ pub struct HoursDto {
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub people: Vec<PersonHoursDto>,
+    /// Only in the overview of a steering group: the names of the sites that decide a day that is
+    /// not validated yet. Validation is per site, so those sites still have to validate.
+    #[serde(default)]
+    pub waiting_sites: Vec<String>,
 }
 
 /// Where a flagged registration happened, relative to a site. Never holds coordinates: only the
@@ -202,13 +212,28 @@ pub async fn hours_group(
     Ok(logic::hours_group(&env, &scope, from, to, group_id, chrono::Utc::now()).await?)
 }
 
+/// The days of one steering group, of everyone linked to it. Admin and HR for any group, a
+/// manager for the groups they are responsible for.
+#[post("/api/hours/overview/steering-group")]
+pub async fn hours_steering_group(
+    from: NaiveDate,
+    to: NaiveDate,
+    group_id: Uuid,
+) -> Result<HoursDto, ServerFnError> {
+    use crate::server::{app_state, auth, hours as logic, staff};
+    let scope = auth::require_staff().await?;
+    let state = app_state().await?;
+    let env = staff::StaffEnv::new(&state);
+    Ok(logic::hours_steering_group(&env, &scope, from, to, group_id, chrono::Utc::now()).await?)
+}
+
 #[post("/api/hours/day")]
 pub async fn day_detail(person_id: Uuid, date: NaiveDate) -> Result<DayDetailDto, ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::day_detail(&env, &scope, person_id, date).await?)
+    Ok(logic::day_detail(&env, &scope, person_id, date, chrono::Utc::now()).await?)
 }
 
 /// Refused (409 `period validated`) when the day lies in a validated period; reopen it first.
@@ -296,17 +321,26 @@ pub async fn reopen_exported_period(
 }
 
 /// HR and admins, on people they may manage (not admins, HR members or themselves). Contract
-/// minutes Monday first, each at most 1440.
+/// minutes Monday first, each at most 1440, and the personal break per weekday (at most 600
+/// minutes; `None` follows the break of the school).
 #[post("/api/hours/contract")]
 pub async fn set_contract(
     person_id: Uuid,
     minutes_per_weekday: [u32; 7],
+    break_per_weekday: [Option<u32>; 7],
 ) -> Result<(), ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::set_contract(&env, &scope, person_id, minutes_per_weekday).await?)
+    Ok(logic::set_contract(
+        &env,
+        &scope,
+        person_id,
+        minutes_per_weekday,
+        break_per_weekday,
+    )
+    .await?)
 }
 
 /// HR and admins, on people they may manage (not admins, HR members or themselves). 1 to 20
@@ -341,6 +375,8 @@ pub async fn set_site_cost_centre(
 pub struct ContractDto {
     /// Monday first; all zero without a contract.
     pub minutes_per_weekday: [u32; 7],
+    /// Personal break per weekday, Monday first; `None` follows the break of the school.
+    pub break_per_weekday: [Option<u32>; 7],
     pub payroll_number: Option<String>,
     /// The person's contract type, also when that type is deactivated in the meantime.
     pub contract_type_id: Option<Uuid>,

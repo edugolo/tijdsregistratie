@@ -15,15 +15,17 @@ use super::icons::{Icon, IconKind};
 use super::impersonate::{LookAlong, can_look_along, first_name};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
+use super::managed_groups::ManagedGroupsSection;
 use super::map::{
     grantable_roles, highest_role, is_organisation_role, matches_query, person_sites, role_label,
     shown_schools, toggle_site,
 };
 use super::messages::{LIST_VIEW, MESSAGES_VIEW, MessagesView, is_messages_view};
+use super::person_steering::SteeringSection;
 use super::unsaved::use_unsaved_guard;
 use crate::api::staff::{
-    PersonRowDto, RoleDto, SiteOption, add_member, delete_person, people as fetch_people,
-    revoke_devices, set_person_active, set_person_role, set_person_sites,
+    PersonRowDto, RoleDto, SiteOption, SteeringGroupOption, add_member, delete_person,
+    people as fetch_people, revoke_devices, set_person_active, set_person_role, set_person_sites,
 };
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -40,7 +42,8 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
     let mut selected = use_signal(|| Uuid::parse_str(&open).ok());
     let mut adding = use_signal(|| false);
     let guard = use_unsaved_guard();
-    let list = use_loaded(move || fetch_people(site_filter()));
+    let mut group_filter = use_signal(|| None::<Uuid>);
+    let list = use_loaded(move || fetch_people(site_filter(), group_filter()));
     let rows = list.get();
 
     let visible: Vec<PersonRowDto> = rows
@@ -89,6 +92,29 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                         on_click: {
                             let id = site.id;
                             move |_| site_filter.set(Some(id))
+                        },
+                    }
+                }
+            }
+        }
+    };
+    // The steering group filter: the people whose steering group is that one today.
+    let steering_filter = rsx! {
+        if !ctx.steering_groups.is_empty() {
+            div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "people-steering-filter"),
+                FilterChip {
+                    label: fl!(LANGUAGE_LOADER, "people-all-steering"),
+                    active: group_filter().is_none(),
+                    on_click: move |_| group_filter.set(None),
+                }
+                for group in ctx.steering_groups.iter() {
+                    FilterChip {
+                        key: "{group.id}",
+                        label: format!("{} · {}", group.code, group.name),
+                        active: group_filter() == Some(group.id),
+                        on_click: {
+                            let id = group.id;
+                            move |_| group_filter.set(Some(id))
                         },
                     }
                 }
@@ -152,6 +178,7 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                     oninput: move |e| query.set(e.value()),
                 }
                 {filter}
+                {steering_filter}
             }
             div { class: if panel_open { "st-split st-split-open" } else { "st-split" },
                 div { class: "st-split-main",
@@ -175,6 +202,7 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                         person,
                         sites: ctx.sites.clone(),
                         grantable,
+                        steering_groups: ctx.steering_groups.clone(),
                         can_view_all: ctx.can_view_all_sites(),
                         on_close: move |_| guard.run(move || selected.set(None)),
                         on_changed: move |_| list.reload(),
@@ -476,6 +504,7 @@ fn PersonPanel(
     person: PersonRowDto,
     sites: Vec<SiteOption>,
     grantable: Vec<RoleDto>,
+    steering_groups: Vec<SteeringGroupOption>,
     can_view_all: bool,
     is_self: bool,
     can_look_along: bool,
@@ -491,6 +520,11 @@ fn PersonPanel(
     let role = highest_role(&person);
     let chosen = person_sites(&person);
     let manageable = person.can_manage;
+    let sites_key = chosen
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     // Staff may have several devices (phone and desktop); employees keep exactly one.
     let multiple_devices = role != RoleDto::Employee;
     // Only admins and HR change roles, and only on people they may manage. The current role is
@@ -534,7 +568,7 @@ fn PersonPanel(
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-read-only")} }
             }
             // Nobody writes to themselves or to someone who is deactivated (the server refuses).
-            if person.active && !is_self {
+            if person.active && !is_self && person.site_reach {
                 section { class: "st-panel-section",
                     Link {
                         class: "st-btn st-btn-tonal",
@@ -698,6 +732,24 @@ fn PersonPanel(
                 }
             }
 
+            if !is_organisation_role(role) && person.site_reach {
+                // Keyed on the schools too: the block lists them, so it loads again when they change.
+                SteeringSection {
+                    key: "{id}-{sites_key}",
+                    person_id: id,
+                    can_edit: can_view_all && manageable,
+                }
+            }
+
+            if can_view_all && manageable && role == RoleDto::Manager {
+                ManagedGroupsSection {
+                    key: "{id}",
+                    person_id: id,
+                    name: person.name.clone(),
+                    groups: steering_groups.clone(),
+                }
+            }
+
             if can_view_all {
                 ContractSection { key: "{id}", person_id: id, can_manage: manageable }
             }
@@ -791,7 +843,11 @@ fn SiteToggle(name: String, on: bool, disabled: bool, on_toggle: EventHandler<bo
 /// A question with "Ja" and "Nee", for a change that is asked about before it is saved. Focus
 /// moves to "Nee" when it appears, so the safe answer is one key press away.
 #[component]
-fn ConfirmBar(text: String, on_cancel: EventHandler<()>, on_confirm: EventHandler<()>) -> Element {
+pub(super) fn ConfirmBar(
+    text: String,
+    on_cancel: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
     rsx! {
         div {
             class: "st-notice st-notice-warn",

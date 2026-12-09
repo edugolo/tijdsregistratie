@@ -21,6 +21,7 @@ pub mod hours;
 pub mod keys;
 pub mod people;
 pub mod profiles;
+pub mod steering_groups;
 
 use axum::Extension;
 use axum::Router;
@@ -78,6 +79,9 @@ impl Modify for SecurityAddon {
         people::PersonDto,
         people::PersonUpsert,
         people::WritableRole,
+        people::PersonSteeringGroups,
+        people::SiteSteeringGroup,
+        steering_groups::SteeringGroupDto,
         exports::BasisParam,
         profiles::ProfileDto,
         profiles::ProfileBody,
@@ -95,6 +99,7 @@ fn build_parts() -> (Router, utoipa::openapi::OpenApi) {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(people::list_people))
         .routes(routes!(people::put_person))
+        .routes(routes!(steering_groups::list_steering_groups))
         .routes(routes!(hours::get_hours))
         .routes(routes!(hours::get_periods))
         .routes(routes!(exports::get_export))

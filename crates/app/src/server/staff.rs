@@ -2,7 +2,7 @@
 //! explicit [`StaffScope`] (resolved by `auth`), so the logic is testable without a session, and
 //! checks site and person scope itself. Errors are generic towards the client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -11,12 +11,13 @@ use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, EffectiveEvent, Event, EventKind, FORGOT_STOP_GRACE_MINUTES, MissingSignal,
     StopDeviation, ZoneStatus, apply_corrections, contract_minutes_on, forgot_stop_since,
-    missing_signal, summarize_day,
+    missing_signal, personal_break_on, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::correction::CorrectionRow;
 use store::repo::role::{self, Role, ScopeKind, StaffScope};
 use store::repo::site::{self, Site, SiteInput, ZonePolicy};
+use store::repo::steering_group;
 use store::repo::time_event::{self, EventRow};
 use store::repo::{audit, clock_note, contract, correction, enrollment, passkey, person, settings};
 use uuid::Uuid;
@@ -25,11 +26,11 @@ use super::AppState;
 use super::days_off::DaysOff;
 use super::session::Reauth;
 use super::signals::StopContext;
-use super::{hours, signals, site_groups};
+use super::{hours, signals, site_groups, steering_groups};
 use crate::api::staff::{
     DeviceDto, EnrollStateDto, EnrollmentDto, NoticeAudience, PersonRowDto, RoleDto, RoleRowDto,
-    SiteFormDto, SiteOption, SiteRowDto, StaffContext, TeamMemberDto, TodayOverviewDto,
-    TodayRowDto, TodayStatusDto,
+    SiteFormDto, SiteOption, SiteRowDto, StaffContext, SteeringGroupOption, TeamMemberDto,
+    TodayOverviewDto, TodayRowDto, TodayStatusDto,
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -95,10 +96,15 @@ impl From<StaffError> for ServerFnError {
             StaffError::Conflict(_) => (409, "conflict"),
             StaffError::Internal => (500, "internal error"),
         };
+        // A conflict says what clashed (a fixed word, never data), so a form can name it.
+        let details = match e {
+            StaffError::Conflict(what) => Some(serde_json::Value::String(what.to_string())),
+            _ => None,
+        };
         ServerFnError::ServerError {
             message: message.to_string(),
             code,
-            details: None,
+            details,
         }
     }
 }
@@ -520,6 +526,7 @@ pub async fn staff_context(env: &StaffEnv<'_>, scope: &StaffScope) -> Result<Sta
         is_hr: scope.is_hr(),
         sites,
         groups: site_groups::options(env, scope).await?,
+        steering_groups: steering_groups::options(env, scope).await?,
         timezone: settings::get_settings(env.pool)
             .await?
             .timezone
@@ -566,6 +573,7 @@ pub(super) async fn day_statuses(
     let overrides = site::signal_overrides(env.pool).await?;
     let employee_sites = hours::employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let personal_breaks = contract::breaks(env.pool, ids).await?;
     let rules = site::break_rules(env.pool).await?;
     let created = person::created_at(env.pool, ids).await?;
     let local = now.with_timezone(&tz);
@@ -668,6 +676,9 @@ pub(super) async fn day_statuses(
             let scheduled = schedules
                 .get(&t.id)
                 .map_or(0, |s| contract_minutes_on(s, today));
+            let personal_break = personal_breaks
+                .get(&t.id)
+                .and_then(|breaks| personal_break_on(breaks, today));
             let contract_minutes = days_off.contract_minutes(scheduled, today, site, t.own_sites);
             let day_off = days_off.covering(today, site, t.own_sites).is_some();
             let plain: Vec<Event> = t.effective.iter().map(|e| e.event).collect();
@@ -712,6 +723,7 @@ pub(super) async fn day_statuses(
                             overrides: &overrides,
                             organisation: &settings.signals,
                             days_off: &days_off,
+                            personal_break,
                         },
                         date,
                         scheduled,
@@ -724,7 +736,7 @@ pub(super) async fn day_statuses(
             };
             let forgot_stop = forgot_stop_since(
                 &plain,
-                &signals::break_rule_of(&t.mine, t.own_sites, &rules),
+                &signals::break_rule_of(&t.mine, t.own_sites, &rules).with_personal(personal_break),
                 if existed { contract_minutes } else { 0 },
                 &apply,
                 FORGOT_STOP_GRACE_MINUTES,
@@ -1348,26 +1360,49 @@ async fn site_names(env: &StaffEnv<'_>) -> Result<HashMap<Uuid, String>> {
         .collect())
 }
 
-/// Everyone in scope, optionally limited to one site. Admins and HR see all people; managers see the
-/// people with any role at one of their sites. `can_manage` tells whether the caller may run
-/// identity actions on that person (the server checks again on every action).
+/// Everyone in scope, optionally limited to one site or to the people whose steering group is
+/// `group_filter` today. Admins and HR see all people; managers see the people with any role at
+/// one of their sites, and read only the people whose steering group today is one they are
+/// responsible for (a group filter outside those is `Forbidden`). `can_manage` tells whether the
+/// caller may run identity actions on that person (the server checks again on every action).
 pub async fn people(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     site_filter: Option<Uuid>,
+    group_filter: Option<Uuid>,
+    now: DateTime<Utc>,
 ) -> Result<Vec<PersonRowDto>> {
     if let Some(id) = site_filter {
         check_site(scope, id)?;
     }
+    if let Some(id) = group_filter
+        && !scope.can_view_all_sites()
+        && !scope.steering_group_ids.contains(&id)
+    {
+        return Err(StaffError::Forbidden);
+    }
+    let by_group: Option<HashSet<Uuid>> = match group_filter {
+        Some(id) => Some(people_in_groups_today(env, &[id], now).await?),
+        None => None,
+    };
+    let by_scope_group: HashSet<Uuid> = if scope.can_view_all_sites() {
+        HashSet::new()
+    } else {
+        people_in_groups_today(env, &scope.steering_group_ids, now).await?
+    };
     let names = site_names(env).await?;
     let mut rows = Vec::new();
     for p in person::list_all_people(env.pool, env.keys).await? {
         let roles = role::roles_of(env.pool, p.id).await?;
         let at = |site: Uuid| roles.iter().any(|r| r.site_id == Some(site));
-        if !scope.can_view_all_sites() && !scope.site_ids.iter().any(|s| at(*s)) {
+        let by_site = scope.site_ids.iter().any(|s| at(*s));
+        if !scope.can_view_all_sites() && !by_site && !by_scope_group.contains(&p.id) {
             continue;
         }
         if site_filter.is_some_and(|id| !at(id)) {
+            continue;
+        }
+        if by_group.as_ref().is_some_and(|set| !set.contains(&p.id)) {
             continue;
         }
         rows.push(PersonRowDto {
@@ -1376,6 +1411,7 @@ pub async fn people(
             active: p.active,
             device_linked: passkey::count_active(env.pool, p.id).await? > 0,
             can_manage: may_manage(scope, &roles),
+            site_reach: scope.can_view_all_sites() || by_site,
             roles: roles
                 .iter()
                 .map(|r| RoleRowDto {
@@ -1387,6 +1423,19 @@ pub async fn people(
         });
     }
     Ok(rows)
+}
+
+/// The people whose steering group today is one of `groups`, among those ever linked to one.
+async fn people_in_groups_today(
+    env: &StaffEnv<'_>,
+    groups: &[Uuid],
+    now: DateTime<Utc>,
+) -> Result<HashSet<Uuid>> {
+    let tz = settings::get_settings(env.pool).await?.timezone;
+    let ids = steering_group::people_ever_in(env.pool, groups).await?;
+    hours::people_in_groups_on(env, tz, &ids, groups, hours::local_date(tz, now), now)
+        .await
+        .map_err(|_| StaffError::Internal)
 }
 
 /// Sets the single role of a person. Admins may set any role; HR only employee or manager, and
@@ -1457,15 +1506,113 @@ async fn set_person_role_gap(
         }
     }
     let detail = format!("role:{}", role_of_dto(new).as_str());
+    let mut fields = vec!["role".to_string(), detail];
+    fields.extend(clear_managed_groups_if_no_manager(&mut tx, person_id, by).await?);
+    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
     audit(
         &mut *tx,
         scope,
         "role.changed",
         "person",
         person_id,
-        &["role", &detail],
+        &fields,
     )
     .await?;
+    commit(tx).await
+}
+
+/// Without the manager role there is nothing to be responsible for: when the roles, read again
+/// on this connection, hold no manager role, the person's steering group rows go, in the same
+/// transaction as the role change, so the next request already sees no reach through a group.
+/// Call it from every mutation that can remove a manager role. Returns the `removed:<id>` audit
+/// fields of the groups that went.
+async fn clear_managed_groups_if_no_manager(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    by: Option<Uuid>,
+) -> Result<Vec<String>> {
+    if role::roles_of(&mut *conn, person_id)
+        .await?
+        .iter()
+        .any(|r| r.role == Role::Manager)
+    {
+        return Ok(Vec::new());
+    }
+    let (_, removed) = steering_group::set_managed(conn, person_id, &[], by).await?;
+    Ok(removed
+        .iter()
+        .map(|id| format!("removed_managed_group:{id}"))
+        .collect())
+}
+
+/// The steering groups a person is responsible for as a manager (also deactivated ones), for the
+/// person panel. Admins and HR only; an unknown person is `NotFound`.
+pub async fn managed_steering_groups(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+) -> Result<Vec<SteeringGroupOption>> {
+    if !scope.can_view_all_sites() {
+        return Err(StaffError::Forbidden);
+    }
+    person::get_person(env.pool, env.keys, person_id)
+        .await?
+        .ok_or(StaffError::NotFound)?;
+    let managed = steering_group::managed_by(env.pool, person_id).await?;
+    steering_groups::options_of(env, false, &managed).await
+}
+
+/// Makes `group_ids` the steering groups a manager is responsible for: they see and check the days
+/// of those groups on every site (never identity, contract or messages). Admins and HR, on people
+/// they may manage (see [`may_manage`]), who hold the manager role (`Invalid("role")` otherwise);
+/// a group that is new for the person must exist and be active (`Conflict("inactive")`), one the
+/// person already has may stay. Everything is checked inside the transaction, under the
+/// admin-change lock; the audit row (only written for a change) holds `added:<id>` and
+/// `removed:<id>`.
+pub async fn set_managed_steering_groups(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+    group_ids: Vec<Uuid>,
+) -> Result<()> {
+    if !scope.can_view_all_sites() {
+        return Err(StaffError::Forbidden);
+    }
+    let mut tx = begin(env).await?;
+    role::lock_admin_changes(&mut tx).await?;
+    let roles = roles_for_change(env, scope, &mut tx, person_id).await?;
+    if !roles.iter().any(|r| r.role == Role::Manager) {
+        return Err(StaffError::Invalid("role"));
+    }
+    let current = steering_group::managed_by(&mut *tx, person_id).await?;
+    // Only a group that is new for the person must be active; `set_managed` does the rest.
+    for id in group_ids.iter().filter(|id| !current.contains(id)) {
+        let group = steering_group::get_for_share(&mut tx, *id)
+            .await?
+            .ok_or(StaffError::NotFound)?;
+        if !group.active {
+            return Err(StaffError::Conflict("inactive"));
+        }
+    }
+    let (added, removed) =
+        steering_group::set_managed(&mut tx, person_id, &group_ids, Some(scope.person_id)).await?;
+    if !added.is_empty() || !removed.is_empty() {
+        let fields: Vec<String> = added
+            .iter()
+            .map(|id| format!("added:{id}"))
+            .chain(removed.iter().map(|id| format!("removed:{id}")))
+            .collect();
+        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+        audit(
+            &mut *tx,
+            scope,
+            "person.steering_groups_managed_changed",
+            "person",
+            person_id,
+            &fields,
+        )
+        .await?;
+    }
     commit(tx).await
 }
 
@@ -1553,6 +1700,9 @@ async fn set_person_sites_gap(
             details.push(format!("added:{site}"));
         }
     }
+    details.extend(
+        clear_managed_groups_if_no_manager(&mut tx, person_id, Some(scope.person_id)).await?,
+    );
     if details.len() > 1 {
         let fields: Vec<&str> = details.iter().map(String::as_str).collect();
         audit(
@@ -2070,6 +2220,38 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_decides_when_a_forgotten_stop_is_nudged(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // The test day lies in the past: the person existed long before it.
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00' WHERE id = $1")
+            .bind(s.emp_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, s.emp_a, &[480; 7])
+            .await
+            .unwrap();
+        insert_event(&pool, s.emp_a, s.site_a, "start", ts(7, 30)).await;
+        // 07:30-16:15 is 525 gross: 495 net with the school's 30 minutes, which is short of the
+        // contract plus the grace; without a break it is 525, which is past it.
+        let now = ts(16, 15);
+        let nudge = || async { day_statuses(&e, &[s.emp_a], now).await.unwrap()[0].forgot_stop };
+        assert_eq!(nudge().await, None);
+        // Tuesday: no break.
+        contract::set_breaks(
+            &mut conn,
+            s.emp_a,
+            &[None, Some(0), None, None, None, None, None],
+        )
+        .await
+        .unwrap();
+        assert_eq!(nudge().await, Some(ts(7, 30)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn today_overview_none_is_limited_to_the_scope(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
@@ -2369,16 +2551,18 @@ mod tests {
             .await
             .unwrap();
         // Admin: everyone, optionally by site.
-        let all = people(&e, &s.admin, None).await.unwrap();
+        let all = people(&e, &s.admin, None, None, Utc::now()).await.unwrap();
         assert_eq!(all.len(), 5);
-        let in_b = people(&e, &s.admin, Some(s.site_b)).await.unwrap();
+        let in_b = people(&e, &s.admin, Some(s.site_b), None, Utc::now())
+            .await
+            .unwrap();
         let mut ids: Vec<_> = in_b.iter().map(|p| p.id).collect();
         ids.sort();
         let mut want = vec![s.emp_b, both];
         want.sort();
         assert_eq!(ids, want);
         // Manager of A: the people of A, read-only for managers and for people of other sites too.
-        let mine = people(&e, &s.mgr_a, None).await.unwrap();
+        let mine = people(&e, &s.mgr_a, None, None, Utc::now()).await.unwrap();
         let row = |id| mine.iter().find(|p| p.id == id).unwrap();
         assert_eq!(mine.len(), 3);
         assert!(!mine.iter().any(|p| p.id == s.emp_b));
@@ -2387,7 +2571,9 @@ mod tests {
         assert!(!row(s.mgr_a_id).can_manage);
         assert!(all.iter().all(|p| p.can_manage));
         assert_eq!(
-            people(&e, &s.mgr_a, Some(s.site_b)).await.unwrap_err(),
+            people(&e, &s.mgr_a, Some(s.site_b), None, Utc::now())
+                .await
+                .unwrap_err(),
             StaffError::Forbidden
         );
     }
@@ -2808,6 +2994,37 @@ mod tests {
         .unwrap();
         assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
         // An export of another school does not concern a person of this one.
+        delete_person(&e, &s.admin, s.emp_b, fresh()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_in_an_exported_steering_group_period_is_refused(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let group = store::repo::steering_group::create(&pool, "1111", "Sturing Een")
+            .await
+            .unwrap()
+            .id;
+        let mut conn = pool.acquire().await.unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        store::repo::steering_group::set_link(&mut conn, s.emp_a, None, Some(group), day, None)
+            .await
+            .unwrap();
+        drop(conn);
+        // An export per steering group has no sites of its own.
+        sqlx::query(
+            "INSERT INTO export_batch (profile, profile_sha256, period_from, period_to, \
+             site_ids, steering_group_ids, time_basis, row_count, sha256) \
+             VALUES ('generic-csv', repeat('a', 64), '2026-01-01', current_date, '{}', $1, \
+             'registered', 0, repeat('b', 64))",
+        )
+        .bind(vec![group])
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
+        // Somebody without a link to that group is not in the export.
         delete_person(&e, &s.admin, s.emp_b, fresh()).await.unwrap();
     }
 
@@ -3534,7 +3751,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7])
+        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7], [None; 7])
             .await
             .unwrap();
         let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
@@ -3572,7 +3789,7 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7])
+        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7], [None; 7])
             .await
             .unwrap();
         let day = |d: u32| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
@@ -4427,7 +4644,7 @@ mod tests {
             Act::ViewToday => today_overview(e, scope, Some(site_a), Utc::now())
                 .await
                 .map(drop),
-            Act::ListPeople => people(e, scope, None).await.map(drop),
+            Act::ListPeople => people(e, scope, None, None, Utc::now()).await.map(drop),
             Act::AddEmployee => add(RoleDto::Employee, Some(site_a)).await.map(drop),
             Act::AddManager => add(RoleDto::Manager, Some(site_a)).await.map(drop),
             Act::AddHr => add(RoleDto::Hr, None).await.map(drop),
@@ -4556,7 +4773,7 @@ mod tests {
         assert_eq!(ctx.sites.len(), 2);
         let today = today_overview(&e, &w.hr, None, Utc::now()).await.unwrap();
         assert_eq!(today.not_started, 2, "both schools' employees are counted");
-        let all = people(&e, &w.hr, None).await.unwrap();
+        let all = people(&e, &w.hr, None, None, Utc::now()).await.unwrap();
         let hr_row = all.iter().find(|p| p.id == w.hr.person_id).unwrap();
         assert!(!hr_row.can_manage, "HR may view but not manage HR people");
         let emp_row = all.iter().find(|p| p.id == w.s.emp_b).unwrap();

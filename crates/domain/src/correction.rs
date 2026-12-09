@@ -214,6 +214,11 @@ pub fn contract_minutes_on(schedule: &[u32; 7], date: NaiveDate) -> u32 {
     schedule[date.weekday().num_days_from_monday() as usize]
 }
 
+/// The person's own break minutes of `date`, if given; `breaks` is Monday first.
+pub fn personal_break_on(breaks: &[Option<u32>; 7], date: NaiveDate) -> Option<u32> {
+    breaks[date.weekday().num_days_from_monday() as usize]
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -587,6 +592,20 @@ mod tests {
         );
         let sunday = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
         assert_eq!(contract_minutes_on(&schedule, sunday), 0);
+    }
+
+    #[test]
+    fn personal_break_follows_the_weekday_monday_first() {
+        let breaks = [Some(15), None, Some(0), None, None, None, Some(30)];
+        let monday = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+        assert_eq!(personal_break_on(&breaks, monday), Some(15));
+        assert_eq!(personal_break_on(&breaks, monday.succ_opt().unwrap()), None);
+        assert_eq!(
+            personal_break_on(&breaks, monday.succ_opt().unwrap().succ_opt().unwrap()),
+            Some(0)
+        );
+        let sunday = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        assert_eq!(personal_break_on(&breaks, sunday), Some(30));
     }
 
     fn day_events(start_h: u32, start_m: u32, stop_h: u32, stop_m: u32) -> Vec<Event> {

@@ -134,7 +134,7 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
   revoke devices and deactivate, but not for people who hold the admin or HR role (those are
   view-only for HR). Settings, sites, branding and geocoding stay admin only; HR only gets
   "Weergave" under Instellingen. HR does not count as a working admin for the lockout protection.
-  The scope is `StaffScope { kind: Admin | Hr | Manager, site_ids }` with `can_view_all_sites()`,
+  The scope is `StaffScope { kind: Admin | Hr | Manager, site_ids, steering_group_ids }` with `can_view_all_sites()`,
   `can_manage_settings()` and `can_grant_role(role)`; future hour views and exports for all sites
   check `can_view_all_sites()`.
 - Removing a person (decided 2026-12-08): `delete_person` deletes a person that was added or linked
@@ -159,8 +159,18 @@ i18n: i18n-embed + `fl!`. Messages live in `crates/app/i18n/<locale>/app.ftl`; a
 
 ## 5. Location control
 
-- Read once at start/stop: `getCurrentPosition({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 })`.
-  No tracking in between.
+- Read at start/stop: `watchPosition({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 })`
+  for at most 10 s. The reading with the smallest accuracy radius is kept; the wait ends at once
+  at an accuracy of 100 m or better, or when permission is refused, and otherwise sends the best
+  reading seen at 10 s. The first reading on a phone is often coarse (an iPhone with "Exacte
+  locatie" off reports 1 to 9 km), so one reading is not enough. The watch is always cleared
+  and nothing runs in between: no tracking.
+- When the zone status is `uncertain` the employee sees the accuracy ("Je locatie is maar tot op
+  3,0 km nauwkeurig.") and how to fix it: on an iPhone "Zet ‘Exacte locatie’ aan" under
+  Instellingen > Privacy en beveiliging > Locatievoorzieningen > Safari-websites (the app on the
+  home screen uses the same entry), elsewhere "Geef je browser toegang tot je exacte locatie".
+  The `block` policy refusal (`clock-uncertain`) carries the same guidance. The zone rule and its
+  thresholds are unchanged.
 - The server computes the haversine distance to each site the person is linked to and sets
   `zone_status`: `in_zone` | `out_of_zone` | `uncertain` (accuracy worse than threshold) |
   `no_location` (denied or timeout).
@@ -260,7 +270,17 @@ Encrypted columns marked 🔒.
 - `message_receipt` — message_id → message, person_id → person, read_at; primary key (message_id,
   person_id); append-only.
 - `audit_log` — id, actor_id, action, entity, entity_id, changed_fields, at (no plaintext personal data)
-- `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday
+- `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday;
+  break_minutes (0 to 600, NULL = the break of the site): the person's own fixed break on that
+  weekday. A day's break rule is the site's rule (`break_minutes` after `break_after_minutes`,
+  default 30 after 6 h) with the personal minutes in place of the site's when given; the threshold
+  always stays the site's, so the personal break is deducted from that threshold (a site with
+  threshold 0 deducts it from the first minute), and 0 means no break that day
+  (`domain::BreakRule::with_personal`; the maximum is `domain::MAX_BREAK_MINUTES`). In the
+  Contract block a break of one or two digits without a colon reads as minutes (`45` is 0:45).
+  Contract types carry no per-weekday data, so personal breaks are kept per person only. Day totals
+  (Vandaag, Uren, Mijn uren, Opvolging, the export) and the early/late stop and forgot-to-stop
+  signals all use this one rule.
 - `day_off` — id, site_id (NULL = the whole organisation), first_day, last_day (inclusive local dates,
   last >= first, at most 366 days), label (2 to 80 characters, plaintext configuration like a site
   name), created_at, created_by; index on (first_day, last_day). Deletable (configuration, not a time
@@ -300,6 +320,19 @@ Encrypted columns marked 🔒.
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
   API (`GET /people`).
+- `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, the first a letter or digit, unique without regard to case), name (1 to
+  100 chars on one line, unique without regard to case), active, created_at. Organisation
+  configuration in plaintext, not personal data; separate from the cost centre of a site or a
+  group of sites. See "Steering groups".
+- `person_steering_group` — id, person_id, site_id (nullable: NULL is the person's default),
+  steering_group_id (nullable: "as the default" on a site row, "none" on a default row; the foreign
+  key refuses deleting a group in use), valid_from (date), created_by (nullable: NULL for an API key), created_at;
+  `UNIQUE NULLS NOT DISTINCT (person_id, site_id, valid_from)` (PostgreSQL 15 or later). Ids and
+  dates only. The links of a person without history go with them (`SETUP_DELETES`).
+- `export_batch.steering_group_ids` — uuid[], NULL for an export per site; a batch per steering
+  group has an empty `site_ids` (the check is `cardinality(site_ids) > 0 OR steering_group_ids`
+  non-empty) and keeps the sites it relied on in `validated_site_ids`, so a reopen of such a
+  site supersedes it like any other batch.
 - `export_batch_supersession` — id, batch_id (unique, references `export_batch`), superseded_at,
   superseded_by, reason_enc 🔒 (`Encrypted<String>`, associated data `export_batch_supersession ||
   reason || id`); **append-only**, no `TRUNCATE`. A period that was exported is locked: HR's reopen
@@ -671,6 +704,150 @@ unchanged (a group has no coordinates). The UI word for a site stays "vestiging"
   the shipped profiles `generic-csv` and `generic-xlsx` end with these two columns. API v1
   `GET /periods` returns them per site next to `cost_centre`.
 
+## Steering groups
+
+A steering group ("sturingsgroep") says to which school the hours of a day belong for the payroll
+processing, for example the code of the social secretariat (tables `steering_group` and
+`person_steering_group`; migration `steering_group`). It is separate from `site.cost_centre` and
+`site_group.cost_centre`, which belong to a place and keep their export fields. Built in three
+steps; the first is the configuration and the links of people, the second the group per day in
+hours, export and API (below). Validation stays per site; manager scope is step 3 (below).
+
+Decisions:
+
+- The code is organisation configuration, not fixed to 4 digits: 1 to 20 letters, digits or `-` (the first a
+  letter or digit), unique without regard to case, no encryption (like contract types). Name: 1 to 100 characters,
+  unique without regard to case.
+- Person links are versioned with `valid_from`, so a change never rewrites a past day. The rule
+  for day D at site S (`domain::steering_group_on`): the latest link of (person, S) valid on D;
+  a site link without group means "as the default"; otherwise the latest default link valid on D;
+  a default link without group means none. `domain::day_steering_group` adds the day's site
+  (`signals::day_site`, the first effective event) and for a day without registrations the
+  default, else the group all the person's sites agree on, else none. The employee chooses
+  nothing when clocking. A day with work at two schools goes wholly to the first site's group.
+- A code cannot change once a link uses it (409 `code_in_use`); deactivating keeps every link and
+  only active groups can be newly assigned; delete is only possible while unused (409 `in_use`;
+  the foreign key is a second guard).
+- Validation stays per site. Managers stay site based; only HR and admins set links (the same
+  person rules as payroll number and contract type: not admins, HR members or themselves),
+  managers see them read only on people at their sites, and only the schools they manage (the
+  default row is always shown, `person_links`).
+
+Server (`server::steering_groups`): admins manage the groups (`steering_group.created`,
+`.updated` with the changed fields `code` and `name`, `.activated`, `.deactivated`, `.deleted`).
+`set_person_steering_group` (HR and admins) runs under the admin-change lock with
+`roles_for_change`; a site row needs an employee link at that site; the group must be active;
+`valid_from` defaults to today and may be at most 366 days ahead or back. A date up to
+today takes the person lock and the validation lock of every site where the person works or worked
+in `[valid_from, today]` (site order, like a correction; today is included so a validation that
+commits right after midnight is seen) and is refused with 409 `period_validated` when any of those
+sites has an active validation in that range. The API v1 path (a link that starts today) takes the
+same locks and runs the same check. The same (person, site, date)
+replaces the earlier link, only after that check. Audit `person.steering_group_changed` with the
+fields `default` or `site:<id>`, `steering_group_id` and `valid_from`, ids only. A staff 409 now
+carries a fixed word in the `details` of the answer (`code`, `name`, `code_in_use`, `in_use`,
+`period_validated`, `inactive`) so a form can name what clashed.
+
+Screens: Instellingen › Sturingsgroepen (admins) and the block "Sturingsgroepen" in the person
+panel after "Vestigingen", with a "Ja"/"Nee" question (focus on "Nee") before every change and
+"Ander begin kiezen" for another start date. API v1: `PersonDto.steering_groups` (codes as of
+today, a restricted key only its own sites), optional `steering_group` and `site_steering_groups`
+in the `PUT /people` body (changes start today, an unknown or deactivated code is 400) and
+`GET /steering-groups` (`people:read`).
+
+The group per day (step 2). `hours::day_facts` computes, once per person and day, the day's site
+(`signals::day_site` of the FULL bucket, before an API key's site restriction hides events) and
+`domain::day_steering_group`; `DayFacts.day_site` and `.steering_group_id` carry them, so the group
+of a day never depends on who asks. `DayHoursDto.steering_group_code`/`_name` feed the neutral chip
+on the Uren day rows; API v1 `HoursDayDto.steering_group` is the code.
+
+Export. The fields `steering_group_code` and `steering_group_name` (allowed per period; the per-day
+merge splits by group when such a column exists, the per-period merge makes one line per person,
+kind and group) end the shipped `generic-csv`/`generic-xlsx` profiles. `Selection.steering_group_ids`
+selects an export per steering group (400 together with sites; the API takes codes, unrestricted
+keys only).
+
+When groups apply (R0): the organisation uses steering groups from the earliest `valid_from` of
+any link (`steering_group::first_link_date`). Days before it never block, are never counted and
+are in no group export, so creating groups does not block the export of older history, and a group
+without links blocks nothing. From that day a day "misses a group" only when no link is in force
+at all (`domain::has_link_in_force`: no row of the day's site, no default; for a day without
+registrations no default and no row of any employee site). A day put in no group on purpose (a
+default link without group) does not miss one: it is exported without group, it is in no group
+export, and the preview counts it in `unassigned_count` (a note, not a problem). `DayFacts` carries
+`steering_applies` and `steering_missing`.
+
+Per steering group (`export_rows`, `Target::SteeringGroups`): the candidates are everybody with a
+listed day in the period, because a day without any link might have belonged to the group. Anyone
+with a missing day is listed in `ExportProblemsDto.missing_steering_group`, which blocks (per
+site it only blocks when the profile has a steering group column). Only days whose group is a
+chosen one are exported. A day is exported under the site that decides it (`DayFacts.day_site`;
+without events the person's first employee site; a contract day of a person without employee
+site cannot be validated anywhere and is left out). Every site with an event on an exported day
+must be validated for it (the same `outside` bookkeeping as for sites outside a selection; gaps are
+`UnvalidatedPeriodDto`), and all of them are recorded in `validated_site_ids`. An export per
+steering group with no row at all is refused (`ExportError::Empty`: 409 in the app, `409
+empty_export` in API v1; the preview shows 0 rows and the download is disabled). The batch stores
+`steering_group_ids` (migration `export_batch_steering_group`); `verify` regenerates with them;
+the history shows their codes ("en N verwijderde" for deleted groups); `HAS_UNLINKED_HISTORY`
+treats a batch of a group the person is linked to like one of a site they are linked to.
+
+Known limits. The group of a day without registrations is computed, not stored: changing the
+employee sites of a person can move the group of past days without registrations (the group all
+their sites agree on), also in validated periods. Renaming a group changes the output of profiles
+that include `steering_group_name`, so `verify` of older batches is then false.
+
+### Scope: managers per steering group and work-site reach (step 3)
+
+A manager reaches day (P, D) of a person P in three ways (`hours::check_day`, `hours::Reach`):
+
+- R1 (as before): P has an employee link at a site the manager manages: all of P's days.
+- R2: an event recorded that day (voided or not) is at a site the manager manages: that day only.
+  So when P's link with the school ends, the old school keeps the days worked there.
+- R3: the steering group of that day (`domain::day_steering_group`) is one the manager is
+  responsible for (table `steering_group_manager(person_id, steering_group_id, created_by,
+  created_at)`, migration `steering_group_manager`; a group with such a row counts as in use):
+  that day only, on every site.
+
+R2 and R3 give the right to check: see the day, open the day detail, correct with a reason
+(audited, never one's own hours). Never identity actions (devices, deactivating, sites, role),
+contract or payroll data, steering links, messages or notices; those stay on `may_manage` /
+`scope_allows_sites` (R1 only) or HR and admins. A manager role still needs at least one site.
+`StaffScope.steering_group_ids` is filled by `auth::staff_scope_of` for a Manager only
+(`steering_group::managed_by`, read on every request: losing the role or a row takes effect at
+once); `scope_from_roles` leaves it empty and no site or identity check looks at it. Answers for a
+day out of reach look like an unknown person (403 for a manager).
+
+The day detail is limited for a reach by R2/R3 only (`Reach::Day`): the notes and the location
+hints of events at a site outside the manager's own sites are left out (times, kinds, sites, zone
+status and the corrections with their reasons stay: checking a correction needs them), a hint of an
+event is measured from the site where it was recorded, and a day after today is refused like a day
+out of reach. Rows of `steering_group_manager` never outlive the manager role: every mutation that
+can remove it (`set_person_role`, `set_person_sites`) calls `clear_managed_groups_if_no_manager`
+in the same transaction and adds `removed_managed_group:<id>` fields to its audit row (apart
+from the `removed:<site id>` fields of a site change).
+
+`correct` checks the reach again after the correction is applied (in the same transaction, from
+the re-read day): someone who reaches the day by R2/R3 only keeps it, else 403 and nothing is
+written (a correction can change the first event of the day and with it its group).
+
+Overviews (`hours::DayFilter` per person: `All`, `Events(sites)` for a restricted API key,
+`Reach { sites, groups }`): the site, group and "all" views of a manager list the R1 people with
+all days, plus R2 people (`time_event::people_at_sites_between`) with only the days that have an
+event at the shown sites, plus, in the "all" view, R3 people with the days of their groups; nobody
+twice. `hours::hours_steering_group` (`/api/hours/overview/steering-group`) lists the days of one
+group for everyone ever linked to it (HR and admins any group, a manager their own, else 403);
+`HoursDto.waiting_sites` names the sites that still have to validate. Validation stays per site.
+The follow-up (`hours::hours_of_people`), Vandaag and its badge, notices, signals, forgotten stop,
+messages and API v1 scopes are R1 only. Mensen (`staff::people`) lists, read only and with
+`site_reach` false, the people whose steering group today is one of the manager's (optional steering
+group filter).
+
+`staff::set_managed_steering_groups` (HR and admins, under the admin-change lock, target must hold
+the manager role, new groups must be active; audit `person.steering_groups_managed_changed` with
+`added:<id>` / `removed:<id>`); `set_person_role` removes the rows of someone who no longer holds
+the manager role in the same transaction (audit fields `removed_managed_group:<id>`).
+
 ## Days off
 
 School holidays, public holidays and closed days (table `day_off`, Instellingen › Vrije dagen, admins
@@ -941,7 +1118,7 @@ clocks, notes or changes anything as someone else.
   `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,
   `/api/days-off`, `/api/follow-up`, `/api/staff/context`, `/api/staff/today`,
   `/api/staff/today/group`, `/api/staff/today/signal-count`, `/api/staff/people`,
-  `/api/staff/devices`, `/api/hours/overview`, `/api/hours/overview/group`, `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
+  `/api/staff/devices`, `/api/hours/overview`, `/api/hours/overview/group`, `/api/hours/overview/steering-group`, `/api/hours/day`, `/api/hours/contract-types`, `/api/hours/contract/get`,
   `/api/hours/period-status`.
 - **Audit**: table `impersonation` (id, admin_id, target_id, reason_enc, started_at, expires_at,
   ended_at, end_reason `ended|expired|logout|revoked|replaced`); the only allowed update ends a row once (trigger),

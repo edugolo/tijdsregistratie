@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::session::{SessionKind, SessionUser};
 use super::{app_state, session};
-use store::repo::role::{self, StaffScope, scope_allows_sites, scope_from_roles};
+use store::repo::role::{self, ScopeKind, StaffScope, scope_from_roles};
+use store::repo::steering_group;
 
 fn http_error(code: u16, message: &str) -> ServerFnError {
     ServerFnError::ServerError {
@@ -27,21 +28,6 @@ fn forbidden() -> ServerFnError {
 fn internal(e: impl std::fmt::Display) -> ServerFnError {
     tracing::error!(error = %e, "server function failed");
     http_error(500, "internal error")
-}
-
-/// Whether `person_id` falls within the scope.
-pub async fn scope_allows_person(
-    scope: &StaffScope,
-    person_id: Uuid,
-) -> Result<bool, ServerFnError> {
-    if scope.can_view_all_sites() {
-        return Ok(true);
-    }
-    let state = app_state().await?;
-    let sites = role::employee_sites(&state.pool, person_id)
-        .await
-        .map_err(internal)?;
-    Ok(scope_allows_sites(scope, &sites))
 }
 
 /// The person this request acts as. Sessions that were ended (devices revoked, person
@@ -77,7 +63,14 @@ pub(super) async fn staff_scope_of(
     let roles = role::roles_of(pool, user.person_id)
         .await
         .map_err(internal)?;
-    scope_from_roles(user.person_id, &roles).ok_or_else(forbidden)
+    let mut scope = scope_from_roles(user.person_id, &roles).ok_or_else(forbidden)?;
+    // Only a manager checks the days of steering groups; admin and HR see everything anyway.
+    if scope.kind == ScopeKind::Manager {
+        scope.steering_group_ids = steering_group::managed_by(pool, user.person_id)
+            .await
+            .map_err(internal)?;
+    }
+    Ok(scope)
 }
 
 /// Manager of any site, HR or admin. Requires a staff session.

@@ -249,6 +249,26 @@ pub async fn events_between<'e>(
     .collect()
 }
 
+/// The people with an event recorded at one of `site_ids` with `from <= server_ts < to`, sorted.
+/// Voided events count: the day was worked there.
+pub async fn people_at_sites_between<'e>(
+    executor: impl PgExecutor<'e>,
+    site_ids: &[Uuid],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT person_id FROM time_event \
+         WHERE site_id = ANY($1) AND server_ts >= $2 AND server_ts < $3 \
+         ORDER BY person_id",
+    )
+    .bind(site_ids)
+    .bind(from)
+    .bind(to)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// Sets `location_enc` to NULL for events older than `before`. Returns the number of rows purged.
 pub async fn purge_locations<'e>(
     executor: impl PgExecutor<'e>,

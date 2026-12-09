@@ -72,3 +72,11 @@ field = "group_name"
 [[columns]]
 header = "group_cost_centre"
 field = "group_cost_centre"
+
+[[columns]]
+header = "steering_group"
+field = "steering_group_code"
+
+[[columns]]
+header = "steering_group_name"
+field = "steering_group_name"
