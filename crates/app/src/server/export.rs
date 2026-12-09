@@ -1273,7 +1273,7 @@ mod tests {
         hours::set_payroll_number(&e, &hr, bob, Some("P002"))
             .await
             .unwrap();
-        hours::set_contract(&e, &hr, eva, [456, 456, 228, 456, 456, 0, 0])
+        hours::set_contract(&e, &hr, eva, [456, 456, 228, 456, 456, 0, 0], [None; 7])
             .await
             .unwrap();
         clock(pool, k, eva, site_a, EventKind::Start, at(2, 7, 0)).await;

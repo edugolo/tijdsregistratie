@@ -197,6 +197,8 @@ pub(super) struct StopContext<'a> {
     pub overrides: &'a HashMap<Uuid, SignalOverrides>,
     pub organisation: &'a SignalSettings,
     pub days_off: &'a DaysOff,
+    /// The person's own break minutes of the day, if given (see [`BreakRule::with_personal`]).
+    pub personal_break: Option<u32>,
 }
 
 /// The early or late stop of a day, decided on the recorded events `raw` and the effective events
@@ -226,7 +228,8 @@ pub(super) fn stop_deviation_of(
         context.organisation,
     )
     .difference_margin_minutes;
-    let rule = break_rule_of(raw, person_sites, context.rules);
+    let rule =
+        break_rule_of(raw, person_sites, context.rules).with_personal(context.personal_break);
     let plain: Vec<Event> = effective.iter().map(|e| e.event).collect();
     stop_deviation(&plain, &rule, contract_minutes, margin)
 }

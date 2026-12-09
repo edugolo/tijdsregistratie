@@ -270,7 +270,17 @@ Encrypted columns marked 🔒.
 - `message_receipt` — message_id → message, person_id → person, read_at; primary key (message_id,
   person_id); append-only.
 - `audit_log` — id, actor_id, action, entity, entity_id, changed_fields, at (no plaintext personal data)
-- `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday
+- `work_schedule` — person_id, weekday (1 = Monday .. 7), minutes: contract minutes per weekday;
+  break_minutes (0 to 600, NULL = the break of the site): the person's own fixed break on that
+  weekday. A day's break rule is the site's rule (`break_minutes` after `break_after_minutes`,
+  default 30 after 6 h) with the personal minutes in place of the site's when given; the threshold
+  always stays the site's, so the personal break is deducted from that threshold (a site with
+  threshold 0 deducts it from the first minute), and 0 means no break that day
+  (`domain::BreakRule::with_personal`; the maximum is `domain::MAX_BREAK_MINUTES`). In the
+  Contract block a break of one or two digits without a colon reads as minutes (`45` is 0:45).
+  Contract types carry no per-weekday data, so personal breaks are kept per person only. Day totals
+  (Vandaag, Uren, Mijn uren, Opvolging, the export) and the early/late stop and forgot-to-stop
+  signals all use this one rule.
 - `day_off` — id, site_id (NULL = the whole organisation), first_day, last_day (inclusive local dates,
   last >= first, at most 366 days), label (2 to 80 characters, plaintext configuration like a site
   name), created_at, created_by; index on (first_day, last_day). Deletable (configuration, not a time

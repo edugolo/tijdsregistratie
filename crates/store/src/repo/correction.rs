@@ -597,6 +597,53 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn personal_breaks_round_trip_and_survive_a_new_schedule(pool: PgPool) {
+        let k = keys();
+        let (a, b) = (
+            mk_person(&pool, &k, "Jan").await,
+            mk_person(&pool, &k, "Mia").await,
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        contract::set_schedule(&mut conn, a, &[480; 7])
+            .await
+            .unwrap();
+        assert!(
+            contract::breaks(&mut *conn, &[a, b])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let own = [Some(15), None, Some(0), Some(45), None, None, None];
+        contract::set_breaks(&mut conn, a, &own).await.unwrap();
+        contract::set_schedule(&mut conn, a, &[456; 7])
+            .await
+            .unwrap();
+        let all = contract::breaks(&mut *conn, &[a, b]).await.unwrap();
+        assert_eq!(all[&a], own);
+        assert!(!all.contains_key(&b));
+        // Tuesday 3 March 2026: that weekday's minutes and break, in one query.
+        let tuesday = NaiveDate::from_ymd_opt(2026, 3, 3).unwrap();
+        let day_terms = |who, date| contract::day_terms(&pool, who, date);
+        assert_eq!(day_terms(a, tuesday).await.unwrap(), (456, None));
+        assert_eq!(
+            day_terms(a, tuesday.pred_opt().unwrap()).await.unwrap(),
+            (456, Some(15))
+        );
+        assert_eq!(day_terms(b, tuesday).await.unwrap(), (0, None));
+        contract::set_breaks(&mut conn, a, &[None; 7])
+            .await
+            .unwrap();
+        assert!(contract::breaks(&mut *conn, &[a]).await.unwrap().is_empty());
+        assert!(
+            sqlx::query("UPDATE work_schedule SET break_minutes = 601 WHERE person_id = $1")
+                .bind(a)
+                .execute(&mut *conn)
+                .await
+                .is_err()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn schedule_round_trips_and_site_cost_centre_is_set(pool: PgPool) {
         let k = keys();
         let (a, b) = (

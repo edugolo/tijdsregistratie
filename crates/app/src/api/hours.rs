@@ -296,17 +296,26 @@ pub async fn reopen_exported_period(
 }
 
 /// HR and admins, on people they may manage (not admins, HR members or themselves). Contract
-/// minutes Monday first, each at most 1440.
+/// minutes Monday first, each at most 1440, and the personal break per weekday (at most 600
+/// minutes; `None` follows the break of the school).
 #[post("/api/hours/contract")]
 pub async fn set_contract(
     person_id: Uuid,
     minutes_per_weekday: [u32; 7],
+    break_per_weekday: [Option<u32>; 7],
 ) -> Result<(), ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::set_contract(&env, &scope, person_id, minutes_per_weekday).await?)
+    Ok(logic::set_contract(
+        &env,
+        &scope,
+        person_id,
+        minutes_per_weekday,
+        break_per_weekday,
+    )
+    .await?)
 }
 
 /// HR and admins, on people they may manage (not admins, HR members or themselves). 1 to 20
@@ -341,6 +350,8 @@ pub async fn set_site_cost_centre(
 pub struct ContractDto {
     /// Monday first; all zero without a contract.
     pub minutes_per_weekday: [u32; 7],
+    /// Personal break per weekday, Monday first; `None` follows the break of the school.
+    pub break_per_weekday: [Option<u32>; 7],
     pub payroll_number: Option<String>,
     /// The person's contract type, also when that type is deactivated in the meantime.
     pub contract_type_id: Option<Uuid>,

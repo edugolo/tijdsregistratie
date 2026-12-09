@@ -16,6 +16,11 @@ All notable changes to this project are documented in this file. The format is b
   links change no hours, export or access yet. The API shows them (`steering_groups` in
   `GET /api/v1/people`), sets them (`steering_group` and `site_steering_groups` in `PUT
   /api/v1/people/{external_id}`) and lists the groups (`GET /api/v1/steering-groups`).
+- A personal fixed break per weekday: in the Contract block of a person, HR and admins can give
+  each weekday its own break (for example 0:15 on Monday, none on Wednesday). A day left empty
+  keeps following the break of the school, which also keeps deciding after how many hours a break
+  is deducted. Vandaag, Uren, Mijn uren, the early and late stop, the forgotten stop and the export
+  all use it.
 
 ### Changed
 

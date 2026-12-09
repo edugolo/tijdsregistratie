@@ -817,6 +817,18 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await panel.locator('#contract-day-1').fill('0736');
   await panel.locator('#contract-day-1').blur();
   await expect(panel.locator('#contract-day-1')).toHaveValue('7:36');
+  // A personal break per weekday: empty follows the school, 0:00 is no break, more than 10:00 is refused.
+  await panel.locator('#contract-break-3').fill('11:00');
+  await panel.getByRole('button', { name: 'Contract opslaan' }).click();
+  await expect(panel.getByText('Gebruik uren en minuten, bijvoorbeeld 0:30.')).toBeVisible();
+  await panel.locator('#contract-break-3').fill('0045');
+  await panel.locator('#contract-break-3').blur();
+  await expect(panel.locator('#contract-break-3')).toHaveValue('0:45');
+  await panel.locator('#contract-break-4').fill('0:00');
+  // One or two digits are minutes in a break field: 10 becomes 0:10.
+  await panel.locator('#contract-break-5').fill('10');
+  await panel.locator('#contract-break-5').blur();
+  await expect(panel.locator('#contract-break-5')).toHaveValue('0:10');
   await panel.getByRole('button', { name: 'Contract opslaan' }).click();
   await expect(panel.getByText('Opgeslagen')).toBeVisible();
 
@@ -830,6 +842,10 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await row(page, 'Fatima Test').getByRole('button').click();
   await expect(panel.locator('#payroll-number')).toHaveAttribute('type', 'password');
   await expect(panel.locator('#contract-day-0')).toHaveValue('7:36');
+  await expect(panel.locator('#contract-break-3')).toHaveValue('0:45');
+  await expect(panel.locator('#contract-break-4')).toHaveValue('0:00');
+  await expect(panel.locator('#contract-break-5')).toHaveValue('0:10');
+  await expect(panel.locator('#contract-break-0')).toHaveValue('');
   await panel.getByRole('button', { name: 'Toon personeelsnummer' }).click();
   await expect(panel.locator('#payroll-number')).toHaveValue('P-100');
   await expect(panel.locator('#payroll-number')).toHaveAttribute('type', 'text');
@@ -1846,7 +1862,7 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   await page.getByLabel('Naam', { exact: true }).fill('Basisschool Zuid');
   await page.getByRole('button', { name: 'Opslaan' }).click();
   await expect(page.locator('li.st-row').filter({ hasText: 'Basisschool Zuid' })).toBeVisible();
-  await shot(page, '54-admin-steering-groups');
+  await shot(page, '56-admin-steering-groups');
 
   // Fatima works at two schools.
   await openPeople(page);
@@ -1876,7 +1892,7 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   await expect(panel.getByText(`naar ${south}, in plaats van ${north}?`)).toBeVisible();
   await yes.click();
   await expect(chosen(atSecond)).toHaveText(south);
-  await shot(page, '55-admin-person-steering-groups');
+  await shot(page, '57-admin-person-steering-groups');
 
   // Taking it away asks first; "Nee" keeps it, "Ja" goes back to the default.
   await atSecond.selectOption({ label: `Zoals standaard (${north})` });

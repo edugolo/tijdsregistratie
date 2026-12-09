@@ -9,7 +9,7 @@ use super::icons::IconKind;
 use crate::api::hours::{ExportedBatchDto, PersonHoursDto};
 use crate::client::fmt::monday_of;
 use crate::client::i18n::{LANGUAGE_LOADER, format_duration};
-use domain::StopDeviation;
+use domain::{MAX_BREAK_MINUTES, StopDeviation};
 use i18n_embed_fl::fl;
 
 /// Longest range the overview shows, in days (the server refuses more).
@@ -119,6 +119,23 @@ pub fn parse_hhmm(text: &str) -> Option<u32> {
     }
     let total = hours.parse::<u32>().ok()?.checked_mul(60)? + minutes;
     (total <= MAX_CONTRACT_MINUTES).then_some(total)
+}
+
+/// Personal break input: like [`parse_hhmm`], except that one or two digits without a colon are
+/// minutes (`45` is `0:45`, `5` is `0:05`). At most [`MAX_BREAK_MINUTES`].
+pub fn parse_break(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let minutes = if (1..=2).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse::<u32>().ok()
+    } else {
+        parse_hhmm(text)
+    };
+    minutes.filter(|m| *m <= MAX_BREAK_MINUTES)
+}
+
+/// Like [`tidy_hhmm`] for a break field: `45` becomes `0:45`.
+pub fn tidy_break(text: &str) -> String {
+    parse_break(text).map_or_else(|| text.to_string(), format_hhmm)
 }
 
 /// The typed text in the form of [`format_hhmm`] once it can be read (`0830` becomes `8:30`);
@@ -385,6 +402,27 @@ mod tests {
         assert_eq!(format_hhmm(438), "7:18");
         assert_eq!(format_hhmm(0), "0:00");
         assert_eq!(parse_hhmm(&format_hhmm(1440)), Some(1440));
+    }
+
+    #[test]
+    fn a_break_of_one_or_two_digits_is_minutes() {
+        assert_eq!(parse_break("10"), Some(10));
+        assert_eq!(parse_break("45"), Some(45));
+        assert_eq!(parse_break("5"), Some(5));
+        assert_eq!(parse_break("0"), Some(0));
+        assert_eq!(parse_break(" 90 "), Some(90));
+        // Three or four digits and h:mm are read as for the contract.
+        assert_eq!(parse_break("0045"), Some(45));
+        assert_eq!(parse_break("130"), Some(90));
+        assert_eq!(parse_break("0:30"), Some(30));
+        assert_eq!(parse_break("10:00"), Some(600));
+        assert_eq!(parse_break("10:01"), None);
+        assert_eq!(parse_break("1001"), None);
+        assert_eq!(parse_break("x"), None);
+        assert_eq!(parse_break(""), None);
+        assert_eq!(tidy_break("10"), "0:10");
+        assert_eq!(tidy_break("0045"), "0:45");
+        assert_eq!(tidy_break("x"), "x");
     }
 
     #[test]
