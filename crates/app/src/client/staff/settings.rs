@@ -1,4 +1,4 @@
-//! "Instellingen": organisation, schools, days off, contract types, export profiles, integrations and
+//! "Instellingen": organisation, schools, days off, contract types, steering groups, export profiles, integrations and
 //! appearance for admins; HR sees appearance. Every staff member has "Mijn toestellen".
 
 use dioxus::prelude::*;
@@ -17,6 +17,7 @@ use super::map::{site_form_to_dto, site_from_dto};
 use super::profiles::ProfilesSection;
 use super::signals::SignalsCard;
 use super::sites::{SaveRequest, SiteRow, SitesPage};
+use super::steering_groups::SteeringGroupsSection;
 use super::timing::{date_label, time_label};
 use crate::api::hours::set_site_cost_centre;
 use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_status};
@@ -35,6 +36,7 @@ enum Section {
     Sites,
     DaysOff,
     ContractTypes,
+    SteeringGroups,
     Export,
     Integrations,
     Email,
@@ -43,11 +45,12 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Organisation,
         Self::Sites,
         Self::DaysOff,
         Self::ContractTypes,
+        Self::SteeringGroups,
         Self::Export,
         Self::Integrations,
         Self::Email,
@@ -72,6 +75,7 @@ impl Section {
             Self::Sites => fl!(LANGUAGE_LOADER, "settings-sites"),
             Self::DaysOff => fl!(LANGUAGE_LOADER, "days-off-title"),
             Self::ContractTypes => fl!(LANGUAGE_LOADER, "contract-type-title"),
+            Self::SteeringGroups => fl!(LANGUAGE_LOADER, "steering-title"),
             Self::Export => fl!(LANGUAGE_LOADER, "settings-export"),
             Self::Integrations => fl!(LANGUAGE_LOADER, "settings-integrations"),
             Self::Email => fl!(LANGUAGE_LOADER, "settings-email"),
@@ -119,6 +123,7 @@ pub fn StaffSettingsPage() -> Element {
                         Section::Sites => rsx! { SitesSection {} },
                         Section::DaysOff => rsx! { DaysOffSection {} },
                         Section::ContractTypes => rsx! { ContractTypesSection {} },
+                        Section::SteeringGroups => rsx! { SteeringGroupsSection {} },
                         Section::Export => rsx! { ProfilesSection {} },
                         Section::Integrations => rsx! { IntegrationsSection {} },
                         Section::Email => rsx! { EmailSettingsCard {} },

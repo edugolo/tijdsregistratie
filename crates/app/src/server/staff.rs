@@ -95,10 +95,15 @@ impl From<StaffError> for ServerFnError {
             StaffError::Conflict(_) => (409, "conflict"),
             StaffError::Internal => (500, "internal error"),
         };
+        // A conflict says what clashed (a fixed word, never data), so a form can name it.
+        let details = match e {
+            StaffError::Conflict(what) => Some(serde_json::Value::String(what.to_string())),
+            _ => None,
+        };
         ServerFnError::ServerError {
             message: message.to_string(),
             code,
-            details: None,
+            details,
         }
     }
 }

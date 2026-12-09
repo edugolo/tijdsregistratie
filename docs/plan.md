@@ -310,6 +310,15 @@ Encrypted columns marked 🔒.
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
   API (`GET /people`).
+- `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, unique without regard to case), name (1 to
+  100 chars on one line, unique without regard to case), active, created_at. Organisation
+  configuration in plaintext, not personal data; separate from the cost centre of a site or a
+  group of sites. See "Steering groups".
+- `person_steering_group` — id, person_id, site_id (nullable: NULL is the person's default),
+  steering_group_id (nullable: "as the default" on a site row, "none" on a default row, `ON DELETE
+  RESTRICT`), valid_from (date), created_by (nullable: NULL for an API key), created_at;
+  `UNIQUE NULLS NOT DISTINCT (person_id, site_id, valid_from)` (PostgreSQL 15 or later). Ids and
+  dates only. The links of a person without history go with them (`SETUP_DELETES`).
 - `export_batch_supersession` — id, batch_id (unique, references `export_batch`), superseded_at,
   superseded_by, reason_enc 🔒 (`Encrypted<String>`, associated data `export_batch_supersession ||
   reason || id`); **append-only**, no `TRUNCATE`. A period that was exported is locked: HR's reopen
@@ -680,6 +689,57 @@ unchanged (a group has no coordinates). The UI word for a site stays "vestiging"
   worked (empty without a group). Profile fields `group_name` and `group_cost_centre` (per day only);
   the shipped profiles `generic-csv` and `generic-xlsx` end with these two columns. API v1
   `GET /periods` returns them per site next to `cost_centre`.
+
+## Steering groups
+
+A steering group ("sturingsgroep") says to which school the hours of a day belong for the payroll
+processing, for example the code of the social secretariat (tables `steering_group` and
+`person_steering_group`; migration `steering_group`). It is separate from `site.cost_centre` and
+`site_group.cost_centre`, which belong to a place and keep their export fields. Built in three
+steps; this is the first: configuration and the links of people. **Nothing else uses the links
+yet**: hours, export, validation and manager scope are unchanged.
+
+Decisions:
+
+- The code is organisation configuration, not fixed to 4 digits: 1 to 20 letters, digits or `-`,
+  unique without regard to case, no encryption (like contract types). Name: 1 to 100 characters,
+  unique without regard to case.
+- Person links are versioned with `valid_from`, so a change never rewrites a past day. The rule
+  for day D at site S (`domain::steering_group_on`): the latest link of (person, S) valid on D;
+  a site link without group means "as the default"; otherwise the latest default link valid on D;
+  a default link without group means none. `domain::day_steering_group` adds the day's site
+  (`signals::day_site`, the first effective event) and for a day without registrations the
+  default, else the group all the person's sites agree on, else none. The employee chooses
+  nothing when clocking. A day with work at two schools goes wholly to the first site's group.
+- A code cannot change once a link uses it (409 `code_in_use`); deactivating keeps every link and
+  only active groups can be newly assigned; delete is only possible while unused (409 `in_use`;
+  the foreign key is a second guard).
+- Validation stays per site. Managers stay site based; only HR and admins set links (the same
+  person rules as payroll number and contract type: not admins, HR members or themselves),
+  managers see them read only on people at their sites.
+
+Server (`server::steering_groups`): admins manage the groups (`steering_group.created`,
+`.updated` with the changed fields `code` and `name`, `.activated`, `.deactivated`, `.deleted`).
+`set_person_steering_group` (HR and admins) runs under the admin-change lock with
+`roles_for_change`; a site row needs an employee link at that site; the group must be active;
+`valid_from` defaults to today and may be at most 366 days ahead or back. A date in the past
+takes the person lock and the validation lock of every site where the person works or worked in
+`[valid_from, today)` (site order, like a correction) and is refused with 409 `period_validated`
+when any of those sites has an active validation in that range. The same (person, site, date)
+replaces the earlier link, only after that check. Audit `person.steering_group_changed` with the
+fields `default` or `site:<id>`, `steering_group_id` and `valid_from`, ids only. A staff 409 now
+carries a fixed word in the `details` of the answer (`code`, `name`, `code_in_use`, `in_use`,
+`period_validated`, `inactive`) so a form can name what clashed.
+
+Screens: Instellingen › Sturingsgroepen (admins) and the block "Sturingsgroepen" in the person
+panel after "Vestigingen", with a "Ja"/"Nee" question (focus on "Nee") before every change and
+"Ander begin kiezen" for another start date. API v1: `PersonDto.steering_groups` (codes as of
+today, a restricted key only its own sites), optional `steering_group` and `site_steering_groups`
+in the `PUT /people` body (changes start today, an unknown or deactivated code is 400) and
+`GET /steering-groups` (`people:read`).
+
+Next steps (not built yet): the group per day in hours, the export and the API (step 2), and
+managers per steering group with work-site reach (step 3).
 
 ## Days off
 

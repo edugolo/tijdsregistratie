@@ -1415,8 +1415,27 @@ mod tests {
         store::repo::export_batch::supersede(&pool, &k, batch.id, hr, "heropenreden van payroll")
             .await
             .unwrap();
+        // HR links the person to a steering group: ids and dates only.
+        let group = store::repo::steering_group::create(&pool, "1234", "Basisschool Noord")
+            .await
+            .unwrap();
+        crate::server::steering_groups::set_person_steering_group(
+            &env,
+            &scope,
+            p,
+            Some(site_id),
+            Some(group.id),
+            None,
+            T0(),
+        )
+        .await
+        .unwrap();
         let dump = dump_all_tables(&pool).await.to_lowercase();
         assert!(dump.contains("out_of_zone"), "the dump covers time_event");
+        assert!(
+            dump.contains("person.steering_group_changed"),
+            "the dump covers person_steering_group"
+        );
         assert!(dump.contains("generic-csv"), "the dump covers export_batch");
         assert!(dump.contains("message.sent"), "the dump covers audit_log");
         for needle in [

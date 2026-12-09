@@ -6,19 +6,21 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query};
 use axum::http::StatusCode;
+use chrono::{NaiveDate, Utc};
 use crypto::{BlindIndexKey, DataKeys};
-use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use domain::{SteeringLink, link_in_force, steering_group_on};
+use serde::{Deserialize, Deserializer, Serialize};
+use sqlx::{PgConnection, PgPool};
 use store::repo::api_key::{ApiKey, ApiScope};
-use store::repo::contract_type;
 use store::repo::role::{self, Role};
-use store::repo::{RepoError, audit, person, site};
+use store::repo::{RepoError, audit, contract_type, person, settings, site, steering_group};
 use uuid::Uuid;
 
 use super::auth::{ApiAuth, ApiState, record_call};
 use super::error::{ApiError, ErrorBody};
-use crate::server::hours::PAYROLL_NUMBER_MAX_CHARS;
+use crate::server::hours::{PAYROLL_NUMBER_MAX_CHARS, local_date};
 use crate::server::staff::validate_name;
+use crate::server::steering_groups::validate_code;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -44,6 +46,26 @@ pub struct PersonDto {
     /// Code of the person's contract type (lastenboek 6.7), `null` without one. The code stays
     /// when the type is deactivated.
     pub contract_type: Option<String>,
+    /// The steering groups (sturingsgroepen) that apply today.
+    pub steering_groups: PersonSteeringGroups,
+}
+
+/// The steering groups of a person as of today, as codes. The code stays when the group is
+/// deactivated.
+#[derive(Debug, Serialize, PartialEq, utoipa::ToSchema)]
+pub struct PersonSteeringGroups {
+    /// The person's own default: for sites without a group of their own and for days without a
+    /// registration. `null` is none.
+    pub default: Option<String>,
+    /// One entry per site the person has a role at (a restricted key: its own sites), with the
+    /// group that applies there today: the site's own, else the default, else `null`.
+    pub sites: Vec<SiteSteeringGroup>,
+}
+
+#[derive(Debug, Serialize, PartialEq, utoipa::ToSchema)]
+pub struct SiteSteeringGroup {
+    pub site_id: Uuid,
+    pub code: Option<String>,
 }
 
 /// List people.
@@ -126,6 +148,13 @@ async fn dtos(
     .into_iter()
     .collect();
     let contract_types = contract_type::codes_for(pool, &ids).await?;
+    let today = local_date(settings::get_settings(pool).await?.timezone, Utc::now());
+    let codes: HashMap<Uuid, String> = steering_group::list(pool, false)
+        .await?
+        .into_iter()
+        .map(|g| (g.id, g.code))
+        .collect();
+    let mut links = steering_group::links_of(pool, &ids).await?;
 
     let mut roles: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut person_sites: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
@@ -146,16 +175,41 @@ async fn dtos(
     }
     Ok(found
         .into_iter()
-        .map(|p| PersonDto {
-            roles: roles.remove(&p.id).unwrap_or_default(),
-            sites: person_sites.remove(&p.id).unwrap_or_default(),
-            device_linked: linked.contains(&p.id),
-            contract_type: contract_types.get(&p.id).cloned(),
-            id: p.id,
-            name: p.display_name,
-            active: p.active,
+        .map(|p| {
+            let sites = person_sites.remove(&p.id).unwrap_or_default();
+            let person_links = links.remove(&p.id).unwrap_or_default();
+            PersonDto {
+                roles: roles.remove(&p.id).unwrap_or_default(),
+                steering_groups: steering_groups_of(&person_links, &sites, today, &codes),
+                sites,
+                device_linked: linked.contains(&p.id),
+                contract_type: contract_types.get(&p.id).cloned(),
+                id: p.id,
+                name: p.display_name,
+                active: p.active,
+            }
         })
         .collect())
+}
+
+/// The codes that apply on `today`: the default and for each of `sites` the group at that site.
+fn steering_groups_of(
+    links: &[SteeringLink],
+    sites: &[Uuid],
+    today: NaiveDate,
+    codes: &HashMap<Uuid, String>,
+) -> PersonSteeringGroups {
+    let code_on = |site| steering_group_on(links, today, site).and_then(|g| codes.get(&g).cloned());
+    PersonSteeringGroups {
+        default: code_on(None),
+        sites: sites
+            .iter()
+            .map(|s| SiteSteeringGroup {
+                site_id: *s,
+                code: code_on(Some(*s)),
+            })
+            .collect(),
+    }
 }
 
 /// The only role an API key may give. Managers, HR and admins are never set through the API: a
@@ -195,6 +249,86 @@ pub struct PersonUpsert {
     pub site_ids: Vec<Uuid>,
     /// `false` deactivates the person (sessions end immediately).
     pub active: bool,
+    /// The person's default steering group by code: for sites without a group of their own and
+    /// for days without a registration. `null` clears it; absent leaves it as it is. A change
+    /// starts today. An unknown or deactivated code is refused (400).
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>, nullable = true)]
+    pub steering_group: Option<Option<String>>,
+    /// Steering groups per site: site id to code. A `null` code means "as the default". Only
+    /// sites in `site_ids`; sites that are absent stay as they are. A change starts today.
+    #[serde(default)]
+    pub site_steering_groups: Option<std::collections::BTreeMap<String, Option<String>>>,
+}
+
+/// Tells a field that is present as `null` from one that is absent (which `default` makes `None`).
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// The steering group changes of an upsert, validated: the person's default, and the group per
+/// site (`None`: as the default).
+struct SteeringChanges {
+    default: Option<Option<String>>,
+    sites: Vec<(Uuid, Option<String>)>,
+}
+
+/// Reads the requested steering group changes. Every site must be one the person is given.
+fn steering_changes(body: &PersonUpsert, sites: &[Uuid]) -> Result<SteeringChanges, ApiError> {
+    let code = |c: &Option<String>| -> Result<Option<String>, ApiError> {
+        c.as_deref()
+            .map(|c| validate_code(c).map_err(|_| ApiError::InvalidRequest))
+            .transpose()
+    };
+    let default = body.steering_group.as_ref().map(code).transpose()?;
+    let mut per_site = Vec::new();
+    for (site, wanted) in body.site_steering_groups.iter().flatten() {
+        let site: Uuid = site.parse().map_err(|_| ApiError::InvalidRequest)?;
+        if !sites.contains(&site) {
+            return Err(ApiError::InvalidRequest);
+        }
+        per_site.push((site, code(wanted)?));
+    }
+    Ok(SteeringChanges {
+        default,
+        sites: per_site,
+    })
+}
+
+/// Makes the link at `site` (`None`: the default) start today as `code` says, when that differs
+/// from what is in force. An unknown or deactivated code is refused, except when it is the one
+/// the person already has. Returns whether a link was written.
+async fn set_steering_link(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    site: Option<Uuid>,
+    code: Option<&str>,
+    links: &[SteeringLink],
+    today: NaiveDate,
+) -> Result<bool, ApiError> {
+    let wanted = match code {
+        Some(code) => Some(
+            steering_group::find_by_code(&mut *conn, code)
+                .await?
+                .ok_or(ApiError::InvalidRequest)?
+                .id,
+        ),
+        None => None,
+    };
+    let current = link_in_force(links, today, site).and_then(|l| l.group_id);
+    if current == wanted {
+        return Ok(false);
+    }
+    if let Some(id) = wanted {
+        let group = steering_group::get_for_share(&mut *conn, id)
+            .await?
+            .ok_or(ApiError::InvalidRequest)?;
+        if !group.active {
+            return Err(ApiError::InvalidRequest);
+        }
+    }
+    steering_group::set_link(&mut *conn, person_id, site, wanted, today, None).await?;
+    Ok(true)
 }
 
 #[derive(Debug)]
@@ -231,6 +365,7 @@ pub async fn upsert_person(
     if !sites.iter().all(|s| key.allows_site(*s)) {
         return Err(ApiError::Forbidden);
     }
+    let steering = steering_changes(body, &sites)?;
     let api_key = format!("api_key:{}", key.id);
 
     let mut tx = pool.begin().await.map_err(RepoError::from)?;
@@ -300,6 +435,26 @@ pub async fn upsert_person(
         }
         if !body.active {
             person::set_active(&mut *tx, id, false).await?;
+        }
+    }
+    if steering.default.is_some() || !steering.sites.is_empty() {
+        let today = local_date(settings::get_settings(pool).await?.timezone, Utc::now());
+        let links = steering_group::links_of(&mut *tx, &[id])
+            .await?
+            .remove(&id)
+            .unwrap_or_default();
+        let mut places = Vec::new();
+        if let Some(code) = &steering.default {
+            places.push((None, code.as_deref()));
+        }
+        places.extend(steering.sites.iter().map(|(s, c)| (Some(*s), c.as_deref())));
+        for (site, code) in places {
+            if set_steering_link(&mut tx, id, site, code, &links, today).await? {
+                changed.push(site.map_or_else(
+                    || "steering_group:default".to_string(),
+                    |s| format!("steering_group:site:{s}"),
+                ));
+            }
         }
     }
     if !changed.is_empty() {

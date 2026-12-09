@@ -26,10 +26,12 @@ mod location_hint;
 mod map;
 mod messages;
 pub mod people;
+mod person_steering;
 mod profiles;
 pub mod settings;
 pub mod signals;
 pub mod sites;
+mod steering_groups;
 pub(crate) mod timing;
 pub mod today;
 #[cfg(any(feature = "web", test))]

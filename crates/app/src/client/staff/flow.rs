@@ -46,6 +46,19 @@ pub fn error_code(error: &ServerFnError) -> Option<u16> {
     }
 }
 
+/// What clashed in a 409 of the staff logic (a fixed word such as `code`, `name` or
+/// `period_validated`), when the server said.
+pub fn conflict_of(error: &ServerFnError) -> Option<&str> {
+    match error {
+        ServerFnError::ServerError {
+            code: 409,
+            details: Some(serde_json::Value::String(what)),
+            ..
+        } => Some(what),
+        _ => None,
+    }
+}
+
 /// Inline error notice; renders nothing without an error.
 #[component]
 pub fn ErrorNotice(message: Signal<Option<String>>) -> Element {

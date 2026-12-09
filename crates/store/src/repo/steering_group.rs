@@ -1,0 +1,526 @@
+//! Steering groups ("sturingsgroepen"): which school the hours of a day belong to for the payroll
+//! processing, and the links of people to them. The groups are organisation configuration in
+//! plaintext, not personal data. A link is versioned: it is valid from a date, so a change never
+//! rewrites a past day. Deactivating a group keeps every link; only the caller decides that an
+//! active group may be newly assigned.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, NaiveDate, Utc};
+use domain::SteeringLink;
+use sqlx::{PgConnection, PgExecutor};
+use uuid::Uuid;
+
+use super::{RepoError, Result};
+
+/// Longest code, in characters. Letters, digits and `-` only (database CHECK).
+pub const CODE_MAX_CHARS: usize = 20;
+/// Longest name, in characters (database CHECK).
+pub const NAME_MAX_CHARS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SteeringGroup {
+    pub id: Uuid,
+    pub code: String,
+    pub name: String,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What [`update`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Updated {
+    Saved(SteeringGroup),
+    /// The code differs and a link uses the group: nothing was changed.
+    CodeInUse,
+}
+
+/// What [`delete_unused`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    /// A link still uses the group; nothing was deleted.
+    InUse,
+    NotFound,
+}
+
+macro_rules! columns {
+    () => {
+        "id, code, name, active, created_at"
+    };
+}
+
+/// A violated unique index says which value was taken.
+fn taken(e: sqlx::Error) -> RepoError {
+    match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            if db.constraint() == Some("steering_group_code_idx") {
+                RepoError::Taken("code")
+            } else {
+                RepoError::Taken("name")
+            }
+        }
+        _ => e.into(),
+    }
+}
+
+/// The code is stored as given. `Taken("code")` or `Taken("name")` when another group has it
+/// (compared without regard to case). The statement is aborted then: the caller rolls back.
+pub async fn create<'e>(db: impl PgExecutor<'e>, code: &str, name: &str) -> Result<SteeringGroup> {
+    sqlx::query_as(concat!(
+        "INSERT INTO steering_group (code, name) VALUES ($1, $2) RETURNING ",
+        columns!()
+    ))
+    .bind(code)
+    .bind(name)
+    .fetch_one(db)
+    .await
+    .map_err(taken)
+}
+
+/// Replaces code and name. `NotFound` when the group does not exist, `Taken(..)` when another
+/// group has the code or the name, [`Updated::CodeInUse`] when the code changes while a link uses
+/// the group. A concurrent assignment reads the group under a share lock, so it either commits
+/// before this update or waits for it.
+pub async fn update(conn: &mut PgConnection, id: Uuid, code: &str, name: &str) -> Result<Updated> {
+    let row: Option<SteeringGroup> = sqlx::query_as(concat!(
+        "UPDATE steering_group g SET code = $2, name = $3 WHERE g.id = $1 \
+         AND (g.code = $2 OR NOT EXISTS \
+              (SELECT 1 FROM person_steering_group l WHERE l.steering_group_id = g.id)) \
+         RETURNING ",
+        columns!()
+    ))
+    .bind(id)
+    .bind(code)
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(taken)?;
+    match row {
+        Some(row) => Ok(Updated::Saved(row)),
+        None => match get(&mut *conn, id).await? {
+            Some(_) => Ok(Updated::CodeInUse),
+            None => Err(RepoError::NotFound),
+        },
+    }
+}
+
+pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<Option<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// The group with this code, compared without regard to case.
+pub async fn find_by_code<'e>(
+    db: impl PgExecutor<'e>,
+    code: &str,
+) -> Result<Option<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE lower(code) = lower($1)"
+    ))
+    .bind(code)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// Like [`get`], but holds a share lock on the row until the transaction ends, so a concurrent
+/// deactivation, rename or delete waits for the caller's commit.
+pub async fn get_for_share(conn: &mut PgConnection, id: Uuid) -> Result<Option<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE id = $1 FOR SHARE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Every group by code (without regard to case) and name, or only the active ones.
+pub async fn list<'e>(db: impl PgExecutor<'e>, active_only: bool) -> Result<Vec<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE NOT $1 OR active ORDER BY lower(code), lower(name), id"
+    ))
+    .bind(active_only)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Returns false if the group does not exist.
+pub async fn set_active<'e>(db: impl PgExecutor<'e>, id: Uuid, active: bool) -> Result<bool> {
+    let done = sqlx::query("UPDATE steering_group SET active = $2 WHERE id = $1")
+        .bind(id)
+        .bind(active)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The groups that at least one link uses.
+pub async fn used_ids<'e>(db: impl PgExecutor<'e>) -> Result<HashSet<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT steering_group_id FROM person_steering_group \
+         WHERE steering_group_id IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect())
+}
+
+/// Deletes a group that no link uses. After [`DeleteOutcome::InUse`] from a concurrent
+/// assignment the statement may have failed inside a transaction: the caller rolls back.
+pub async fn delete_unused(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOutcome> {
+    let done = sqlx::query(
+        "DELETE FROM steering_group g WHERE g.id = $1 \
+         AND NOT EXISTS (SELECT 1 FROM person_steering_group l WHERE l.steering_group_id = g.id)",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await;
+    match done {
+        Ok(done) if done.rows_affected() > 0 => Ok(DeleteOutcome::Deleted),
+        Ok(_) => Ok(if get(&mut *conn, id).await?.is_some() {
+            DeleteOutcome::InUse
+        } else {
+            DeleteOutcome::NotFound
+        }),
+        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => Ok(DeleteOutcome::InUse),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkRow {
+    person_id: Uuid,
+    #[sqlx(flatten)]
+    link: LinkFields,
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkFields {
+    site_id: Option<Uuid>,
+    steering_group_id: Option<Uuid>,
+    valid_from: NaiveDate,
+}
+
+/// Every link of the given people, future ones included, oldest first. People without links are
+/// absent.
+pub async fn links_of<'e>(
+    db: impl PgExecutor<'e>,
+    person_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<SteeringLink>>> {
+    let rows: Vec<LinkRow> = sqlx::query_as(
+        "SELECT person_id, site_id, steering_group_id, valid_from FROM person_steering_group \
+         WHERE person_id = ANY($1) ORDER BY person_id, valid_from, id",
+    )
+    .bind(person_ids)
+    .fetch_all(db)
+    .await?;
+    let mut by_person: HashMap<Uuid, Vec<SteeringLink>> = HashMap::new();
+    for row in rows {
+        by_person
+            .entry(row.person_id)
+            .or_default()
+            .push(SteeringLink {
+                site_id: row.link.site_id,
+                group_id: row.link.steering_group_id,
+                valid_from: row.link.valid_from,
+            });
+    }
+    Ok(by_person)
+}
+
+/// Sets the link of a person at `site` (`None`: the default) from `valid_from`: a new row, or the
+/// row of the same (person, site, date) replaced. `group` `None` means "as the default" at a
+/// site and "none" for the default. `NotFound` when the person, site or group does not exist. The
+/// caller checks the rules (role, scope, open days, active group) first, in the same transaction;
+/// `by` is the person who made the change, `None` for an API key.
+pub async fn set_link(
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    site_id: Option<Uuid>,
+    group: Option<Uuid>,
+    valid_from: NaiveDate,
+    by: Option<Uuid>,
+) -> Result<()> {
+    let done = sqlx::query(
+        "INSERT INTO person_steering_group \
+           (person_id, site_id, steering_group_id, valid_from, created_by) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT ON CONSTRAINT person_steering_group_version_key DO UPDATE SET \
+           steering_group_id = EXCLUDED.steering_group_id, \
+           created_by = EXCLUDED.created_by, created_at = now()",
+    )
+    .bind(person_id)
+    .bind(site_id)
+    .bind(group)
+    .bind(valid_from)
+    .bind(by)
+    .execute(conn)
+    .await;
+    match done {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => Err(RepoError::NotFound),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+    use crypto::{BlindIndexKey, DataKeys, generate_key_line};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::repo::person;
+    use crate::repo::site::{self, SiteInput, ZonePolicy};
+
+    fn d(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 3, day).unwrap()
+    }
+
+    async fn mk_person(pool: &PgPool) -> Uuid {
+        let keys = (
+            DataKeys::parse(&generate_key_line(1)).unwrap(),
+            BlindIndexKey::parse(&generate_key_line(1)).unwrap(),
+        );
+        person::create_person(pool, &keys.0, &keys.1, "Jan Peeters", None)
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn mk_site(pool: &PgPool, name: &str) -> Uuid {
+        let keys = DataKeys::parse(&generate_key_line(1)).unwrap();
+        let input = SiteInput {
+            name: name.to_string(),
+            address: None,
+            lat: Some(51.0),
+            lng: Some(4.0),
+            radius_m: 120.0,
+            break_minutes: 30,
+            break_after_minutes: 360,
+            zone_policy: ZonePolicy::Flag,
+            active: true,
+        };
+        site::create_site(pool, &keys, &input).await.unwrap().id
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn code_and_name_are_unique_without_regard_to_case(pool: PgPool) {
+        let a = create(&pool, "1234", "Basisschool Noord").await.unwrap();
+        assert!(a.active);
+        let err = create(&pool, "1234", "Andere").await.unwrap_err();
+        assert!(matches!(err, RepoError::Taken("code")), "{err:?}");
+        let err = create(&pool, "5678", "basisschool noord")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RepoError::Taken("name")), "{err:?}");
+        let b = create(&pool, "AB-12", "Basisschool Zuid").await.unwrap();
+        let err = create(&pool, "ab-12", "Derde").await.unwrap_err();
+        assert!(matches!(err, RepoError::Taken("code")), "{err:?}");
+        assert_eq!(
+            list(&pool, false).await.unwrap(),
+            vec![a.clone(), b.clone()]
+        );
+        assert!(get(&pool, Uuid::new_v4()).await.unwrap().is_none());
+
+        assert!(set_active(&pool, b.id, false).await.unwrap());
+        assert!(!set_active(&pool, Uuid::new_v4(), true).await.unwrap());
+        assert_eq!(list(&pool, true).await.unwrap(), vec![a]);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_database_refuses_a_bad_code(pool: PgPool) {
+        let too_long = "1".repeat(21);
+        for bad in ["", "12 a", "12_a", "é1", too_long.as_str(), "a\n"] {
+            assert!(create(&pool, bad, "Naam").await.is_err(), "{bad:?}");
+        }
+        assert!(create(&pool, &"1".repeat(20), "Naam").await.is_ok());
+        assert!(create(&pool, "a-B-1", "").await.is_err());
+        assert!(create(&pool, "x", &"n".repeat(101)).await.is_err());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_used_code_cannot_change_but_the_name_can(pool: PgPool) {
+        let g = create(&pool, "1234", "Basisschool Noord").await.unwrap();
+        let other = create(&pool, "5678", "Basisschool Zuid").await.unwrap();
+        let p = mk_person(&pool).await;
+        let mut conn = pool.acquire().await.unwrap();
+
+        // Unused: the code may change.
+        let Updated::Saved(changed) = update(&mut conn, g.id, "1235", "Basisschool Noord")
+            .await
+            .unwrap()
+        else {
+            panic!("an unused code changes");
+        };
+        assert_eq!(changed.code, "1235");
+        assert!(matches!(
+            update(&mut conn, g.id, "5678", "x").await.unwrap_err(),
+            RepoError::Taken("code")
+        ));
+        assert!(matches!(
+            update(&mut conn, g.id, "1235", "basisschool zuid")
+                .await
+                .unwrap_err(),
+            RepoError::Taken("name")
+        ));
+        assert!(matches!(
+            update(&mut conn, Uuid::new_v4(), "1", "x")
+                .await
+                .unwrap_err(),
+            RepoError::NotFound
+        ));
+
+        set_link(&mut conn, p, None, Some(g.id), d(1), Some(p))
+            .await
+            .unwrap();
+        assert_eq!(
+            update(&mut conn, g.id, "9999", "Basisschool Noord")
+                .await
+                .unwrap(),
+            Updated::CodeInUse
+        );
+        let Updated::Saved(renamed) = update(&mut conn, g.id, "1235", "Noord").await.unwrap()
+        else {
+            panic!("the name of a used group changes");
+        };
+        assert_eq!(
+            (renamed.code.as_str(), renamed.name.as_str()),
+            ("1235", "Noord")
+        );
+        assert_eq!(used_ids(&pool).await.unwrap(), [g.id].into_iter().collect());
+
+        // Delete only while unused.
+        assert_eq!(
+            delete_unused(&mut conn, g.id).await.unwrap(),
+            DeleteOutcome::InUse
+        );
+        assert_eq!(
+            delete_unused(&mut conn, other.id).await.unwrap(),
+            DeleteOutcome::Deleted
+        );
+        assert_eq!(
+            delete_unused(&mut conn, other.id).await.unwrap(),
+            DeleteOutcome::NotFound
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_database_keeps_a_used_group(pool: PgPool) {
+        let g = create(&pool, "1234", "Noord").await.unwrap();
+        let p = mk_person(&pool).await;
+        let mut conn = pool.acquire().await.unwrap();
+        set_link(&mut conn, p, None, Some(g.id), d(1), Some(p))
+            .await
+            .unwrap();
+        // The second guard: the foreign key refuses a plain delete.
+        let err = sqlx::query("DELETE FROM steering_group WHERE id = $1")
+            .bind(g.id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(err.as_database_error().unwrap().is_foreign_key_violation());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn links_are_versioned_and_the_same_day_replaces(pool: PgPool) {
+        let g1 = create(&pool, "1", "Een").await.unwrap();
+        let g2 = create(&pool, "2", "Twee").await.unwrap();
+        let p = mk_person(&pool).await;
+        let s = mk_site(&pool, "Campus Noord").await;
+        let mut conn = pool.acquire().await.unwrap();
+
+        set_link(&mut conn, p, None, Some(g1.id), d(1), Some(p))
+            .await
+            .unwrap();
+        set_link(&mut conn, p, Some(s), Some(g2.id), d(1), Some(p))
+            .await
+            .unwrap();
+        set_link(&mut conn, p, None, Some(g2.id), d(10), Some(p))
+            .await
+            .unwrap();
+        // The same (person, site, date) replaces, also for the default (site NULL).
+        set_link(&mut conn, p, None, None, d(10), Some(p))
+            .await
+            .unwrap();
+        set_link(&mut conn, p, Some(s), None, d(1), Some(p))
+            .await
+            .unwrap();
+
+        let links = links_of(&pool, &[p]).await.unwrap().remove(&p).unwrap();
+        assert_eq!(links.len(), 3);
+        assert!(links.contains(&SteeringLink {
+            site_id: None,
+            group_id: Some(g1.id),
+            valid_from: d(1)
+        }));
+        assert!(links.contains(&SteeringLink {
+            site_id: None,
+            group_id: None,
+            valid_from: d(10)
+        }));
+        assert!(links.contains(&SteeringLink {
+            site_id: Some(s),
+            group_id: None,
+            valid_from: d(1)
+        }));
+        assert!(links_of(&pool, &[Uuid::new_v4()]).await.unwrap().is_empty());
+
+        // Unknown person, site or group: not found.
+        for (person, site, group) in [
+            (Uuid::new_v4(), None, None),
+            (p, Some(Uuid::new_v4()), None),
+            (p, None, Some(Uuid::new_v4())),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            let err = set_link(&mut tx, person, site, group, d(2), Some(p))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RepoError::NotFound), "{err:?}");
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_person_with_links_is_deleted_with_them_unless_they_made_one(pool: PgPool) {
+        let g = create(&pool, "1234", "Noord").await.unwrap();
+        let (set_up, maker) = (mk_person(&pool).await, mk_person(&pool).await);
+        let mut conn = pool.acquire().await.unwrap();
+        set_link(&mut conn, set_up, None, Some(g.id), d(1), Some(maker))
+            .await
+            .unwrap();
+        // The links of the person go with them.
+        assert_eq!(
+            person::delete_without_history(&mut conn, set_up)
+                .await
+                .unwrap(),
+            person::DeleteOutcome::Deleted
+        );
+        assert!(links_of(&pool, &[set_up]).await.unwrap().is_empty());
+        // Someone who made a link is part of its history.
+        let other = mk_person(&pool).await;
+        set_link(&mut conn, other, None, Some(g.id), d(1), Some(maker))
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            person::delete_without_history(&mut tx, maker)
+                .await
+                .unwrap(),
+            person::DeleteOutcome::HasHistory
+        );
+    }
+}

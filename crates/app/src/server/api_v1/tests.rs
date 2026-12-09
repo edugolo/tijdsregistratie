@@ -2083,3 +2083,176 @@ async fn openapi_lists_the_export_profile_operations(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn steering_groups_are_listed_and_set_through_people(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(&pool, &[ApiScope::PeopleWrite, ApiScope::PeopleRead], None).await;
+    steering_group::create(&pool, "1234", "Basisschool Noord")
+        .await
+        .unwrap();
+    steering_group::create(&pool, "5678", "Basisschool Zuid")
+        .await
+        .unwrap();
+    let off = steering_group::create(&pool, "9999", "Oud").await.unwrap();
+    steering_group::set_active(&pool, off.id, false)
+        .await
+        .unwrap();
+
+    let listed = json(bearer(&app, "/api/v1/steering-groups", &k.raw).await).await;
+    let codes: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["1234", "5678", "9999"]);
+    let read_only = key(&pool, &[ApiScope::HoursRead], None).await;
+    assert_eq!(
+        bearer(&app, "/api/v1/steering-groups", &read_only.raw)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Create with a default and a group for one site; both start today.
+    let site = f.site_b.to_string();
+    let mut body = upsert_body("Dora Nieuw", "employee", &[f.site_a, f.site_b], true);
+    body["steering_group"] = "1234".into();
+    body["site_steering_groups"] = serde_json::json!({ site.clone(): "5678" });
+    let res = send(
+        &app,
+        "PUT",
+        "/api/v1/people/EXT-9",
+        &k.raw,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = json(res).await;
+    assert_eq!(created["steering_groups"]["default"], "1234");
+    let at = |v: &Value, s: Uuid| {
+        v["steering_groups"]["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["site_id"] == s.to_string())
+            .unwrap()["code"]
+            .clone()
+    };
+    assert_eq!(at(&created, f.site_b), "5678");
+    assert_eq!(
+        at(&created, f.site_a),
+        "1234",
+        "a site without its own group has the default"
+    );
+
+    // The same body again changes nothing; absent fields leave the groups alone; null clears.
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM person_steering_group")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, 2);
+    let res = send(&app, "PUT", "/api/v1/people/EXT-9", &k.raw, Some(body)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(rows().await, 2);
+    let plain = upsert_body("Dora Nieuw", "employee", &[f.site_a, f.site_b], true);
+    let res = send(
+        &app,
+        "PUT",
+        "/api/v1/people/EXT-9",
+        &k.raw,
+        Some(plain.clone()),
+    )
+    .await;
+    assert_eq!(json(res).await["steering_groups"]["default"], "1234");
+    let mut clear = plain.clone();
+    clear["steering_group"] = Value::Null;
+    clear["site_steering_groups"] = serde_json::json!({ site: null });
+    let cleared = json(send(&app, "PUT", "/api/v1/people/EXT-9", &k.raw, Some(clear)).await).await;
+    assert_eq!(cleared["steering_groups"]["default"], Value::Null);
+    assert_eq!(at(&cleared, f.site_b), Value::Null);
+
+    // An unknown or deactivated code, a site outside the person's sites and a bad code are 400.
+    for (field, value) in [
+        ("steering_group", serde_json::json!("0000")),
+        ("steering_group", serde_json::json!("9999")),
+        ("steering_group", serde_json::json!("12 3")),
+        (
+            "site_steering_groups",
+            serde_json::json!({ Uuid::new_v4().to_string(): "1234" }),
+        ),
+        ("site_steering_groups", serde_json::json!({ "x": "1234" })),
+    ] {
+        let mut bad = plain.clone();
+        bad[field] = value;
+        let res = send(&app, "PUT", "/api/v1/people/EXT-9", &k.raw, Some(bad)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+    let actions = audit_actions_of(&pool, "person.").await;
+    assert!(actions.iter().all(|a| a.starts_with("person.")));
+    let fields: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT changed_fields FROM audit_log WHERE action = 'person.updated' ORDER BY at, id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(fields[0].iter().any(|f| f == "steering_group:default"));
+    assert!(
+        fields
+            .iter()
+            .flatten()
+            .all(|f| !f.contains("Dora") && !f.contains("Noord"))
+    );
+
+    // The OpenAPI document describes the field and the endpoint.
+    let spec = json(get(&app, "/api/v1/openapi.json", &[]).await).await;
+    assert!(spec["paths"]["/api/v1/steering-groups"]["get"].is_object());
+    assert!(
+        spec["components"]["schemas"]["PersonDto"]["properties"]["steering_groups"].is_object()
+    );
+    assert!(
+        spec["components"]["schemas"]["PersonUpsert"]["properties"]["steering_group"].is_object()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restricted_key_sees_and_sets_only_its_own_sites(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = fixture(&pool, "on").await;
+    let app = router(&f, 100);
+    let k = key(
+        &pool,
+        &[ApiScope::PeopleWrite, ApiScope::PeopleRead],
+        Some(&[f.site_a]),
+    )
+    .await;
+    let g = steering_group::create(&pool, "1234", "Noord")
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    for site in [f.site_a, f.site_b] {
+        steering_group::set_link(&mut conn, f.carla, Some(site), Some(g.id), date(1), None)
+            .await
+            .unwrap();
+    }
+    let body = json(bearer(&app, "/api/v1/people", &k.raw).await).await;
+    let carla = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Carla Voorbeeld")
+        .unwrap();
+    let sites = carla["steering_groups"]["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0]["site_id"], f.site_a.to_string());
+    // A site outside the key is refused when it is set.
+    let mut set = upsert_body("Anna Voorbeeld", "employee", &[f.site_a], true);
+    set["site_steering_groups"] = serde_json::json!({ f.site_b.to_string(): "1234" });
+    let res = send(&app, "PUT", "/api/v1/people/EXT-1", &k.raw, Some(set)).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
