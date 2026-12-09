@@ -5,9 +5,9 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
-use domain::{SteeringLink, link_in_force, single_line_allowed};
+use domain::{SteeringLink, link_in_force, single_line_allowed, steering_code, within_reach};
 use sqlx::{PgConnection, PgPool};
 use store::repo::role::{self, Role, StaffScope};
 use store::repo::steering_group::{self, DeleteOutcome, SteeringGroup, Updated};
@@ -24,20 +24,9 @@ use crate::api::steering_groups::{
     SteeringStateDto,
 };
 
-/// How far ahead a link may start, and how far back it may reach, in days (the longest period
-/// that can be validated in one go).
-const MAX_DAYS_AWAY: u64 = hours::MAX_PERIOD_DAYS as u64;
-
-/// A code: trimmed, 1 to 20 ASCII letters, digits or `-`. The code ends up in exports and in
-/// the API, so nothing else is allowed (the database enforces the same).
+/// A code by the rule of `domain::steering_code`.
 pub fn validate_code(code: &str) -> Result<String> {
-    let code = code.trim();
-    let n = code.chars().count();
-    let plain = code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    if n == 0 || n > steering_group::CODE_MAX_CHARS || !plain {
-        return Err(StaffError::Invalid("code"));
-    }
-    Ok(code.to_string())
+    steering_code(code).ok_or(StaffError::Invalid("code"))
 }
 
 /// A name: trimmed, 1 to 100 characters on one line, with the character rule of free text.
@@ -97,7 +86,8 @@ pub async fn save_group(
     let mut tx = begin(env).await?;
     let saved = match form.id {
         Some(id) => {
-            let existing = steering_group::get(&mut *tx, id)
+            // Locked, so the fields that changed are those of the row that is replaced.
+            let existing = steering_group::get_for_update(&mut tx, id)
                 .await?
                 .ok_or(StaffError::NotFound)?;
             let mut fields = Vec::new();
@@ -159,15 +149,19 @@ pub async fn set_group_active(
 ) -> Result<SteeringGroupDto> {
     require_admin(scope)?;
     let mut tx = begin(env).await?;
-    if !steering_group::set_active(&mut *tx, id, active).await? {
-        return Err(StaffError::NotFound);
+    match steering_group::set_active(&mut *tx, id, active).await? {
+        None => return Err(StaffError::NotFound),
+        // Already so: nothing changed, so nothing is audited.
+        Some(false) => {}
+        Some(true) => {
+            let action = if active {
+                "steering_group.activated"
+            } else {
+                "steering_group.deactivated"
+            };
+            audit(&mut *tx, scope, action, "steering_group", id, &["active"]).await?;
+        }
     }
-    let action = if active {
-        "steering_group.activated"
-    } else {
-        "steering_group.deactivated"
-    };
-    audit(&mut *tx, scope, action, "steering_group", id, &["active"]).await?;
     let saved = steering_group::get(&mut *tx, id)
         .await?
         .ok_or(StaffError::NotFound)?;
@@ -226,17 +220,20 @@ async fn today_of(pool: &PgPool, now: DateTime<Utc>) -> Result<NaiveDate> {
 
 /// The steering groups of a person as of today. HR and admins for anyone (an unknown person is
 /// `NotFound`); managers for the people who work at one of their sites, read only (anyone else is
-/// `Forbidden`, like in the hours).
+/// `Forbidden`, like in the hours), and only with the schools of their own scope; the default is
+/// always shown.
 pub async fn person_links(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<PersonSteeringDto> {
-    if scope.can_view_all_sites() {
-        person::get_person(env.pool, env.keys, person_id)
+    if scope.can_view_all_sites()
+        && !person::created_at(env.pool, &[person_id])
             .await?
-            .ok_or(StaffError::NotFound)?;
+            .contains_key(&person_id)
+    {
+        return Err(StaffError::NotFound);
     }
     let employee_sites = role::employee_sites(env.pool, person_id).await?;
     if !role::scope_allows_sites(scope, &employee_sites) {
@@ -251,6 +248,8 @@ pub async fn person_links(
         .await?
         .into_iter()
         .filter(|s| employee_sites.contains(&s.id))
+        // A manager sees the schools of their own scope only, not those of another school.
+        .filter(|s| scope.can_view_all_sites() || scope.site_ids.contains(&s.id))
         .map(|s| SiteSteeringDto {
             site_id: s.id,
             site_name: s.name,
@@ -265,12 +264,14 @@ pub async fn person_links(
     })
 }
 
-/// Refuses (`Conflict("period_validated")`) a change that reaches into validated days. Takes the
-/// person lock and the validation lock of every site where the person works or worked in
-/// `[from, today)` (in site order, like a correction and a period validation do), so the check
-/// and the change see a validation that is committing at the same moment. Without days in the
-/// past, there is nothing to check.
-async fn require_open_days(
+/// Refuses (`Conflict("period_validated")`) a link from `from` that reaches into validated days.
+/// Takes the person lock and the validation lock of every site where the person works or worked
+/// in `[from, today]` (in site order, like a correction and a period validation do), so the check
+/// and the change see a validation that is committing at the same moment. Today itself is
+/// included: it normally cannot be validated, but a validation that commits right after
+/// midnight, when today was still tomorrow, must be seen. A `from` after today has nothing to
+/// check.
+pub(super) async fn require_open_days(
     conn: &mut PgConnection,
     tz: Tz,
     person_id: Uuid,
@@ -278,12 +279,12 @@ async fn require_open_days(
     from: NaiveDate,
     today: NaiveDate,
 ) -> Result<()> {
-    if from >= today {
+    if from > today {
         return Ok(());
     }
     time_event::lock_person(&mut *conn, person_id).await?;
     let bounds = |date| hours::day_bounds(tz, date).map_err(|_| StaffError::Internal);
-    let (start, end) = (bounds(from)?.0, bounds(today)?.0);
+    let (start, end) = (bounds(from)?.0, bounds(today)?.1);
     let mut sites: Vec<Uuid> = time_event::events_between(&mut *conn, &[person_id], start, end)
         .await?
         .into_iter()
@@ -295,8 +296,7 @@ async fn require_open_days(
     for site_id in &sites {
         validation::lock_site(&mut *conn, *site_id).await?;
     }
-    let yesterday = today.pred_opt().unwrap_or(today);
-    if validation::active_between(&mut *conn, &sites, from, yesterday)
+    if validation::active_between(&mut *conn, &sites, from, today)
         .await?
         .is_empty()
     {
@@ -309,8 +309,8 @@ async fn require_open_days(
 /// HR and admins, on people they may manage (not admins, HR members or themselves): the same
 /// person rules as the contract data, checked on freshly read roles under the admin-change lock.
 /// Sets the group of the person's default (`site` `None`) or of one of their employee sites from
-/// `valid_from` (default today; at most a year back or ahead). `group` `None` is "none" for the
-/// default and "as the default" for a site; a group must be active. A date in the past is
+/// `valid_from` (default today; at most 366 days back or ahead). `group` `None` is "none" for the
+/// default and "as the default" for a site; a group must be active. A date up to today is
 /// refused when it reaches into validated days (`Conflict("period_validated")`). The same
 /// (person, site, date) replaces the earlier link. Audit: ids and field names only.
 pub async fn set_person_steering_group(
@@ -328,12 +328,7 @@ pub async fn set_person_steering_group(
     let tz = settings::get_settings(env.pool).await?.timezone;
     let today = hours::local_date(tz, now);
     let from = valid_from.unwrap_or(today);
-    let reach = Days::new(MAX_DAYS_AWAY);
-    if today.checked_add_days(reach).is_none_or(|last| from > last)
-        || today
-            .checked_sub_days(reach)
-            .is_none_or(|first| from < first)
-    {
+    if !within_reach(today, from) {
         return Err(StaffError::Invalid("valid_from"));
     }
     let mut tx = begin(env).await?;
@@ -800,7 +795,8 @@ mod tests {
         let today = person_links(&e, &admin, anna, now).await.unwrap().today;
         let (tenth, fifth) = (today - Duration::days(10), today - Duration::days(5));
 
-        // Anna also clocked at site B on one of the days; B's validation counts too.
+        // Anna works at site A only, but clocked at site B on one day, and only B is validated: the
+        // check has to find B through that registration.
         let tz = settings::get_settings(&pool).await.unwrap().timezone;
         let noon = tz
             .from_local_datetime(&(today - Duration::days(7)).and_hms_opt(12, 0, 0).unwrap())
@@ -831,7 +827,8 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        // From today on: always allowed. From a validated day: refused, nothing written.
+        // From today: allowed (today is never validated). From a validated day: refused, nothing
+        // written.
         set_person_steering_group(&e, &admin, anna, None, Some(group), None, now)
             .await
             .unwrap();
@@ -885,5 +882,99 @@ mod tests {
         set_person_steering_group(&e, &admin, anna, None, Some(group), Some(tenth), now)
             .await
             .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_validation_that_is_committing_is_seen_by_a_back_dated_link(pool: PgPool) {
+        let k = keys();
+        let e = staff_env(&pool, &k);
+        let site_a = mk_site(&pool, &k, "Campus Noord").await;
+        let admin_id = mk_person(&pool, &k, "Ada Admin", Role::Admin, None).await;
+        let admin = scope_of(&pool, admin_id).await;
+        let anna = mk_person(&pool, &k, "Anna Voorbeeld", Role::Employee, Some(site_a)).await;
+        let group = save_group(&e, &admin, form(None, "1111", "Noord"))
+            .await
+            .unwrap()
+            .id;
+        let now = Utc::now();
+        let today = person_links(&e, &admin, anna, now).await.unwrap().today;
+
+        // A validation of the days up to yesterday holds the site lock and is not committed yet.
+        let mut validating = pool.begin().await.unwrap();
+        validation::lock_site(&mut validating, site_a)
+            .await
+            .unwrap();
+        validation::validate(
+            &mut validating,
+            site_a,
+            today - Duration::days(3),
+            today - Duration::days(1),
+            admin_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // A link from inside that period has to wait for it, then sees it. Without the lock it
+        // would not see the uncommitted validation and succeed.
+        let link = set_person_steering_group(
+            &e,
+            &admin,
+            anna,
+            None,
+            Some(group),
+            Some(today - Duration::days(2)),
+            now,
+        );
+        let commit_later = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            validating.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(link, commit_later);
+        assert_eq!(result, Err(StaffError::Conflict("period_validated")));
+        assert_eq!(
+            person_links(&e, &admin, anna, now)
+                .await
+                .unwrap()
+                .default
+                .since,
+            None
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_sees_only_the_schools_of_their_scope(pool: PgPool) {
+        let k = keys();
+        let e = staff_env(&pool, &k);
+        let site_a = mk_site(&pool, &k, "Campus Noord").await;
+        let site_b = mk_site(&pool, &k, "Campus Zuid").await;
+        let admin = scope_of(
+            &pool,
+            mk_person(&pool, &k, "Ada Admin", Role::Admin, None).await,
+        )
+        .await;
+        let manager = scope_of(
+            &pool,
+            mk_person(&pool, &k, "Mia Manager", Role::Manager, Some(site_a)).await,
+        )
+        .await;
+        let carla = mk_person(&pool, &k, "Carla Voorbeeld", Role::Employee, Some(site_a)).await;
+        role::assign(&pool, carla, Role::Employee, Some(site_b), None)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let names = |dto: &PersonSteeringDto| {
+            dto.sites
+                .iter()
+                .map(|s| s.site_name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&person_links(&e, &admin, carla, now).await.unwrap()),
+            ["Campus Noord", "Campus Zuid"]
+        );
+        assert_eq!(
+            names(&person_links(&e, &manager, carla, now).await.unwrap()),
+            ["Campus Noord"]
+        );
     }
 }

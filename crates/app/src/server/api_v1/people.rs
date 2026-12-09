@@ -19,8 +19,8 @@ use uuid::Uuid;
 use super::auth::{ApiAuth, ApiState, record_call};
 use super::error::{ApiError, ErrorBody};
 use crate::server::hours::{PAYROLL_NUMBER_MAX_CHARS, local_date};
-use crate::server::staff::validate_name;
-use crate::server::steering_groups::validate_code;
+use crate::server::staff::{StaffError, validate_name};
+use crate::server::steering_groups::{require_open_days, validate_code};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -258,7 +258,8 @@ pub struct PersonUpsert {
     /// Steering groups per site: site id to code. A `null` code means "as the default". Only
     /// sites in `site_ids`; sites that are absent stay as they are. A change starts today.
     #[serde(default)]
-    pub site_steering_groups: Option<std::collections::BTreeMap<String, Option<String>>>,
+    #[schema(value_type = Option<std::collections::BTreeMap<String, Option<String>>>)]
+    pub site_steering_groups: Option<std::collections::BTreeMap<Uuid, Option<String>>>,
 }
 
 /// Tells a field that is present as `null` from one that is absent (which `default` makes `None`).
@@ -283,11 +284,10 @@ fn steering_changes(body: &PersonUpsert, sites: &[Uuid]) -> Result<SteeringChang
     let default = body.steering_group.as_ref().map(code).transpose()?;
     let mut per_site = Vec::new();
     for (site, wanted) in body.site_steering_groups.iter().flatten() {
-        let site: Uuid = site.parse().map_err(|_| ApiError::InvalidRequest)?;
-        if !sites.contains(&site) {
+        if !sites.contains(site) {
             return Err(ApiError::InvalidRequest);
         }
-        per_site.push((site, code(wanted)?));
+        per_site.push((*site, code(wanted)?));
     }
     Ok(SteeringChanges {
         default,
@@ -438,7 +438,16 @@ pub async fn upsert_person(
         }
     }
     if steering.default.is_some() || !steering.sites.is_empty() {
-        let today = local_date(settings::get_settings(pool).await?.timezone, Utc::now());
+        let tz = settings::get_settings(pool).await?.timezone;
+        let today = local_date(tz, Utc::now());
+        // Same locks and check as the staff screen: a link that starts today still waits for a
+        // validation that is committing.
+        require_open_days(&mut tx, tz, id, &sites, today, today)
+            .await
+            .map_err(|e| match e {
+                StaffError::Conflict(_) => ApiError::Conflict,
+                _ => ApiError::Internal,
+            })?;
         let links = steering_group::links_of(&mut *tx, &[id])
             .await?
             .remove(&id)

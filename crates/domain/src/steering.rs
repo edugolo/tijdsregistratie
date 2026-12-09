@@ -2,8 +2,37 @@
 //! processing. A person has links that are valid from a date; this module decides which link
 //! applies to a day. Pure decision: callers pass the links and the date in.
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use uuid::Uuid;
+
+/// Longest code, in characters (database CHECK).
+pub const CODE_MAX_CHARS: usize = 20;
+/// Longest name, in characters (database CHECK).
+pub const NAME_MAX_CHARS: usize = 100;
+/// How far a link may start ahead of today or reach back, in days.
+pub const MAX_DAYS_AWAY: u64 = 366;
+
+/// A steering group code: trimmed, 1 to 20 ASCII letters, digits or `-`, the first a letter or
+/// digit. The code ends up in exports and in the API, so nothing else is allowed (the database
+/// enforces the same).
+pub fn steering_code(code: &str) -> Option<String> {
+    let code = code.trim();
+    let mut chars = code.chars();
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (plain && code.chars().count() <= CODE_MAX_CHARS).then(|| code.to_string())
+}
+
+/// Whether `date` lies at most [`MAX_DAYS_AWAY`] days from `today`, either way.
+pub fn within_reach(today: NaiveDate, date: NaiveDate) -> bool {
+    let reach = Days::new(MAX_DAYS_AWAY);
+    today
+        .checked_sub_days(reach)
+        .is_some_and(|first| date >= first)
+        && today
+            .checked_add_days(reach)
+            .is_some_and(|last| date <= last)
+}
 
 /// One link of a person, valid from `valid_from` until the next link of the same site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +114,40 @@ mod tests {
             group_id: group.map(id),
             valid_from: d(day),
         }
+    }
+
+    #[test]
+    fn a_code_is_short_and_plain_and_starts_with_a_letter_or_digit() {
+        assert_eq!(steering_code(" 1234 "), Some("1234".into()));
+        assert_eq!(steering_code("ab-12"), Some("ab-12".into()));
+        assert_eq!(steering_code("7"), Some("7".into()));
+        assert!(steering_code(&"1".repeat(20)).is_some());
+        for bad in [
+            "",
+            "  ",
+            "-1",
+            "12 a",
+            "12_a",
+            "bevé",
+            "a.b",
+            "a\nb",
+            &"1".repeat(21),
+        ] {
+            assert_eq!(steering_code(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_date_is_within_reach_up_to_a_year_either_way() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let at = |days: i64| {
+            today
+                .checked_add_signed(chrono::Duration::days(days))
+                .unwrap()
+        };
+        assert!(within_reach(today, today));
+        assert!(within_reach(today, at(366)) && within_reach(today, at(-366)));
+        assert!(!within_reach(today, at(367)) && !within_reach(today, at(-367)));
     }
 
     #[test]

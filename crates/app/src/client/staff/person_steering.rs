@@ -3,8 +3,9 @@
 //! or on a date they choose); managers see it read only. Hours, export and scope do not use it
 //! yet.
 
-use chrono::{Days, NaiveDate};
+use chrono::NaiveDate;
 use dioxus::prelude::*;
+use domain::within_reach;
 use uuid::Uuid;
 
 use super::field::{Field, error_id};
@@ -18,9 +19,6 @@ use crate::api::steering_groups::{
 use crate::client::fmt::day_label;
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
-
-/// How far a start date may lie from today, in days (the server refuses more).
-const MAX_DAYS_AWAY: u64 = 366;
 
 /// A change that waits for a "Ja": `site` `None` is the default.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,14 +71,7 @@ fn parse_start(text: &str, today: NaiveDate) -> Result<Option<NaiveDate>, ()> {
         return Ok(None);
     }
     let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| ())?;
-    let reach = Days::new(MAX_DAYS_AWAY);
-    let near = today
-        .checked_sub_days(reach)
-        .is_some_and(|first| date >= first)
-        && today
-            .checked_add_days(reach)
-            .is_some_and(|last| date <= last);
-    near.then_some(Some(date)).ok_or(())
+    within_reach(today, date).then_some(Some(date)).ok_or(())
 }
 
 /// What a change means, in a question: the school (or the default), the date and the groups.

@@ -13,11 +13,6 @@ use uuid::Uuid;
 
 use super::{RepoError, Result};
 
-/// Longest code, in characters. Letters, digits and `-` only (database CHECK).
-pub const CODE_MAX_CHARS: usize = 20;
-/// Longest name, in characters (database CHECK).
-pub const NAME_MAX_CHARS: usize = 100;
-
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct SteeringGroup {
     pub id: Uuid,
@@ -50,18 +45,18 @@ macro_rules! columns {
     };
 }
 
-/// A violated unique index says which value was taken.
+/// A violated code or name index says which value was taken; any other violation is an error.
 fn taken(e: sqlx::Error) -> RepoError {
-    match &e {
-        sqlx::Error::Database(db) if db.is_unique_violation() => {
-            if db.constraint() == Some("steering_group_code_idx") {
-                RepoError::Taken("code")
-            } else {
-                RepoError::Taken("name")
-            }
+    if let sqlx::Error::Database(db) = &e
+        && db.is_unique_violation()
+    {
+        match db.constraint() {
+            Some("steering_group_code_idx") => return RepoError::Taken("code"),
+            Some("steering_group_name_idx") => return RepoError::Taken("name"),
+            _ => {}
         }
-        _ => e.into(),
     }
+    e.into()
 }
 
 /// The code is stored as given. `Taken("code")` or `Taken("name")` when another group has it
@@ -80,29 +75,54 @@ pub async fn create<'e>(db: impl PgExecutor<'e>, code: &str, name: &str) -> Resu
 
 /// Replaces code and name. `NotFound` when the group does not exist, `Taken(..)` when another
 /// group has the code or the name, [`Updated::CodeInUse`] when the code changes while a link uses
-/// the group. A concurrent assignment reads the group under a share lock, so it either commits
-/// before this update or waits for it.
+/// the group.
+///
+/// What is guaranteed: the row is locked first (`FOR UPDATE`), and only then is the use of the
+/// group read, in a statement of its own, so it sees every link that was committed before the
+/// lock was granted. An assignment reads the group `FOR SHARE` (see [`get_for_share`]) and holds
+/// that until it commits, so this update waits for it and then finds its link; an assignment that
+/// starts after the lock waits for this transaction instead.
 pub async fn update(conn: &mut PgConnection, id: Uuid, code: &str, name: &str) -> Result<Updated> {
-    let row: Option<SteeringGroup> = sqlx::query_as(concat!(
-        "UPDATE steering_group g SET code = $2, name = $3 WHERE g.id = $1 \
-         AND (g.code = $2 OR NOT EXISTS \
-              (SELECT 1 FROM person_steering_group l WHERE l.steering_group_id = g.id)) \
-         RETURNING ",
+    let current = get_for_update(&mut *conn, id)
+        .await?
+        .ok_or(RepoError::NotFound)?;
+    if current.code != code && is_used(&mut *conn, id).await? {
+        return Ok(Updated::CodeInUse);
+    }
+    let row: SteeringGroup = sqlx::query_as(concat!(
+        "UPDATE steering_group SET code = $2, name = $3 WHERE id = $1 RETURNING ",
         columns!()
     ))
     .bind(id)
     .bind(code)
     .bind(name)
-    .fetch_optional(&mut *conn)
+    .fetch_one(conn)
     .await
     .map_err(taken)?;
-    match row {
-        Some(row) => Ok(Updated::Saved(row)),
-        None => match get(&mut *conn, id).await? {
-            Some(_) => Ok(Updated::CodeInUse),
-            None => Err(RepoError::NotFound),
-        },
-    }
+    Ok(Updated::Saved(row))
+}
+
+/// Whether a link uses the group.
+async fn is_used(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM person_steering_group WHERE steering_group_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Like [`get`], but locks the row until the transaction ends: assignments (which hold it
+/// `FOR SHARE`) wait for the caller, and the caller waits for them.
+pub async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> Result<Option<SteeringGroup>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM steering_group WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?)
 }
 
 pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> Result<Option<SteeringGroup>> {
@@ -156,14 +176,24 @@ pub async fn list<'e>(db: impl PgExecutor<'e>, active_only: bool) -> Result<Vec<
     .await?)
 }
 
-/// Returns false if the group does not exist.
-pub async fn set_active<'e>(db: impl PgExecutor<'e>, id: Uuid, active: bool) -> Result<bool> {
-    let done = sqlx::query("UPDATE steering_group SET active = $2 WHERE id = $1")
-        .bind(id)
-        .bind(active)
-        .execute(db)
-        .await?;
-    Ok(done.rows_affected() > 0)
+/// Sets the flag. `None` when the group does not exist, `Some(false)` when it already had that
+/// value (nothing changed), `Some(true)` when it changed.
+pub async fn set_active<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    active: bool,
+) -> Result<Option<bool>> {
+    let (found, changed): (i64, i64) = sqlx::query_as(
+        "WITH hit AS (SELECT id FROM steering_group WHERE id = $1), \
+              upd AS (UPDATE steering_group SET active = $2 \
+                      WHERE id = $1 AND active IS DISTINCT FROM $2 RETURNING id) \
+         SELECT (SELECT count(*) FROM hit), (SELECT count(*) FROM upd)",
+    )
+    .bind(id)
+    .bind(active)
+    .fetch_one(db)
+    .await?;
+    Ok((found > 0).then_some(changed > 0))
 }
 
 /// The groups that at least one link uses.
@@ -362,15 +392,17 @@ mod tests {
         );
         assert!(get(&pool, Uuid::new_v4()).await.unwrap().is_none());
 
-        assert!(set_active(&pool, b.id, false).await.unwrap());
-        assert!(!set_active(&pool, Uuid::new_v4(), true).await.unwrap());
+        assert_eq!(set_active(&pool, b.id, false).await.unwrap(), Some(true));
+        // Nothing changes when it already is so, and an unknown group is `None`.
+        assert_eq!(set_active(&pool, b.id, false).await.unwrap(), Some(false));
+        assert_eq!(set_active(&pool, Uuid::new_v4(), true).await.unwrap(), None);
         assert_eq!(list(&pool, true).await.unwrap(), vec![a]);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_database_refuses_a_bad_code(pool: PgPool) {
         let too_long = "1".repeat(21);
-        for bad in ["", "12 a", "12_a", "é1", too_long.as_str(), "a\n"] {
+        for bad in ["", "-1", "12 a", "12_a", "é1", too_long.as_str(), "a\n"] {
             assert!(create(&pool, bad, "Naam").await.is_err(), "{bad:?}");
         }
         assert!(create(&pool, &"1".repeat(20), "Naam").await.is_ok());
@@ -587,5 +619,29 @@ mod tests {
             labels[&north.id],
             ("1111".to_string(), "Basisschool Noord".to_string())
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_code_cannot_change_under_a_link_that_is_being_made(pool: PgPool) {
+        let g = create(&pool, "1234", "Noord").await.unwrap();
+        let p = mk_person(&pool).await;
+        // An assignment: reads the group under a share lock and inserts the link, not yet
+        // committed.
+        let mut assign = pool.begin().await.unwrap();
+        get_for_share(&mut assign, g.id).await.unwrap().unwrap();
+        set_link(&mut assign, p, None, Some(g.id), d(1), Some(p))
+            .await
+            .unwrap();
+        // The code change waits for it.
+        let other = pool.clone();
+        let change = tokio::spawn(async move {
+            let mut conn = other.acquire().await.unwrap();
+            update(&mut conn, g.id, "9999", "Noord").await.unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!change.is_finished(), "the change waits for the assignment");
+        assign.commit().await.unwrap();
+        assert_eq!(change.await.unwrap(), Updated::CodeInUse);
+        assert_eq!(get(&pool, g.id).await.unwrap().unwrap().code, "1234");
     }
 }

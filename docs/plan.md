@@ -320,7 +320,7 @@ Encrypted columns marked 🔒.
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
   API (`GET /people`).
-- `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, unique without regard to case), name (1 to
+- `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, the first a letter or digit, unique without regard to case), name (1 to
   100 chars on one line, unique without regard to case), active, created_at. Organisation
   configuration in plaintext, not personal data; separate from the cost centre of a site or a
   group of sites. See "Steering groups".
@@ -715,8 +715,8 @@ hours, export and API (below). Validation and manager scope are unchanged.
 
 Decisions:
 
-- The code is organisation configuration, not fixed to 4 digits: 1 to 20 letters, digits or `-`,
-  unique without regard to case, no encryption (like contract types). Name: 1 to 100 characters,
+- The code is organisation configuration, not fixed to 4 digits: 1 to 20 letters, digits or `-` (the first a
+  letter or digit), unique without regard to case, no encryption (like contract types). Name: 1 to 100 characters,
   unique without regard to case.
 - Person links are versioned with `valid_from`, so a change never rewrites a past day. The rule
   for day D at site S (`domain::steering_group_on`): the latest link of (person, S) valid on D;
@@ -730,16 +730,19 @@ Decisions:
   the foreign key is a second guard).
 - Validation stays per site. Managers stay site based; only HR and admins set links (the same
   person rules as payroll number and contract type: not admins, HR members or themselves),
-  managers see them read only on people at their sites.
+  managers see them read only on people at their sites, and only the schools they manage (the
+  default row is always shown, `person_links`).
 
 Server (`server::steering_groups`): admins manage the groups (`steering_group.created`,
 `.updated` with the changed fields `code` and `name`, `.activated`, `.deactivated`, `.deleted`).
 `set_person_steering_group` (HR and admins) runs under the admin-change lock with
 `roles_for_change`; a site row needs an employee link at that site; the group must be active;
-`valid_from` defaults to today and may be at most 366 days ahead or back. A date in the past
-takes the person lock and the validation lock of every site where the person works or worked in
-`[valid_from, today)` (site order, like a correction) and is refused with 409 `period_validated`
-when any of those sites has an active validation in that range. The same (person, site, date)
+`valid_from` defaults to today and may be at most 366 days ahead or back. A date up to
+today takes the person lock and the validation lock of every site where the person works or worked
+in `[valid_from, today]` (site order, like a correction; today is included so a validation that
+commits right after midnight is seen) and is refused with 409 `period_validated` when any of those
+sites has an active validation in that range. The API v1 path (a link that starts today) takes the
+same locks and runs the same check. The same (person, site, date)
 replaces the earlier link, only after that check. Audit `person.steering_group_changed` with the
 fields `default` or `site:<id>`, `steering_group_id` and `valid_from`, ids only. A staff 409 now
 carries a fixed word in the `details` of the answer (`code`, `name`, `code_in_use`, `in_use`,

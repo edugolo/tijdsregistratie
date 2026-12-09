@@ -2,11 +2,11 @@
 -- processing, for example the code of the social secretariat. Organisation configuration, not
 -- personal data: code and name are plaintext. Separate from the cost centre of a site or a group
 -- of sites, which belongs to a place.
--- The code is 1 to 20 characters from A-Z a-z 0-9 -, unique without regard to case. A code
+-- The code is 1 to 20 characters from A-Z a-z 0-9 -, the first a letter or digit, unique without regard to case. A code
 -- cannot change once a link uses it (the server says so); deactivating keeps every link.
 CREATE TABLE steering_group (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    code       text NOT NULL CHECK (code COLLATE "C" ~ '^[0-9A-Za-z-]{1,20}$'),
+    code       text NOT NULL CHECK (code COLLATE "C" ~ '^[0-9A-Za-z][0-9A-Za-z-]{0,19}$'),
     name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
     active     boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -30,3 +30,5 @@ CREATE TABLE person_steering_group (
         UNIQUE NULLS NOT DISTINCT (person_id, site_id, valid_from)
 );
 CREATE INDEX person_steering_group_group_idx ON person_steering_group (steering_group_id);
+-- Deleting a person looks for the links they made.
+CREATE INDEX person_steering_group_created_by_idx ON person_steering_group (created_by);

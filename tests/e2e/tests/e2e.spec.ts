@@ -1849,7 +1849,7 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   await page.getByLabel('Code', { exact: true }).fill('12 a');
   await page.getByLabel('Naam', { exact: true }).fill('Basisschool Noord');
   await page.getByRole('button', { name: 'Opslaan' }).click();
-  await expect(page.getByText('Gebruik 1 tot 20 letters, cijfers of streepjes.')).toBeVisible();
+  await expect(page.getByText('Begin met een letter of cijfer; daarna letters, cijfers of streepjes, samen hoogstens 20.')).toBeVisible();
   await page.getByLabel('Code', { exact: true }).fill('1234');
   await page.getByRole('button', { name: 'Opslaan' }).click();
   await expect(page.locator('li.st-row').filter({ hasText: 'Basisschool Noord' })).toBeVisible();
@@ -1870,13 +1870,17 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   const panel = page.locator('aside.st-panel');
   await expect(panel.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
   const secondSchool = panel.getByRole('button', { name: second, exact: true });
+  // Start from a known state: Fatima works at the second school (linked here when she did not),
+  // and the block lists that school as soon as the link exists.
+  await expect(secondSchool).toHaveAttribute('aria-pressed', /^(true|false)$/);
   const addedSecond = (await secondSchool.getAttribute('aria-pressed')) === 'false';
   if (addedSecond) {
     await secondSchool.click();
-    await expect(secondSchool).toHaveAttribute('aria-pressed', 'true');
   }
+  await expect(secondSchool).toHaveAttribute('aria-pressed', 'true');
   const standard = panel.getByLabel('Standaard', { exact: true });
   const atSecond = panel.getByLabel(second, { exact: true });
+  await expect(atSecond).toBeVisible();
   const chosen = (select: typeof standard) => select.locator('option:checked');
   const yes = panel.getByRole('button', { name: 'Ja', exact: true });
 
