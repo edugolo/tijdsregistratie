@@ -17,7 +17,10 @@ pub struct NewBatch<'a> {
     pub profile_sha256: &'a str,
     pub period_from: NaiveDate,
     pub period_to: NaiveDate,
+    /// The selected sites; empty for an export per steering group.
     pub site_ids: &'a [Uuid],
+    /// The selected steering groups; `None` for an export per site.
+    pub steering_group_ids: Option<&'a [Uuid]>,
     /// The sites whose validations the export relied on: `site_ids` and the sites outside them
     /// where someone worked on an exported day.
     pub validated_site_ids: &'a [Uuid],
@@ -37,6 +40,8 @@ pub struct Batch {
     pub period_from: NaiveDate,
     pub period_to: NaiveDate,
     pub site_ids: Vec<Uuid>,
+    /// `None` for an export per site.
+    pub steering_group_ids: Option<Vec<Uuid>>,
     /// `None` for batches made before the column existed: `site_ids` then.
     pub validated_site_ids: Option<Vec<Uuid>>,
     pub time_basis: String,
@@ -49,16 +54,17 @@ pub struct Batch {
 
 macro_rules! columns {
     () => {
-        "id, profile, profile_sha256, period_from, period_to, site_ids, validated_site_ids, \
-         time_basis, row_count, sha256, created_by, api_key_id, created_at"
+        "id, profile, profile_sha256, period_from, period_to, site_ids, steering_group_ids, \
+         validated_site_ids, time_basis, row_count, sha256, created_by, api_key_id, created_at"
     };
 }
 
 pub async fn insert<'e>(db: impl PgExecutor<'e>, batch: &NewBatch<'_>) -> Result<Batch> {
     Ok(sqlx::query_as(concat!(
         "INSERT INTO export_batch (profile, profile_sha256, period_from, period_to, site_ids, \
-         validated_site_ids, time_basis, row_count, sha256, created_by, api_key_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ",
+         steering_group_ids, validated_site_ids, time_basis, row_count, sha256, created_by, \
+         api_key_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING ",
         columns!()
     ))
     .bind(batch.profile)
@@ -66,6 +72,7 @@ pub async fn insert<'e>(db: impl PgExecutor<'e>, batch: &NewBatch<'_>) -> Result
     .bind(batch.period_from)
     .bind(batch.period_to)
     .bind(batch.site_ids)
+    .bind(batch.steering_group_ids)
     .bind(batch.validated_site_ids)
     .bind(batch.time_basis)
     .bind(batch.row_count)
@@ -249,6 +256,7 @@ mod tests {
                 period_from: day(from),
                 period_to: day(to),
                 site_ids: sites,
+                steering_group_ids: None,
                 validated_site_ids: sites,
                 time_basis: "registered",
                 row_count: 1,

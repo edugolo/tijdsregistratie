@@ -43,6 +43,10 @@ pub struct HoursDayDto {
     pub validated: bool,
     /// An event of the day was replaced, added or voided by a correction.
     pub corrected: bool,
+    /// Code of the steering group the day's hours belong to for payroll, `null` without one. A
+    /// day belongs to the group of the site where it started, also for a key restricted to other
+    /// sites.
+    pub steering_group: Option<String>,
 }
 
 /// One person's days: those with events or corrections, plus past days with contract minutes.
@@ -138,6 +142,7 @@ pub async fn hours(
                     contract_minutes: d.contract_minutes,
                     validated: d.flags.validated,
                     corrected: d.flags.corrected,
+                    steering_group: d.steering_group_code,
                 })
                 .collect(),
         })

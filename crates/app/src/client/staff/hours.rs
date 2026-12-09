@@ -548,6 +548,13 @@ fn DayRow(
                             {fl!(LANGUAGE_LOADER, "chip-day-off")}
                         }
                     }
+                    if let Some(code) = &day.steering_group_code {
+                        span {
+                            class: "st-chip st-chip-neutral",
+                            title: day.steering_group_name.clone().unwrap_or_default(),
+                            "{code}"
+                        }
+                    }
                     if flags.out_of_zone {
                         span { class: "st-chip st-chip-warn",
                             Icon { kind: IconKind::Alert, size: 14 }

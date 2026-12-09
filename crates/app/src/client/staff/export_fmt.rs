@@ -107,17 +107,23 @@ pub enum ProblemView {
     },
     /// A person with hours but no payroll number; opens the person panel.
     MissingPayroll { person_id: Uuid, name: String },
+    /// A person with days that belong to no steering group, where the export needs one; opens the
+    /// person panel.
+    MissingSteeringGroup { person_id: Uuid, name: String },
     /// A person with a character the file encoding cannot hold; opens the person panel.
     Unencodable { person_id: Uuid, name: String },
 }
 
 /// Problems in reading order: unvalidated stretches by school name and date, then people without
-/// a payroll number by name, then people with unencodable data by name.
+/// a payroll number by name, then people without a steering group by name, then people with
+/// unencodable data by name.
 pub fn problem_views(problems: &ExportProblemsDto) -> Vec<ProblemView> {
     let mut unvalidated: Vec<_> = problems.unvalidated.iter().collect();
     unvalidated.sort_by(|a, b| (&a.site_name, a.from).cmp(&(&b.site_name, b.from)));
     let mut missing: Vec<_> = problems.missing_payroll.iter().collect();
     missing.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut no_group: Vec<_> = problems.missing_steering_group.iter().collect();
+    no_group.sort_by(|a, b| a.name.cmp(&b.name));
     let mut unencodable: Vec<_> = problems.unencodable.iter().collect();
     unencodable.sort_by(|a, b| a.name.cmp(&b.name));
     unvalidated
@@ -132,6 +138,14 @@ pub fn problem_views(problems: &ExportProblemsDto) -> Vec<ProblemView> {
             person_id: p.person_id,
             name: p.name.clone(),
         }))
+        .chain(
+            no_group
+                .into_iter()
+                .map(|p| ProblemView::MissingSteeringGroup {
+                    person_id: p.person_id,
+                    name: p.name.clone(),
+                }),
+        )
         .chain(unencodable.into_iter().map(|p| ProblemView::Unencodable {
             person_id: p.person_id,
             name: p.name.clone(),
@@ -459,7 +473,9 @@ pub fn check_key_form(name: &str, scopes: &[String]) -> Result<String, KeyFormEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::export::{MissingPayrollDto, UnencodablePersonDto, UnvalidatedPeriodDto};
+    use crate::api::export::{
+        MissingPayrollDto, MissingSteeringGroupDto, UnencodablePersonDto, UnvalidatedPeriodDto,
+    };
     use serde_json::json;
 
     #[test]
@@ -662,6 +678,16 @@ mod tests {
                     name: "Bo".into(),
                 },
             ],
+            missing_steering_group: vec![
+                MissingSteeringGroupDto {
+                    person_id: id(32),
+                    name: "Yara Test".into(),
+                },
+                MissingSteeringGroupDto {
+                    person_id: id(31),
+                    name: "Bram Test".into(),
+                },
+            ],
         };
         let views = problem_views(&problems);
         let names: Vec<String> = views
@@ -671,6 +697,7 @@ mod tests {
                     site_name, from, ..
                 } => format!("{site_name} {from}"),
                 ProblemView::MissingPayroll { name, .. }
+                | ProblemView::MissingSteeringGroup { name, .. }
                 | ProblemView::Unencodable { name, .. } => name.clone(),
             })
             .collect();
@@ -682,6 +709,8 @@ mod tests {
                 "Zuid 2026-10-01",
                 "Amira Test",
                 "Zoë Test",
+                "Bram Test",
+                "Yara Test",
                 "Bo",
                 "日本 Zed"
             ]

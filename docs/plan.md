@@ -329,6 +329,10 @@ Encrypted columns marked 🔒.
   RESTRICT`), valid_from (date), created_by (nullable: NULL for an API key), created_at;
   `UNIQUE NULLS NOT DISTINCT (person_id, site_id, valid_from)` (PostgreSQL 15 or later). Ids and
   dates only. The links of a person without history go with them (`SETUP_DELETES`).
+- `export_batch.steering_group_ids` — uuid[], NULL for an export per site; a batch per steering
+  group has an empty `site_ids` (the check is `cardinality(site_ids) > 0 OR steering_group_ids`
+  non-empty) and keeps the sites it relied on in `validated_site_ids`, so a reopen of such a
+  site supersedes it like any other batch.
 - `export_batch_supersession` — id, batch_id (unique, references `export_batch`), superseded_at,
   superseded_by, reason_enc 🔒 (`Encrypted<String>`, associated data `export_batch_supersession ||
   reason || id`); **append-only**, no `TRUNCATE`. A period that was exported is locked: HR's reopen
@@ -706,8 +710,8 @@ A steering group ("sturingsgroep") says to which school the hours of a day belon
 processing, for example the code of the social secretariat (tables `steering_group` and
 `person_steering_group`; migration `steering_group`). It is separate from `site.cost_centre` and
 `site_group.cost_centre`, which belong to a place and keep their export fields. Built in three
-steps; this is the first: configuration and the links of people. **Nothing else uses the links
-yet**: hours, export, validation and manager scope are unchanged.
+steps; the first is the configuration and the links of people, the second the group per day in
+hours, export and API (below). Validation and manager scope are unchanged.
 
 Decisions:
 
@@ -748,8 +752,30 @@ today, a restricted key only its own sites), optional `steering_group` and `site
 in the `PUT /people` body (changes start today, an unknown or deactivated code is 400) and
 `GET /steering-groups` (`people:read`).
 
-Next steps (not built yet): the group per day in hours, the export and the API (step 2), and
-managers per steering group with work-site reach (step 3).
+The group per day (step 2). `hours::day_facts` computes, once per person and day, the day's site
+(`signals::day_site` of the FULL bucket, before an API key's site restriction hides events) and
+`domain::day_steering_group`; `DayFacts.day_site` and `.steering_group_id` carry them, so the group
+of a day never depends on who asks. `DayHoursDto.steering_group_code`/`_name` feed the neutral chip
+on the Uren day rows; API v1 `HoursDayDto.steering_group` is the code.
+
+Export. The fields `steering_group_code` and `steering_group_name` (allowed per period; the per-day
+merge splits by group when such a column exists, the per-period merge makes one line per person,
+kind and group) end the shipped `generic-csv`/`generic-xlsx` profiles. `Selection.steering_group_ids`
+selects an export per steering group (400 together with sites; the API takes codes, unrestricted
+keys only). In that mode (`export_rows`, `Target::SteeringGroups`) the people are everyone ever
+linked to the groups (`steering_group::people_ever_in`), only days whose group is a chosen one are
+exported, each is validated at `DayFacts.day_site` (a day without events: the person's first
+employee site; gaps are `UnvalidatedPeriodDto` like for sites), and `validated_site_ids` lists
+every site relied on. `ExportProblemsDto.missing_steering_group` lists the people with a day
+without a group: always in group mode, and in site mode when the profile has a steering group
+column. Both only apply once the organisation has at least one steering group, so an
+organisation that does not use them is never blocked by the shipped profiles. The preview also
+counts `unassigned_count` days without a group (a note, not a problem). The batch stores
+`steering_group_ids` (migration `export_batch_steering_group`); `verify` regenerates with them;
+the history shows their codes; `HAS_UNLINKED_HISTORY` treats a batch of a group the person is
+linked to like one of a site they are linked to.
+
+Next step (not built yet): managers per steering group with work-site reach (step 3).
 
 ## Days off
 

@@ -46,6 +46,12 @@ pub struct DayHoursDto {
     /// `worked_minutes - contract_minutes`.
     pub deviation_minutes: i32,
     pub flags: DayFlagsDto,
+    /// Code and name of the steering group the day's hours belong to for payroll; `None` without
+    /// one. A day belongs to the group of the site where it started, whoever asks.
+    #[serde(default)]
+    pub steering_group_code: Option<String>,
+    #[serde(default)]
+    pub steering_group_name: Option<String>,
 }
 
 /// One person's days (only days with events or corrections, plus past days with contract

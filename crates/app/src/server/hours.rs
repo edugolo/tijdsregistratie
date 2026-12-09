@@ -12,9 +12,10 @@ use chrono_tz::Tz;
 use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MAX_BREAK_MINUTES,
-    MissingSignal, SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
-    bearing_and_distance, contract_minutes_on, correction_history, free_text, margined_deviation,
-    missing_signal, personal_break_on, single_line_allowed, summarize_day,
+    MissingSignal, SignalOverrides, SignalSettings, SteeringLink, StopDeviation, ZoneStatus,
+    apply_corrections, bearing_and_distance, contract_minutes_on, correction_history,
+    day_steering_group, free_text, margined_deviation, missing_signal, personal_break_on,
+    single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
@@ -24,6 +25,7 @@ use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
 use store::repo::export_batch::{self, BatchSummary};
 use store::repo::role::{self, Role, StaffScope};
 use store::repo::site::{self, Site};
+use store::repo::steering_group;
 use store::repo::time_event::{self, EventRow};
 use store::repo::{RepoError, audit, person, settings, validation};
 use uuid::Uuid;
@@ -611,9 +613,20 @@ pub(super) async fn hours_of(
     hours_of_sites(env, tz, people, from, to, now, None).await
 }
 
+/// The site of the first effective event of a whole day, as [`signals::day_site`] decides it.
+fn full_day_site(bucket: &Bucket) -> Option<Uuid> {
+    let corrections: Vec<_> = bucket
+        .corrections
+        .iter()
+        .map(CorrectionRow::to_domain)
+        .collect();
+    let effective = apply_corrections(&raw_pairs(&bucket.events), &corrections);
+    signals::day_site(&bucket.events, &effective)
+}
+
 /// One day as computed, before the choice what to show.
-struct DayFacts {
-    date: NaiveDate,
+pub(super) struct DayFacts {
+    pub(super) date: NaiveDate,
     summary: DaySummary,
     /// 0 on a day off.
     contract_minutes: u32,
@@ -626,29 +639,36 @@ struct DayFacts {
     flags: DayFlagsDto,
     /// A start or stop that still stands was recorded strictly outside the zone.
     outside: bool,
+    /// The site that decides the day (see [`signals::day_site`]), from everything recorded that
+    /// day, also when `restrict` hides some of it.
+    pub(super) day_site: Option<Uuid>,
+    /// The steering group the day's hours belong to for payroll, from the same full day.
+    pub(super) steering_group_id: Option<Uuid>,
 }
 
-impl From<DayFacts> for DayHoursDto {
-    fn from(day: DayFacts) -> Self {
-        Self {
-            date: day.date,
-            start: day.summary.first_start.map(ms),
-            stop: day.summary.last_stop.map(ms),
-            break_minutes: day.summary.break_minutes,
-            worked_minutes: day.summary.net_minutes,
-            contract_minutes: day.contract_minutes,
-            day_off: day.day_off,
-            deviation_minutes: day.deviation_minutes,
-            flags: day.flags,
-        }
+/// The overview line of a day. `labels` are the code and name of every steering group.
+pub(super) fn day_dto(day: DayFacts, labels: &HashMap<Uuid, (String, String)>) -> DayHoursDto {
+    let label = day.steering_group_id.and_then(|id| labels.get(&id));
+    DayHoursDto {
+        date: day.date,
+        start: day.summary.first_start.map(ms),
+        stop: day.summary.last_stop.map(ms),
+        break_minutes: day.summary.break_minutes,
+        worked_minutes: day.summary.net_minutes,
+        contract_minutes: day.contract_minutes,
+        day_off: day.day_off,
+        deviation_minutes: day.deviation_minutes,
+        flags: day.flags,
+        steering_group_code: label.map(|(code, _)| code.clone()),
+        steering_group_name: label.map(|(_, name)| name.clone()),
     }
 }
 
 /// One person's days over `[from, to]`, as computed.
-struct PersonDays {
-    person_id: Uuid,
+pub(super) struct PersonDays {
+    pub(super) person_id: Uuid,
     has_contract: bool,
-    days: Vec<DayFacts>,
+    pub(super) days: Vec<DayFacts>,
 }
 
 /// The days of each person in `ids` over `[from, to]`, in that order and without the people who
@@ -656,7 +676,7 @@ struct PersonDays {
 /// only what was recorded at those sites counts: events and days elsewhere, and what depends on
 /// them, are left out, and `validated` looks at those sites only. A day without anything recorded
 /// there is only listed for a contract day of a person who works exclusively at those sites.
-async fn day_facts(
+pub(super) async fn day_facts(
     env: &StaffEnv<'_>,
     tz: Tz,
     ids: &[Uuid],
@@ -683,6 +703,7 @@ async fn day_facts(
     let schedules = contract::schedules(env.pool, ids).await?;
     let personal_breaks = contract::breaks(env.pool, ids).await?;
     let days_off = DaysOff::load(env.pool, from, to).await?;
+    let steering_links = steering_group::links_of(env.pool, ids).await?;
     let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
     let corrections = correction::between(env.pool, ids, from_utc, to_utc).await?;
     let all_site_ids: Vec<Uuid> = events
@@ -710,11 +731,16 @@ async fn day_facts(
         };
         let only_allowed = own_sites.len() == all_own.len();
         let schedule = schedules.get(id).copied();
+        let links: &[SteeringLink] = steering_links.get(id).map_or(&[][..], Vec::as_slice);
         let mut days = Vec::new();
         let mut date = from;
         while date <= to {
             let scheduled = schedule.map_or(0, |s| contract_minutes_on(&s, date));
-            let bucket = buckets.remove(&(*id, date)).map(|b| match restrict {
+            let full = buckets.remove(&(*id, date));
+            // The day's site and group come from everything recorded that day, before a
+            // restriction hides part of it: the group of a day never depends on who asks.
+            let day_site = full.as_ref().and_then(full_day_site);
+            let bucket = full.map(|b| match restrict {
                 Some(allowed) => restrict_bucket(b, allowed, only_allowed),
                 None => b,
             });
@@ -762,6 +788,8 @@ async fn day_facts(
                     deviation_minutes: computed.deviation_minutes,
                     flags,
                     outside: computed.outside,
+                    day_site,
+                    steering_group_id: day_steering_group(links, date, day_site, all_own),
                 });
             }
             date = date.succ_opt().ok_or(HoursError::Internal)?;
@@ -791,6 +819,7 @@ pub(super) async fn hours_of_sites(
     restrict: Option<&[Uuid]>,
 ) -> Result<HoursDto> {
     let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
+    let labels = steering_group::labels(env.pool).await?;
     let mut facts: HashMap<Uuid, PersonDays> = day_facts(env, tz, &ids, from, to, now, restrict)
         .await?
         .into_iter()
@@ -803,7 +832,7 @@ pub(super) async fn hours_of_sites(
             let PersonDays {
                 has_contract, days, ..
             } = facts;
-            let days: Vec<DayHoursDto> = days.into_iter().map(DayHoursDto::from).collect();
+            let days: Vec<DayHoursDto> = days.into_iter().map(|d| day_dto(d, &labels)).collect();
             let deviation = total_deviation(days.iter().map(|d| d.deviation_minutes));
             let worked: u32 = days.iter().map(|d| d.worked_minutes).sum();
             let contracted: u32 = days.iter().map(|d| d.contract_minutes).sum();
@@ -4719,6 +4748,7 @@ mod tests {
                 period_from: d(from),
                 period_to: d(to),
                 site_ids: sites,
+                steering_group_ids: None,
                 validated_site_ids: sites,
                 time_basis: "registered",
                 row_count: 1,
@@ -5416,5 +5446,295 @@ mod tests {
             det.location_retention_days,
             u32::try_from(settings::get_settings(&pool).await.unwrap().retention_days).unwrap()
         );
+    }
+
+    // --- steering groups ---
+
+    /// Eva works at both schools; her default is group 1111 and school B has group 2222.
+    async fn steered(pool: &PgPool, s: &Seed) -> (Uuid, Uuid) {
+        let one = steering_group::create(pool, "1111", "Sturing Een")
+            .await
+            .unwrap();
+        let two = steering_group::create(pool, "2222", "Sturing Twee")
+            .await
+            .unwrap();
+        role::assign(pool, s.emp_a, Role::Employee, Some(s.site_b), None)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        steering_group::set_link(&mut conn, s.emp_a, None, Some(one.id), d(1), None)
+            .await
+            .unwrap();
+        steering_group::set_link(&mut conn, s.emp_a, Some(s.site_b), Some(two.id), d(1), None)
+            .await
+            .unwrap();
+        (one.id, two.id)
+    }
+
+    async fn day_groups(
+        e: &StaffEnv<'_>,
+        who: Uuid,
+        from: u32,
+        to: u32,
+    ) -> BTreeMap<NaiveDate, (Option<Uuid>, Option<Uuid>)> {
+        day_facts(e, BRU, &[who], d(from), d(to), now(), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|p| p.days)
+            .map(|day| (day.date, (day.day_site, day.steering_group_id)))
+            .collect()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_belongs_to_the_group_of_the_site_of_its_first_effective_event(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, two) = steered(&pool, &s).await;
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
+        let z = ZoneStatus::InZone;
+        // Monday: first at B, then at A: the whole day goes to B's group.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Start,
+            at(2, 7, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Stop,
+            at(2, 10, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(2, 11, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(2, 15, 0),
+            z,
+        )
+        .await;
+        // Tuesday: at A only; A has no own group, so the default.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(3, 7, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(3, 15, 0),
+            z,
+        )
+        .await;
+        // Wednesday: nothing recorded, a contract day: the default.
+        // Thursday: B first, then A; the first (and its stop) are voided afterwards, so A decides.
+        let first = clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Start,
+            at(5, 7, 0),
+            z,
+        )
+        .await;
+        let first_stop = clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Stop,
+            at(5, 7, 5),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(5, 7, 10),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(5, 15, 0),
+            z,
+        )
+        .await;
+        for event_id in [first, first_stop] {
+            correct(
+                &e,
+                &s.hr,
+                s.emp_a,
+                d(5),
+                CorrectionChangeDto::Void { event_id },
+                REASON,
+                now(),
+            )
+            .await
+            .unwrap();
+        }
+        let days = day_groups(&e, s.emp_a, 2, 5).await;
+        assert_eq!(days[&d(2)], (Some(s.site_b), Some(two)));
+        assert_eq!(days[&d(3)], (Some(s.site_a), Some(one)));
+        assert_eq!(days[&d(4)], (None, Some(one)));
+        assert_eq!(days[&d(5)], (Some(s.site_a), Some(one)));
+
+        // The overview shows the code and the name; Bob has no links and so no group.
+        let out = hours(&e, &s.admin, d(2), d(5), None, None, now())
+            .await
+            .unwrap();
+        let eva = out.people.iter().find(|p| p.person_id == s.emp_a).unwrap();
+        let shown: Vec<_> = eva
+            .days
+            .iter()
+            .map(|day| {
+                (
+                    day.steering_group_code.as_deref(),
+                    day.steering_group_name.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Some("2222"), Some("Sturing Twee")),
+                (Some("1111"), Some("Sturing Een")),
+                (Some("1111"), Some("Sturing Een")),
+                (Some("1111"), Some("Sturing Een")),
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_later_link_does_not_rewrite_earlier_days_and_a_back_dated_one_does(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (one, two) = steered(&pool, &s).await;
+        let z = ZoneStatus::InZone;
+        for (day, site) in [(2, s.site_a), (4, s.site_a)] {
+            clock(&pool, &k, s.emp_a, site, EventKind::Start, at(day, 7, 0), z).await;
+            clock(&pool, &k, s.emp_a, site, EventKind::Stop, at(day, 15, 0), z).await;
+        }
+        let mut conn = pool.acquire().await.unwrap();
+        // From Wednesday on school A belongs to group 2222.
+        steering_group::set_link(&mut conn, s.emp_a, Some(s.site_a), Some(two), d(4), None)
+            .await
+            .unwrap();
+        let days = day_groups(&e, s.emp_a, 2, 4).await;
+        assert_eq!(days[&d(2)].1, Some(one));
+        assert_eq!(days[&d(4)].1, Some(two));
+        // A link back-dated to Monday moves Monday as well: the days are computed, not stored.
+        steering_group::set_link(&mut conn, s.emp_a, Some(s.site_a), Some(two), d(2), None)
+            .await
+            .unwrap();
+        let days = day_groups(&e, s.emp_a, 2, 4).await;
+        assert_eq!(days[&d(2)].1, Some(two));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_group_of_a_day_does_not_depend_on_the_sites_a_key_may_see(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let (_, two) = steered(&pool, &s).await;
+        let z = ZoneStatus::InZone;
+        // First at B (group 2222), then at A.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Start,
+            at(2, 7, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Stop,
+            at(2, 10, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Start,
+            at(2, 11, 0),
+            z,
+        )
+        .await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_a,
+            EventKind::Stop,
+            at(2, 15, 0),
+            z,
+        )
+        .await;
+        let people = person::list_people_for_sites(&pool, &k.0, &[s.site_a])
+            .await
+            .unwrap();
+        let only_a = [s.site_a];
+        let out = hours_of_sites(&e, BRU, people, d(2), d(2), now(), Some(&only_a))
+            .await
+            .unwrap();
+        let day = &out.people[0].days[0];
+        // Only the hours at A are visible, but the day still belongs to B's group.
+        assert_eq!(day.worked_minutes, 240);
+        assert_eq!(day.steering_group_code.as_deref(), Some("2222"));
+        let facts = day_facts(&e, BRU, &[s.emp_a], d(2), d(2), now(), Some(&only_a))
+            .await
+            .unwrap();
+        assert_eq!(facts[0].days[0].day_site, Some(s.site_b));
+        assert_eq!(facts[0].days[0].steering_group_id, Some(two));
     }
 }

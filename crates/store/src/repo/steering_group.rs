@@ -200,6 +200,31 @@ pub async fn delete_unused(conn: &mut PgConnection, id: Uuid) -> Result<DeleteOu
     }
 }
 
+/// The code and name of every group by id, deleted groups excepted.
+pub async fn labels<'e>(db: impl PgExecutor<'e>) -> Result<HashMap<Uuid, (String, String)>> {
+    let rows: Vec<(Uuid, String, String)> =
+        sqlx::query_as("SELECT id, code, name FROM steering_group")
+            .fetch_all(db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, code, name)| (id, (code, name)))
+        .collect())
+}
+
+/// The people that were ever linked to one of `group_ids`, at a site or as default, whatever the
+/// start date, sorted. A person whose later link changed the group is still listed: the days
+/// before that change may belong to the group.
+pub async fn people_ever_in<'e>(db: impl PgExecutor<'e>, group_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT person_id FROM person_steering_group \
+         WHERE steering_group_id = ANY($1) ORDER BY person_id",
+    )
+    .bind(group_ids)
+    .fetch_all(db)
+    .await?)
+}
+
 #[derive(sqlx::FromRow)]
 struct LinkRow {
     person_id: Uuid,
@@ -521,6 +546,46 @@ mod tests {
                 .await
                 .unwrap(),
             person::DeleteOutcome::HasHistory
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn people_ever_in_lists_whoever_was_linked_and_labels_name_the_groups(pool: PgPool) {
+        let north = create(&pool, "1111", "Basisschool Noord").await.unwrap();
+        let south = create(&pool, "2222", "Basisschool Zuid").await.unwrap();
+        let site = mk_site(&pool, "School Noord").await;
+        let (jan, els, nobody) = (
+            mk_person(&pool).await,
+            mk_person(&pool).await,
+            mk_person(&pool).await,
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        // Jan moved from north to south: still listed for north. Els has a site link only.
+        set_link(&mut conn, jan, None, Some(north.id), d(1), None)
+            .await
+            .unwrap();
+        set_link(&mut conn, jan, None, Some(south.id), d(10), None)
+            .await
+            .unwrap();
+        set_link(&mut conn, els, Some(site), Some(north.id), d(1), None)
+            .await
+            .unwrap();
+        // A "none" link does not make a person a member of anything.
+        set_link(&mut conn, nobody, None, None, d(1), None)
+            .await
+            .unwrap();
+
+        let mut both = vec![jan, els];
+        both.sort();
+        assert_eq!(people_ever_in(&pool, &[north.id]).await.unwrap(), both);
+        assert_eq!(people_ever_in(&pool, &[south.id]).await.unwrap(), vec![jan]);
+        assert!(people_ever_in(&pool, &[]).await.unwrap().is_empty());
+
+        let labels = labels(&pool).await.unwrap();
+        assert_eq!(labels.len(), 2);
+        assert_eq!(
+            labels[&north.id],
+            ("1111".to_string(), "Basisschool Noord".to_string())
         );
     }
 }

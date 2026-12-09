@@ -38,9 +38,11 @@ problems are listed together.
 | `skip_zero` | bool | `false` | Drop rows whose `amount` is zero. |
 
 **Granularity.** `per_day`: rows with the same person, date, kind (and site, only when a `site_code`
-column exists; and group, only when a group column exists) are merged: minutes are summed, start is the earliest, stop the latest. Upstream should
+column exists; and group, only when a group column exists; and steering group, only when a steering
+group column exists) are merged: minutes are summed, start is the earliest, stop the latest. Upstream should
 therefore give contract minutes on one row per day only. `per_period`: after the per-day merge and
-rounding, minutes are summed per person and kind; `date`, `start`, `stop`, `site_code`,
+rounding, minutes are summed per person and kind, and per steering group when a steering group
+column exists (one line per person, kind and group); `date`, `start`, `stop`, `site_code`,
 `group_name`, `group_cost_centre` and `source_mode` are not available (use `period_from` / `period_to`).
 
 ### Code mapping
@@ -74,6 +76,8 @@ format = "%d/%m/%Y"
 | `site_code` | site (cost centre), empty if none | none |
 | `group_name` | name of the group the site belongs to (Instellingen > Vestigingen > Groepen), empty if none | none |
 | `group_cost_centre` | cost centre of that group, empty if none | none |
+| `steering_group_code` | code of the steering group (sturingsgroep) the day belongs to, empty if none; also available per period | none |
+| `steering_group_name` | name of that steering group, empty if none; also available per period | none |
 | `date` | day | strftime, default `%Y-%m-%d` |
 | `start`, `stop` | clock times, empty if missing | strftime, default `%H:%M` |
 | `break`, `worked`, `contract` | durations | duration, default `hours_decimal` |
@@ -88,6 +92,17 @@ Duration formats: `minutes` (integer), `hours_decimal` (2 decimals), `hours_deci
 (half-up rounding), `hh:mm`. In XLSX, dates are real date cells (the strftime pattern is translated to an
 Excel number format; `%Y %y %m %d %b %B` are supported, anything else falls back to `yyyy-mm-dd`), and
 `minutes` / `hours_decimal` are numeric cells; `hh:mm` and times are text.
+
+## Steering groups
+
+A day belongs to the steering group of the school where it started (see "Steering groups" in
+`docs/plan.md`); `steering_group_code` and `steering_group_name` hold it. The shipped profiles
+`generic-csv` and `generic-xlsx` end with these two columns. Once the organisation has steering
+groups, a profile with such a column cannot be exported while a day has no group (nothing is
+produced; the staff app lists the people). An export can also be made per steering group (Export
+screen, or `steering_groups` on the API): it then holds the days that belong to the chosen groups
+only, whichever school they were worked at, and each of those days must be validated at the school
+where it started.
 
 ## Spreadsheet formula injection
 

@@ -475,6 +475,9 @@ export-to = Tot
 export-err-range = Kies een periode van hoogstens 366 dagen, waarbij “van” niet na “tot” komt.
 export-schools = Vestigingen
 export-all-schools = Alle vestigingen
+export-steering-groups = Sturingsgroepen
+export-steering-groups-help = Kies sturingsgroepen om de dagen van die groepen te exporteren, ongeacht waar ze gewerkt zijn. Dan telt de validatie van de vestiging waar de dag begon.
+steering-option = { $code } · { $name }
 export-basis = Gebaseerd op
 export-basis-registered = Geregistreerde tijd
 export-basis-contract = Contracttijd
@@ -491,6 +494,11 @@ export-problems-title = Dit moet eerst nog in orde
 export-problem-unvalidated = { $site }: de uren van { $from } tot { $to } zijn nog niet gevalideerd.
 export-problem-open-hours = Naar de uren
 export-problem-missing-payroll = Deze mensen hebben uren maar nog geen personeelsnummer. Open de persoon om het in te vullen.
+export-problem-missing-steering-group = Deze mensen hebben dagen zonder sturingsgroep. Open de persoon om die in te vullen.
+export-unassigned = { $count ->
+    [one] Eén dag heeft geen sturingsgroep en wordt zonder groep geëxporteerd.
+    *[other] { $count } dagen hebben geen sturingsgroep en worden zonder groep geëxporteerd.
+}
 export-problem-unencodable = Bij deze mensen staat een teken dat het bestandsformaat van dit profiel niet aankan. Open de persoon en pas de naam of het personeelsnummer aan.
 export-excluded-today = Dagen vanaf vandaag worden niet meegenomen.
 export-err-busy = Er worden al exports gemaakt. Probeer het zo opnieuw.
@@ -512,6 +520,11 @@ export-history-col-checksum = Controlegetal
 export-history-schools = { $count ->
     [one] 1 vestiging
     *[other] { $count } vestigingen
+}
+export-history-steering = Sturingsgroepen: { $codes }
+export-history-steering-count = { $count ->
+    [one] Eén sturingsgroep
+    *[other] { $count } sturingsgroepen
 }
 export-history-via-api = Via de API
 export-history-profile-gone = Profiel bestaat niet meer

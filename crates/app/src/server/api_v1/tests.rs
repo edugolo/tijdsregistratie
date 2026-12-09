@@ -978,6 +978,7 @@ async fn export_endpoint_matches_the_server_function_and_records_a_batch(pool: P
         from: date(1),
         to: date(7),
         site_ids: &sites,
+        steering_group_ids: &[],
         basis: None,
     };
     let via_fn = file(&env, &admin_scope(&f), "generic-csv", &sel, Utc::now())
@@ -1082,6 +1083,91 @@ async fn export_endpoint_matches_the_server_function_and_records_a_batch(pool: P
     let res = bearer(&app, &format!("/api/v1/exports/generic-csv?{q}"), &k.raw).await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
     assert!(!text(res).await.contains("Anna"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hours_show_the_steering_group_and_exports_can_be_made_per_group(pool: PgPool) {
+    use store::repo::steering_group;
+    let f = hours_fixture(&pool).await;
+    let app = router(&f, 100);
+    let group = steering_group::create(&pool, "1111", "Sturing Een")
+        .await
+        .unwrap();
+    steering_group::create(&pool, "2222", "Sturing Twee")
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    steering_group::set_link(&mut conn, f.anna, None, Some(group.id), date(1), None)
+        .await
+        .unwrap();
+    drop(conn);
+    let q = "from=2026-03-01&to=2026-03-07";
+    let k = key(&pool, &[ApiScope::HoursRead, ApiScope::ExportRead], None).await;
+
+    // The hours carry the code of the day's group, also for a key restricted to the site.
+    let res = bearer(&app, &format!("/api/v1/hours?{q}"), &k.raw).await;
+    let body = json(res).await;
+    assert_eq!(body[0]["days"][0]["steering_group"], "1111");
+    let a_only = key(
+        &pool,
+        &[ApiScope::HoursRead, ApiScope::ExportRead],
+        Some(&[f.site_a]),
+    )
+    .await;
+    let res = bearer(&app, &format!("/api/v1/hours?{q}"), &a_only.raw).await;
+    assert_eq!(json(res).await[0]["days"][0]["steering_group"], "1111");
+
+    // An export per steering group (codes, any case) holds Anna's day with the group columns.
+    let res = bearer(
+        &app,
+        &format!("/api/v1/exports/generic-csv?{q}&steering_groups=1111"),
+        &k.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = text(res).await;
+    assert!(body.contains("P001;Anna Voorbeeld;;2026-03-02"), "{body}");
+    assert!(body.contains(";1111;Sturing Een\r\n"), "{body}");
+    let batch: (Vec<Uuid>, Option<Vec<Uuid>>) = sqlx::query_as(
+        "SELECT site_ids, steering_group_ids FROM export_batch WHERE api_key_id = $1",
+    )
+    .bind(k.key.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(batch, (Vec::new(), Some(vec![group.id])));
+    // Another group has no days of Anna: an empty file, not an error.
+    let res = bearer(
+        &app,
+        &format!("/api/v1/exports/generic-csv?{q}&steering_groups=2222"),
+        &k.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!text(res).await.contains("P001"));
+
+    // Not for a key restricted to sites; not together with a site; unknown codes are invalid.
+    let res = bearer(
+        &app,
+        &format!("/api/v1/exports/generic-csv?{q}&steering_groups=1111"),
+        &a_only.raw,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    for bad in [
+        format!("steering_groups=1111&site={}", f.site_a),
+        "steering_groups=9999".to_string(),
+        "steering_groups=".to_string(),
+        "steering_groups=1111,".to_string(),
+    ] {
+        let res = bearer(
+            &app,
+            &format!("/api/v1/exports/generic-csv?{q}&{bad}"),
+            &k.raw,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
 }
 
 fn upsert_body(name: &str, role: &str, sites: &[Uuid], active: bool) -> Value {

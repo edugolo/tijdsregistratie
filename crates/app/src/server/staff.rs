@@ -2854,6 +2854,37 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_person_in_an_exported_steering_group_period_is_refused(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let group = store::repo::steering_group::create(&pool, "1111", "Sturing Een")
+            .await
+            .unwrap()
+            .id;
+        let mut conn = pool.acquire().await.unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        store::repo::steering_group::set_link(&mut conn, s.emp_a, None, Some(group), day, None)
+            .await
+            .unwrap();
+        drop(conn);
+        // An export per steering group has no sites of its own.
+        sqlx::query(
+            "INSERT INTO export_batch (profile, profile_sha256, period_from, period_to, \
+             site_ids, steering_group_ids, time_basis, row_count, sha256) \
+             VALUES ('generic-csv', repeat('a', 64), '2026-01-01', current_date, '{}', $1, \
+             'registered', 0, repeat('b', 64))",
+        )
+        .bind(vec![group])
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_kept(&pool, &e, &s.mgr_a, s.emp_a).await;
+        // Somebody without a link to that group is not in the export.
+        delete_person(&e, &s.admin, s.emp_b, fresh()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn delete_person_in_a_validated_period_is_refused_until_it_is_reopened(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
