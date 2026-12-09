@@ -14,7 +14,8 @@ pub mod zone;
 
 pub use correction::{
     Correction, CorrectionHistory, EffectiveEvent, StopDeviation, apply_corrections,
-    contract_minutes_on, correction_history, deviation_minutes, margined_deviation, stop_deviation,
+    contract_minutes_on, correction_history, deviation_minutes, margined_deviation,
+    personal_break_on, stop_deviation,
 };
 pub use day::{Anomaly, BreakRule, DaySummary, Event, EventKind, next_action, summarize_day};
 pub use follow_up::{FollowUpPeriod, period_containing, previous_period};

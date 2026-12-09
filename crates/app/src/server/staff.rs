@@ -11,7 +11,7 @@ use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, EffectiveEvent, Event, EventKind, FORGOT_STOP_GRACE_MINUTES, MissingSignal,
     StopDeviation, ZoneStatus, apply_corrections, contract_minutes_on, forgot_stop_since,
-    missing_signal, summarize_day,
+    missing_signal, personal_break_on, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::correction::CorrectionRow;
@@ -566,6 +566,7 @@ pub(super) async fn day_statuses(
     let overrides = site::signal_overrides(env.pool).await?;
     let employee_sites = hours::employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let personal_breaks = contract::breaks(env.pool, ids).await?;
     let rules = site::break_rules(env.pool).await?;
     let created = person::created_at(env.pool, ids).await?;
     let local = now.with_timezone(&tz);
@@ -668,6 +669,9 @@ pub(super) async fn day_statuses(
             let scheduled = schedules
                 .get(&t.id)
                 .map_or(0, |s| contract_minutes_on(s, today));
+            let personal_break = personal_breaks
+                .get(&t.id)
+                .and_then(|breaks| personal_break_on(breaks, today));
             let contract_minutes = days_off.contract_minutes(scheduled, today, site, t.own_sites);
             let day_off = days_off.covering(today, site, t.own_sites).is_some();
             let plain: Vec<Event> = t.effective.iter().map(|e| e.event).collect();
@@ -712,6 +716,7 @@ pub(super) async fn day_statuses(
                             overrides: &overrides,
                             organisation: &settings.signals,
                             days_off: &days_off,
+                            personal_break,
                         },
                         date,
                         scheduled,
@@ -724,7 +729,7 @@ pub(super) async fn day_statuses(
             };
             let forgot_stop = forgot_stop_since(
                 &plain,
-                &signals::break_rule_of(&t.mine, t.own_sites, &rules),
+                &signals::break_rule_of(&t.mine, t.own_sites, &rules).with_personal(personal_break),
                 if existed { contract_minutes } else { 0 },
                 &apply,
                 FORGOT_STOP_GRACE_MINUTES,
@@ -3534,7 +3539,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7])
+        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7], [None; 7])
             .await
             .unwrap();
         let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
@@ -3572,7 +3577,7 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7])
+        hours::set_contract(&e, &s.admin, s.emp_a, [456; 7], [None; 7])
             .await
             .unwrap();
         let day = |d: u32| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();

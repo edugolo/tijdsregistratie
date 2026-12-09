@@ -14,11 +14,11 @@ use domain::{
     BreakRule, CorrectionHistory, DaySummary, EffectiveEvent, Event, MissingSignal,
     SignalOverrides, SignalSettings, StopDeviation, ZoneStatus, apply_corrections,
     bearing_and_distance, contract_minutes_on, correction_history, free_text, margined_deviation,
-    missing_signal, single_line_allowed, summarize_day,
+    missing_signal, personal_break_on, single_line_allowed, summarize_day,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
-use store::repo::contract::{self, Schedule};
+use store::repo::contract::{self, Breaks, MAX_BREAK_MINUTES, Schedule};
 use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
 use store::repo::export_batch::{self, BatchSummary};
@@ -681,6 +681,7 @@ async fn day_facts(
     let created = person::created_at(env.pool, ids).await?;
     let person_sites = employee_sites_of(env.pool, ids).await?;
     let schedules = contract::schedules(env.pool, ids).await?;
+    let personal_breaks = contract::breaks(env.pool, ids).await?;
     let days_off = DaysOff::load(env.pool, from, to).await?;
     let events = time_event::events_between(env.pool, ids, from_utc, to_utc).await?;
     let corrections = correction::between(env.pool, ids, from_utc, to_utc).await?;
@@ -726,7 +727,11 @@ async fn day_facts(
                 && only_allowed;
             if listed || contract_day {
                 let bucket = bucket.unwrap_or_default();
-                let rule = break_rule(rule_site(&bucket.events, &own_sites, &sites));
+                let personal = personal_breaks
+                    .get(id)
+                    .and_then(|breaks| personal_break_on(breaks, date));
+                let rule = break_rule(rule_site(&bucket.events, &own_sites, &sites))
+                    .with_personal(personal);
                 let relevant = relevant_sites(&bucket.events, &own_sites);
                 let computed = compute_day(
                     &bucket.events,
@@ -862,6 +867,10 @@ async fn day_stop_deviation(
         .await?
         .get(&person_id)
         .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    let personal_break = contract::breaks(env.pool, &[person_id])
+        .await?
+        .get(&person_id)
+        .and_then(|breaks| personal_break_on(breaks, date));
     let days_off = DaysOff::load(env.pool, date, date).await?;
     Ok(stop_deviation_of(
         &data.raw,
@@ -872,6 +881,7 @@ async fn day_stop_deviation(
             overrides: &overrides,
             organisation: &organisation,
             days_off: &days_off,
+            personal_break,
         },
         date,
         scheduled,
@@ -1349,12 +1359,14 @@ async fn contract_change(
 }
 
 /// HR and admins, on people they may manage (see [`contract_change`]). Monday first, each day
-/// at most 1440 minutes.
+/// at most 1440 minutes. `break_per_weekday` is the personal break of each day (at most 600
+/// minutes, 0 is no break); `None` follows the break of the school.
 pub async fn set_contract(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
     minutes_per_weekday: Schedule,
+    break_per_weekday: Breaks,
 ) -> Result<()> {
     require_org_wide(scope)?;
     if minutes_per_weekday
@@ -1363,15 +1375,23 @@ pub async fn set_contract(
     {
         return Err(HoursError::Invalid("minutes"));
     }
+    if break_per_weekday
+        .iter()
+        .flatten()
+        .any(|m| *m > MAX_BREAK_MINUTES)
+    {
+        return Err(HoursError::Invalid("break_minutes"));
+    }
     let mut tx = contract_change(env, scope, person_id).await?;
     contract::set_schedule(&mut tx, person_id, &minutes_per_weekday).await?;
+    contract::set_breaks(&mut tx, person_id, &break_per_weekday).await?;
     audit::record(
         &mut *tx,
         Some(scope.person_id),
         "person.contract_changed",
         "person",
         Some(person_id),
-        &["work_schedule"],
+        &["work_schedule", "break_minutes"],
     )
     .await?;
     tx.commit().await?;
@@ -1449,6 +1469,10 @@ pub async fn person_contract(
         .get(&person_id)
         .copied()
         .unwrap_or_default();
+    let break_per_weekday = contract::breaks(env.pool, &[person_id])
+        .await?
+        .remove(&person_id)
+        .unwrap_or_default();
     let payroll_number = person::payroll_numbers(env.pool, env.keys, &[person_id])
         .await?
         .remove(&person_id);
@@ -1457,6 +1481,7 @@ pub async fn person_contract(
         .remove(&person_id);
     Ok(ContractDto {
         minutes_per_weekday,
+        break_per_weekday,
         payroll_number,
         contract_type_id,
     })
@@ -1823,7 +1848,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         // Today (10 March) Eva started at 07:00 local time and did not stop yet.
         clock(
             &pool,
@@ -1852,7 +1879,9 @@ mod tests {
         assert!(out.people[0].days[0].flags.missing_stop);
         // A school may set its own times: school A stops after 10 hours, school B starts after
         // 13:30. Bob has no events today.
-        set_contract(&e, &s.hr, s.emp_b, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_b, [456; 7], [None; 7])
+            .await
+            .unwrap();
         site::set_signals(
             &pool,
             s.site_a,
@@ -1988,7 +2017,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         eva_monday(&pool, &k, &s).await;
         let monday = |out: &HoursDto| out.people[0].days[0].clone();
         let out = hours(&e, &s.admin, d(2), d(2), None, None, now())
@@ -2055,7 +2086,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         // Monday 9 and today (Tuesday 10 March, 13:00 local) are contract days without a start.
         let out = hours(&e, &s.admin, d(9), d(10), None, None, now())
             .await
@@ -2100,7 +2133,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        set_contract(&e, &s.hr, tom, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, tom, [456; 7], [None; 7])
+            .await
+            .unwrap();
         // School A is closed on 9 and 10 March, school B is open.
         days_off::create(&e, &s.admin, Some(s.site_a), d(9), d(10), "Studiedag")
             .await
@@ -2187,7 +2222,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         eva_one_minute_short(&pool, &k, &s).await;
         let det = day_detail(&e, &s.mgr_a, s.emp_a, d(2)).await.unwrap();
         assert_eq!(det.stop_deviation, Some(StopDeviation::Early(1)));
@@ -2275,7 +2312,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         eva_one_minute_short(&pool, &k, &s).await;
         let stop: Uuid =
             sqlx::query_scalar("SELECT id FROM time_event WHERE person_id = $1 AND kind = 'stop'")
@@ -2304,7 +2343,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         eva_one_minute_short(&pool, &k, &s).await;
         // No margin (the default): one minute short.
         assert_eq!(staff_view(&e, &s).await, (455, -1, -1));
@@ -2331,7 +2372,9 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_contract(&e, &s.hr, s.emp_a, [456; 7]).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, [456; 7], [None; 7])
+            .await
+            .unwrap();
         eva_one_minute_short(&pool, &k, &s).await;
         // The organisation allows 5, the school of the day's registrations none.
         set_org_margin(&pool, 5).await;
@@ -2740,6 +2783,66 @@ mod tests {
         format!("{rows:?}")
     }
 
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_replaces_the_site_break_of_that_weekday(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        eva_monday(&pool, &k, &s).await;
+        let week = [456, 456, 228, 456, 456, 0, 0];
+        // Monday 7:00 to 15:30 is 510 gross minutes; the site takes 30, a personal break 15.
+        async fn monday(e: &StaffEnv<'_>, s: &Seed, week: Schedule, own: Breaks) -> (u32, u32) {
+            set_contract(e, &s.hr, s.emp_a, week, own).await.unwrap();
+            let days = day_facts(e, BRU, &[s.emp_a], d(2), d(3), now(), None)
+                .await
+                .unwrap();
+            let day = days[0].days.iter().find(|day| day.date == d(2)).unwrap();
+            (day.summary.break_minutes, day.summary.net_minutes)
+        }
+        let facts = |own: Breaks| monday(&e, &s, week, own);
+        assert_eq!(facts([None; 7]).await, (30, 480));
+        assert_eq!(
+            facts([Some(15), None, None, None, None, None, None]).await,
+            (15, 495)
+        );
+        assert_eq!(
+            facts([Some(0), None, None, None, None, None, None]).await,
+            (0, 510)
+        );
+        // Another weekday's break does not touch Monday.
+        assert_eq!(
+            facts([None, Some(45), None, None, None, None, None]).await,
+            (30, 480)
+        );
+        let saved = person_contract(&e, &s.hr, s.emp_a).await.unwrap();
+        assert_eq!(saved.break_per_weekday[1], Some(45));
+        assert_eq!(saved.break_per_weekday[0], None);
+        assert_eq!(saved.minutes_per_weekday, week);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_personal_break_is_validated_and_audited_without_values(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let week = [456; 7];
+        let long = [Some(601), None, None, None, None, None, None];
+        assert_eq!(
+            set_contract(&e, &s.hr, s.emp_a, week, long)
+                .await
+                .unwrap_err(),
+            HoursError::Invalid("break_minutes")
+        );
+        let forbidden = set_contract(&e, &s.mgr_a, s.emp_a, week, [Some(15); 7]).await;
+        assert_eq!(forbidden.unwrap_err(), HoursError::Forbidden);
+        set_contract(&e, &s.hr, s.emp_a, week, [Some(600); 7])
+            .await
+            .unwrap();
+        let dump = audit_dump(&pool).await;
+        assert!(dump.contains("break_minutes"));
+        assert!(!dump.contains("600"));
+    }
+
     async fn audit_count(pool: &PgPool) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM audit_log")
             .fetch_one(pool)
@@ -2761,9 +2864,15 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         eva_monday(&pool, &k, &s).await;
-        set_contract(&e, &s.hr, s.emp_a, [456, 456, 228, 456, 456, 0, 0])
-            .await
-            .unwrap();
+        set_contract(
+            &e,
+            &s.hr,
+            s.emp_a,
+            [456, 456, 228, 456, 456, 0, 0],
+            [None; 7],
+        )
+        .await
+        .unwrap();
         let out = hours(&e, &s.admin, d(2), d(3), None, None, now())
             .await
             .unwrap();
@@ -3546,23 +3655,25 @@ mod tests {
         let e = env(&pool, &k);
         let week = [456, 456, 228, 456, 456, 0, 0];
         for who in [&s.mgr_a, &s.mgr_b] {
-            let r = set_contract(&e, who, s.emp_a, week).await;
+            let r = set_contract(&e, who, s.emp_a, week, [None; 7]).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
         }
         assert_eq!(
-            set_contract(&e, &s.hr, s.emp_a, [0, 0, 0, 0, 0, 0, 1441])
+            set_contract(&e, &s.hr, s.emp_a, [0, 0, 0, 0, 0, 0, 1441], [None; 7])
                 .await
                 .unwrap_err(),
             HoursError::Invalid("minutes")
         );
         assert_eq!(
-            set_contract(&e, &s.hr, Uuid::new_v4(), week)
+            set_contract(&e, &s.hr, Uuid::new_v4(), week, [None; 7])
                 .await
                 .unwrap_err(),
             HoursError::NotFound
         );
-        set_contract(&e, &s.hr, s.emp_a, week).await.unwrap();
-        set_contract(&e, &s.admin, s.emp_a, [0, 0, 0, 0, 0, 0, 1440])
+        set_contract(&e, &s.hr, s.emp_a, week, [None; 7])
+            .await
+            .unwrap();
+        set_contract(&e, &s.admin, s.emp_a, [0, 0, 0, 0, 0, 0, 1440], [None; 7])
             .await
             .unwrap();
         let saved = contract::schedules(&pool, &[s.emp_a]).await.unwrap();
@@ -3850,7 +3961,7 @@ mod tests {
         let untouchable = [s.admin.person_id, s.hr.person_id, other_hr];
         let audits = audit_count(&pool).await;
         for who in untouchable {
-            let r = set_contract(&e, &s.hr, who, week).await;
+            let r = set_contract(&e, &s.hr, who, week, [None; 7]).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
             let r = set_payroll_number(&e, &s.hr, who, Some("P-1")).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
@@ -3871,7 +3982,9 @@ mod tests {
         assert_eq!(audit_count(&pool).await, audits);
         // Admins change anyone's, their own included.
         for (n, who) in untouchable.iter().enumerate() {
-            set_contract(&e, &s.admin, *who, week).await.unwrap();
+            set_contract(&e, &s.admin, *who, week, [None; 7])
+                .await
+                .unwrap();
             set_payroll_number(&e, &s.admin, *who, Some(&format!("P-{}", n + 2)))
                 .await
                 .unwrap();
@@ -3892,11 +4005,13 @@ mod tests {
         );
         assert_eq!(audit_count(&pool).await, audits + 6);
         // HR still changes those of an employee; an unknown person is not found.
-        set_contract(&e, &s.hr, s.emp_a, week).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, week, [None; 7])
+            .await
+            .unwrap();
         set_payroll_number(&e, &s.hr, s.emp_a, Some("P-9"))
             .await
             .unwrap();
-        let r = set_contract(&e, &s.hr, Uuid::new_v4(), week).await;
+        let r = set_contract(&e, &s.hr, Uuid::new_v4(), week, [None; 7]).await;
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
         let r = set_payroll_number(&e, &s.hr, Uuid::new_v4(), Some("P-8")).await;
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
@@ -3951,7 +4066,9 @@ mod tests {
         let empty = person_contract(&e, &s.hr, s.emp_a).await.unwrap();
         assert_eq!(empty, ContractDto::default());
         let week = [456, 456, 228, 456, 456, 0, 0];
-        set_contract(&e, &s.hr, s.emp_a, week).await.unwrap();
+        set_contract(&e, &s.hr, s.emp_a, week, [None; 7])
+            .await
+            .unwrap();
         set_payroll_number(&e, &s.hr, s.emp_a, Some("P-100"))
             .await
             .unwrap();
@@ -4426,9 +4543,15 @@ mod tests {
             )
             .await;
         }
-        set_contract(&e, &s.hr, s.emp_a, [456, 456, 228, 456, 456, 0, 0])
-            .await
-            .unwrap();
+        set_contract(
+            &e,
+            &s.hr,
+            s.emp_a,
+            [456, 456, 228, 456, 456, 0, 0],
+            [None; 7],
+        )
+        .await
+        .unwrap();
         let wednesday = d(11);
         let (from, to) = screen_request(wednesday);
         assert_eq!(
@@ -4515,9 +4638,15 @@ mod tests {
             )
             .await;
         }
-        set_contract(&e, &s.hr, s.emp_a, [456, 456, 228, 456, 456, 0, 0])
-            .await
-            .unwrap();
+        set_contract(
+            &e,
+            &s.hr,
+            s.emp_a,
+            [456, 456, 228, 456, 456, 0, 0],
+            [None; 7],
+        )
+        .await
+        .unwrap();
         // The period ends today (10 March), the latest day the server allows.
         let mine = my_hours(&e, s.emp_a, d(2), d(10), now()).await.unwrap();
         // The worked days, plus the contract days up to today.
@@ -4988,10 +5117,10 @@ mod tests {
     /// contract on Monday and Tuesday and was one minute short on Monday only.
     async fn follow_up_seed(pool: &PgPool, k: &Keys, s: &Seed) {
         let e = env(pool, k);
-        set_contract(&e, &s.hr, s.emp_a, [456, 0, 0, 0, 0, 0, 0])
+        set_contract(&e, &s.hr, s.emp_a, [456, 0, 0, 0, 0, 0, 0], [None; 7])
             .await
             .unwrap();
-        set_contract(&e, &s.hr, s.emp_b, [456, 456, 0, 0, 0, 0, 0])
+        set_contract(&e, &s.hr, s.emp_b, [456, 456, 0, 0, 0, 0, 0], [None; 7])
             .await
             .unwrap();
         eva_monday(pool, k, s).await;
@@ -5050,7 +5179,7 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         follow_up_seed(&pool, &k, &s).await;
-        set_contract(&e, &s.hr, s.emp_a, [456, 456, 0, 0, 0, 0, 0])
+        set_contract(&e, &s.hr, s.emp_a, [456, 456, 0, 0, 0, 0, 0], [None; 7])
             .await
             .unwrap();
         let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();

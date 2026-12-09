@@ -53,6 +53,17 @@ pub struct BreakRule {
     pub applies_after_minutes: u32,
 }
 
+impl BreakRule {
+    /// The rule of a person's day: their own break minutes of that weekday when given (0 is no
+    /// break that day), with the threshold of the site; without personal minutes the site rule.
+    pub fn with_personal(self, minutes: Option<u32>) -> Self {
+        Self {
+            minutes: minutes.unwrap_or(self.minutes),
+            ..self
+        }
+    }
+}
+
 /// Something odd in the day's events that a manager may want to look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +180,33 @@ mod tests {
             kind: EventKind::Stop,
             at: t(h, m),
         }
+    }
+
+    #[test]
+    fn personal_minutes_replace_the_site_minutes_and_keep_the_threshold() {
+        let own = RULE.with_personal(Some(15));
+        assert_eq!(
+            own,
+            BreakRule {
+                minutes: 15,
+                applies_after_minutes: 360
+            }
+        );
+        assert_eq!(RULE.with_personal(None), RULE);
+        let none = RULE.with_personal(Some(0));
+        assert_eq!(none.minutes, 0);
+        let full = [start(8, 0), stop(16, 0)];
+        let s = summarize_day(&full, &none, t(20, 0), true);
+        assert_eq!((s.break_minutes, s.net_minutes), (0, 480));
+    }
+
+    #[test]
+    fn personal_break_applies_from_the_site_threshold() {
+        let own = RULE.with_personal(Some(45));
+        let below = summarize_day(&[start(8, 0), stop(13, 59)], &own, t(20, 0), true);
+        assert_eq!(below.break_minutes, 0);
+        let at = summarize_day(&[start(8, 0), stop(14, 0)], &own, t(20, 0), true);
+        assert_eq!((at.break_minutes, at.net_minutes), (45, 315));
     }
 
     #[test]

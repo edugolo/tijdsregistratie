@@ -10,7 +10,7 @@ use dioxus::prelude::ServerFnError;
 use domain::{
     BreakRule, Event, EventKind, Fix, GeoPoint, SignalOverrides, SignalSettings, StopDeviation,
     ZoneStatus, apply_corrections, classify, contract_minutes_on, free_text, next_action,
-    summarize_day,
+    personal_break_on, summarize_day,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use store::repo::RepoError;
@@ -174,6 +174,10 @@ async fn stop_deviation_at(
         .await?
         .get(&person_id)
         .map_or(0, |schedule| contract_minutes_on(schedule, date));
+    let personal_break = contract::breaks(&mut *conn, &[person_id])
+        .await?
+        .get(&person_id)
+        .and_then(|breaks| personal_break_on(breaks, date));
     let days_off = DaysOff::load(&mut *conn, date, date).await?;
     let rules: HashMap<Uuid, BreakRule> =
         ctx.sites.iter().map(|s| (s.id, s.break_rule())).collect();
@@ -190,6 +194,7 @@ async fn stop_deviation_at(
             overrides: &overrides,
             organisation: &ctx.signals,
             days_off: &days_off,
+            personal_break,
         },
         date,
         scheduled,
@@ -377,7 +382,8 @@ pub async fn add_note_for(
     }
 }
 
-/// The day overview of `person_id` at `now`, using the break rule of their first employee site.
+/// The day overview of `person_id` at `now`, using the break rule of their first employee site with
+/// their own break of the weekday, if given.
 pub async fn today_for(
     pool: &PgPool,
     keys: &DataKeys,
@@ -387,7 +393,11 @@ pub async fn today_for(
     let ctx = context(pool, keys, person_id).await?;
     let events = events_today(pool, person_id, ctx.tz, now).await?;
     let first_site = ctx.sites.first().ok_or(ClockError::NoSites)?;
-    let rule = first_site.break_rule();
+    let personal_break = contract::breaks(pool, &[person_id])
+        .await?
+        .get(&person_id)
+        .and_then(|breaks| personal_break_on(breaks, now.with_timezone(&ctx.tz).date_naive()));
+    let rule = first_site.break_rule().with_personal(personal_break);
     let day: Vec<Event> = events
         .iter()
         .map(|e| Event {
