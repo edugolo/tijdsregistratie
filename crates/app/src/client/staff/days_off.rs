@@ -12,6 +12,7 @@ use super::hours_fmt::parse_date;
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
 use super::people::Confirmable;
+use super::unsaved::{text_changed, use_unsaved};
 use crate::api::days_off::{DayOffDto, add_day_off, days_off, delete_day_off};
 use crate::api::staff::list_sites;
 use crate::client::fmt::day_label;
@@ -174,6 +175,12 @@ fn DayOffForm(
     let mut last = use_signal(String::new);
     let mut label = use_signal(String::new);
     let mut scope = use_signal(String::new);
+    use_unsaved("day-off-form", move || {
+        text_changed(&first.read(), "")
+            || text_changed(&last.read(), "")
+            || text_changed(&label.read(), "")
+            || text_changed(&scope.read(), "")
+    });
     let mut problem = use_signal(|| None::<FormError>);
     let mut busy = use_signal(|| false);
     let message = use_signal(|| None::<String>);

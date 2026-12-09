@@ -14,6 +14,7 @@ use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
 use super::people::Confirmable;
+use super::unsaved::{text_changed, use_unsaved};
 use crate::api::export::{deactivate_profile, export_profiles, save_custom_profile};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -177,6 +178,11 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
     let id = draft.id;
     let mut name = use_signal(|| draft.name.clone());
     let mut toml = use_signal(|| draft.toml.clone());
+    let saved_name = draft.name.clone();
+    let saved_toml = draft.toml.clone();
+    use_unsaved("profile-form", move || {
+        text_changed(&name.read(), &saved_name) || text_changed(&toml.read(), &saved_toml)
+    });
     let mut name_problem = use_signal(|| false);
     let mut problems = use_signal(Vec::<ProfileMessage>::new);
     let mut busy = use_signal(|| false);

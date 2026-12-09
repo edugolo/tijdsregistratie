@@ -10,6 +10,7 @@ use super::flow::{ErrorNotice, report_error};
 use super::hours_fmt::{format_hhmm, parse_clock, parse_hhmm};
 use super::icons::{Icon, IconKind};
 use super::load::use_loaded;
+use super::unsaved::use_unsaved;
 use crate::api::setup::{SignalSettingsInput, save_signal_settings, signal_settings};
 use crate::client::i18n::LANGUAGE_LOADER;
 use i18n_embed_fl::fl;
@@ -396,6 +397,12 @@ pub fn SignalsCard() -> Element {
 fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
     let mut raw = use_signal(|| OrgSignals::of(&initial));
     let mut follow_up = use_signal(|| initial.follow_up_period);
+    // What the server has, to tell unsaved input from saved.
+    let mut saved_raw = use_signal(|| OrgSignals::of(&initial));
+    let mut saved_follow_up = use_signal(|| initial.follow_up_period);
+    use_unsaved("signal-settings", move || {
+        *raw.read() != *saved_raw.read() || follow_up() != saved_follow_up()
+    });
     let mut errors = use_signal(Vec::new);
     let mut busy = use_signal(|| false);
     let mut saved = use_signal(|| false);
@@ -416,6 +423,8 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                         Ok(values) => {
                             errors.set(Vec::new());
                             busy.set(true);
+                            let submitted = raw.read().clone();
+                            let submitted_follow_up = follow_up();
                             spawn(async move {
                                 match save_signal_settings(SignalSettingsInput {
                                     missing_start_after: values.missing_start_after,
@@ -425,7 +434,11 @@ fn OrgSignalsForm(initial: SignalSettingsInput) -> Element {
                                 })
                                 .await
                                 {
-                                    Ok(()) => saved.set(true),
+                                    Ok(()) => {
+                                        saved_raw.set(submitted);
+                                        saved_follow_up.set(submitted_follow_up);
+                                        saved.set(true);
+                                    }
                                     Err(e) => report_error(&e, message),
                                 }
                                 busy.set(false);

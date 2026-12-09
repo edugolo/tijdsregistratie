@@ -12,6 +12,7 @@ use super::flow::{ErrorNotice, conflict_of, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::{Loaded, Skeleton, use_loaded};
 use super::people::Confirmable;
+use super::unsaved::{text_changed, use_unsaved};
 use crate::api::steering_groups::{
     SteeringGroupDto, SteeringGroupFormDto, delete_steering_group, list_steering_groups,
     save_steering_group, set_steering_group_active,
@@ -208,6 +209,11 @@ fn GroupForm(
     let id = draft.id;
     let mut code = use_signal(|| draft.code.clone());
     let mut name = use_signal(|| draft.name.clone());
+    let saved_code = draft.code.clone();
+    let saved_name = draft.name.clone();
+    use_unsaved("steering-group-form", move || {
+        text_changed(&code.read(), &saved_code) || text_changed(&name.read(), &saved_name)
+    });
     let mut problem = use_signal(|| None::<GroupFormError>);
     let mut conflict = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);

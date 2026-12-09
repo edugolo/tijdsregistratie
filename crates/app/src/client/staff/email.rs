@@ -10,6 +10,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::use_loaded;
+use super::unsaved::use_unsaved;
 use crate::api::email::{
     EmailSettingsDto, EmailSettingsInput, MailTestOutcome, PasswordInput, email_settings,
     save_email_settings, send_test_mail,
@@ -152,6 +153,9 @@ pub fn EmailSettingsCard() -> Element {
 #[component]
 fn EmailSettingsView(stored: EmailSettingsDto) -> Element {
     let mut form = use_signal(|| EmailForm::of(&stored));
+    // What the server has, to tell unsaved input from saved.
+    let mut saved_form = use_signal(|| EmailForm::of(&stored));
+    use_unsaved("email-settings", move || *form.read() != *saved_form.read());
     let mut errors = use_signal(EmailErrors::default);
     let mut busy = use_signal(|| false);
     let mut saved = use_signal(|| false);
@@ -175,6 +179,7 @@ fn EmailSettingsView(stored: EmailSettingsDto) -> Element {
                         Ok(()) => match email_settings().await {
                             Ok(stored) => {
                                 form.set(EmailForm::of(&stored));
+                                saved_form.set(EmailForm::of(&stored));
                                 saved.set(true);
                             }
                             Err(e) => report_error(&e, message),
