@@ -325,8 +325,8 @@ Encrypted columns marked 🔒.
   configuration in plaintext, not personal data; separate from the cost centre of a site or a
   group of sites. See "Steering groups".
 - `person_steering_group` — id, person_id, site_id (nullable: NULL is the person's default),
-  steering_group_id (nullable: "as the default" on a site row, "none" on a default row, `ON DELETE
-  RESTRICT`), valid_from (date), created_by (nullable: NULL for an API key), created_at;
+  steering_group_id (nullable: "as the default" on a site row, "none" on a default row; the foreign
+  key refuses deleting a group in use), valid_from (date), created_by (nullable: NULL for an API key), created_at;
   `UNIQUE NULLS NOT DISTINCT (person_id, site_id, valid_from)` (PostgreSQL 15 or later). Ids and
   dates only. The links of a person without history go with them (`SETUP_DELETES`).
 - `export_batch.steering_group_ids` — uuid[], NULL for an export per site; a batch per steering
