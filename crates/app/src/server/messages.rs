@@ -905,6 +905,7 @@ mod tests {
             &s.admin,
             s.emp_a,
             crate::api::staff::RoleDto::Manager,
+            Vec::new(),
         )
         .await
         .unwrap();

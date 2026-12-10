@@ -526,8 +526,10 @@ fn PersonPanel(
     let mut linking = use_signal(|| false);
     let mut looking = use_signal(|| false);
     let mut pending = use_signal(|| None::<Pending>);
+    // A move from an organisation role to employee or manager, waiting for its sites.
+    let mut switching = use_signal(|| None::<(RoleDto, Vec<Uuid>)>);
     let reauth = use_signal(|| None::<Callback<()>>);
-    let message = use_signal(|| None::<String>);
+    let mut message = use_signal(|| None::<String>);
     let id = person.id;
     let role = highest_role(&person);
     let chosen = person_sites(&person);
@@ -674,13 +676,19 @@ fn PersonPanel(
                             input {
                                 r#type: "radio",
                                 name: "role",
-                                checked: option == role,
+                                checked: switching().map_or(option == role, |(target, _)| option == target),
                                 disabled: !can_set_roles
                                     || !grantable.contains(&option)
                                     || is_self
                                     || (option == RoleDto::Manager && chosen.is_empty()),
                                 onchange: move |_| {
-                                    run(Box::pin(set_person_role(id, option)));
+                                    if is_organisation_role(role) && option != role && !is_organisation_role(option) {
+                                        message.set(None);
+                                        switching.set(Some((option, Vec::new())));
+                                    } else {
+                                        switching.set(None);
+                                        run(Box::pin(set_person_role(id, option, Vec::new())));
+                                    }
                                 },
                             }
                             {role_label(option)}
@@ -694,7 +702,57 @@ fn PersonPanel(
 
             section { class: "st-panel-section",
                 h3 { {fl!(LANGUAGE_LOADER, "panel-sites")} }
-                if is_organisation_role(role) {
+                if let Some((target, picked)) = switching() {
+                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-role-pick-site")} }
+                    div { class: "st-chips",
+                        for site in sites.iter() {
+                            SiteToggle {
+                                key: "{site.id}",
+                                name: site.name.clone(),
+                                on: picked.contains(&site.id),
+                                disabled: false,
+                                on_toggle: {
+                                    let (site_id, picked) = (site.id, picked.clone());
+                                    move |on| {
+                                        switching.set(Some((target, toggle_site(&picked, site_id, on))));
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    div { class: "st-inline st-confirm",
+                        button {
+                            class: "st-btn st-btn-primary",
+                            r#type: "button",
+                            disabled: picked.is_empty(),
+                            onclick: {
+                                let picked = picked.clone();
+                                move |_| {
+                                    let picked = picked.clone();
+                                    spawn(async move {
+                                        match set_person_role(id, target, picked).await {
+                                            Ok(()) => {
+                                                switching.set(None);
+                                                on_changed.call(());
+                                            }
+                                            Err(e) if error_code(&e) == Some(400) => {
+                                                message.set(Some(fl!(LANGUAGE_LOADER, "panel-role-site-needed")));
+                                            }
+                                            Err(e) => report_error(&e, message),
+                                        }
+                                    });
+                                }
+                            },
+                            {fl!(LANGUAGE_LOADER, "panel-role-confirm")}
+                        }
+                        button {
+                            class: "st-btn st-btn-text",
+                            r#type: "button",
+                            onclick: move |_| switching.set(None),
+                            {fl!(LANGUAGE_LOADER, "panel-role-cancel")}
+                        }
+                    }
+                } else if is_organisation_role(role) {
                     p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-admin-sites")} }
                 } else {
                     div { class: "st-chips",

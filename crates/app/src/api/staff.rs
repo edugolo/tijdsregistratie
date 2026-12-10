@@ -357,14 +357,19 @@ pub async fn set_managed_steering_groups(
     .await?)
 }
 
-/// Admins and HR; the logic limits which roles each may give and to whom.
+/// Admins and HR; the logic limits which roles each may give and to whom. `site_ids` gives the
+/// sites of someone moving from an organisation role to employee or manager.
 #[post("/api/staff/people/role")]
-pub async fn set_person_role(person_id: Uuid, role: RoleDto) -> Result<(), ServerFnError> {
+pub async fn set_person_role(
+    person_id: Uuid,
+    role: RoleDto,
+    site_ids: Vec<Uuid>,
+) -> Result<(), ServerFnError> {
     use crate::server::{app_state, auth, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(staff::set_person_role(&env, &scope, person_id, role).await?)
+    Ok(staff::set_person_role(&env, &scope, person_id, role, site_ids).await?)
 }
 
 /// Admins and HR for any sites, managers for sites and employees in their own scope.
