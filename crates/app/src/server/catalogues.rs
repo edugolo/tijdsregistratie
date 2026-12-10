@@ -618,7 +618,7 @@ mod tests {
             .await
             .unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
-        let off = day_off::create(&pool, None, day, day, "Example day")
+        let off = day_off::create(&pool, None, day, day, "Example day", admin.person_id)
             .await
             .unwrap();
         sqlx::query("UPDATE day_off SET time_kind_id = $2 WHERE id = $1")
