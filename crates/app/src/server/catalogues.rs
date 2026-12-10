@@ -364,7 +364,31 @@ mod tests {
             .await
             .unwrap()
             .id;
-        role::assign(pool, id, role, None, None).await.unwrap();
+        // Managers and employees belong to a site; admins and HR work organisation-wide.
+        let site_id = match role {
+            Role::Admin | Role::Hr => None,
+            _ => Some(
+                store::repo::site::create_site(
+                    pool,
+                    &k.0,
+                    &store::repo::site::SiteInput {
+                        name: format!("School of {name}"),
+                        address: None,
+                        lat: Some(51.0),
+                        lng: Some(4.0),
+                        radius_m: 120.0,
+                        break_minutes: 30,
+                        break_after_minutes: 360,
+                        zone_policy: store::repo::site::ZonePolicy::Flag,
+                        active: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+            ),
+        };
+        role::assign(pool, id, role, site_id, None).await.unwrap();
         role::scope_from_roles(id, &role::roles_of(pool, id).await.unwrap()).unwrap()
     }
 
