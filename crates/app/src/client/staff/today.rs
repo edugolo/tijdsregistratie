@@ -9,6 +9,7 @@ use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{REFRESH_MS, Skeleton, use_loaded};
 use super::map::started_at;
+use super::site_chip::SiteWithChip;
 use super::timing::today_label;
 use crate::api::staff::{
     TodayOverviewDto, TodayRowDto, TodayStatusDto, today_overview, today_overview_group,
@@ -259,6 +260,15 @@ fn TodayRow(row: TodayRowDto, attention: bool) -> Element {
                 }
                 if let Some(note) = &row.note {
                     FreeText { class: "st-sub st-reason", label: note_label(), text: note.clone() }
+                }
+            }
+            if row.site_name.is_some() {
+                span { class: "st-row-school",
+                    SiteWithChip {
+                        site_name: row.site_name.clone(),
+                        other_site: row.other_site,
+                        default_site_name: row.default_site_name.clone(),
+                    }
                 }
             }
             span { class: "st-chip {class}",

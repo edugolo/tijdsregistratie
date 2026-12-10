@@ -515,6 +515,9 @@ mod tests {
             },
             steering_group_code: None,
             steering_group_name: None,
+            site_name: None,
+            other_site: false,
+            default_site_name: None,
         };
         let person = |days| PersonHoursDto {
             person_id: Uuid::nil(),

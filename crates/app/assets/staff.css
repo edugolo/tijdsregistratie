@@ -117,6 +117,8 @@
 .st-list > .st-row:last-child, .st-list > .st-row-item:last-child { border-bottom: 0; }
 .st-row-name { flex: 1 1 160px; display: flex; flex-direction: column; min-width: 0; font-weight: 600; }
 .st-row-school { flex: 1 1 140px; color: var(--st-on-variant); font-size: 14px; min-width: 0; }
+.st-site { display: flex; flex-direction: column; gap: 2px; }
+.st-site-name { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .st-row-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 /* Schools list: status and radius, then the actions; the actions wrap under the name on phones. */
 .st-row-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }

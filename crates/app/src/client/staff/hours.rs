@@ -22,6 +22,7 @@ use super::load::{Skeleton, use_loaded};
 use super::location_hint::LocationHint;
 use super::map::matches_query;
 use super::people::Confirmable;
+use super::site_chip::SiteWithChip;
 use super::timing::{date_label, local_ms, time_label, today_date};
 use super::unsaved::{text_changed, use_unsaved, use_unsaved_guard};
 use crate::api::hours::{
@@ -514,6 +515,7 @@ fn PersonHours(
                             th { scope: "col", {fl!(LANGUAGE_LOADER, "hours-col-worked")} }
                             th { scope: "col", {fl!(LANGUAGE_LOADER, "hours-col-contract")} }
                             th { scope: "col", {fl!(LANGUAGE_LOADER, "hours-col-deviation")} }
+                            th { scope: "col", {fl!(LANGUAGE_LOADER, "hours-col-site")} }
                             th { scope: "col", {fl!(LANGUAGE_LOADER, "hours-col-flags")} }
                         }
                     }
@@ -572,6 +574,13 @@ fn DayRow(
                     span { class: deviation_class(day.deviation_minutes), {format_deviation(day.deviation_minutes)} }
                 } else {
                     "-"
+                }
+            }
+            td { "data-label": fl!(LANGUAGE_LOADER, "hours-col-site"),
+                SiteWithChip {
+                    site_name: day.site_name.clone(),
+                    other_site: day.other_site,
+                    default_site_name: day.default_site_name.clone(),
                 }
             }
             td { class: "st-td-flags", "data-label": fl!(LANGUAGE_LOADER, "hours-col-flags"),

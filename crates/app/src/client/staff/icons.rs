@@ -17,6 +17,7 @@ pub enum IconKind {
     Eye,
     EyeOff,
     Message,
+    MapPin,
 }
 
 impl IconKind {
@@ -44,6 +45,9 @@ impl IconKind {
             }
             Self::Phone => {
                 "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z|M12 18h.01"
+            }
+            Self::MapPin => {
+                "M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0|M12 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6"
             }
             Self::Message => {
                 "M22 17a2 2 0 0 1-2 2H6.83a2 2 0 0 0-1.41.59l-2.2 2.2A.71.71 0 0 1 2 21.29V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"
