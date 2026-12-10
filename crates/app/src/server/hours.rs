@@ -7240,7 +7240,14 @@ mod tests {
                 staff::StaffError::Forbidden
             );
             assert_eq!(
-                staff::set_person_role(&e, gm, who, crate::api::staff::RoleDto::Employee).await,
+                staff::set_person_role(
+                    &e,
+                    gm,
+                    who,
+                    crate::api::staff::RoleDto::Employee,
+                    Vec::new()
+                )
+                .await,
                 Err(staff::StaffError::Forbidden)
             );
             assert_eq!(
@@ -7529,9 +7536,15 @@ mod tests {
             Err(E::Conflict("inactive"))
         );
         // Losing the manager role takes the groups with it, in the same change.
-        staff::set_person_role(&e, &s.admin, mia, crate::api::staff::RoleDto::Employee)
-            .await
-            .unwrap();
+        staff::set_person_role(
+            &e,
+            &s.admin,
+            mia,
+            crate::api::staff::RoleDto::Employee,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             steering_group::managed_by(&pool, mia)
                 .await

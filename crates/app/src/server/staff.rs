@@ -1581,14 +1581,16 @@ async fn people_in_groups_today(
 /// roles. The sites of the person stay: switching to employee or manager turns every site role
 /// into that role (and drops admin and HR), admin and HR only add the organisation-wide role
 /// (one replaces the other). Employee and manager need at least one site, so nobody is left without a
-/// role. Everything is checked again inside the transaction, under the admin-change lock.
+/// role: someone who holds no site yet (admin or HR) gets `site_ids`, and for anyone else the given
+/// sites are added (empty keeps the current sites); each must exist and be active. Everything is checked again inside the transaction, under the admin-change lock.
 pub async fn set_person_role(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
     new: RoleDto,
+    site_ids: Vec<Uuid>,
 ) -> Result<()> {
-    set_person_role_gap(env, scope, person_id, new, std::future::ready(())).await
+    set_person_role_gap(env, scope, person_id, new, site_ids, std::future::ready(())).await
 }
 
 /// [`set_person_role`] with a seam between the early checks and the transaction, so tests can
@@ -1598,10 +1600,17 @@ async fn set_person_role_gap(
     scope: &StaffScope,
     person_id: Uuid,
     new: RoleDto,
+    site_ids: Vec<Uuid>,
     gap: impl Future<Output = ()>,
 ) -> Result<()> {
     if !scope.can_view_all_sites() || !scope.can_grant_role(role_of_dto(new)) {
         return Err(StaffError::Forbidden);
+    }
+    let mut added = site_ids;
+    added.sort();
+    added.dedup();
+    for id in &added {
+        check_site(scope, *id)?;
     }
     check_person(env, scope, person_id).await?;
     if new != RoleDto::Admin && person_id == scope.person_id {
@@ -1614,10 +1623,14 @@ async fn set_person_role_gap(
     let mut sites: Vec<Uuid> = current.iter().filter_map(|r| r.site_id).collect();
     sites.sort();
     sites.dedup();
-    if matches!(new, RoleDto::Employee | RoleDto::Manager) && sites.is_empty() {
+    if matches!(new, RoleDto::Employee | RoleDto::Manager) && sites.is_empty() && added.is_empty() {
         return Err(StaffError::Invalid("site"));
     }
+    added.retain(|id| !sites.contains(id));
     let by = Some(scope.person_id);
+    for id in &added {
+        active_site_for_share(env, &mut tx, *id).await?;
+    }
     match new {
         RoleDto::Admin => {
             role::assign(&mut *tx, person_id, Role::Admin, None, by).await?;
@@ -1641,10 +1654,16 @@ async fn set_person_role_gap(
             for site in &sites {
                 role::swap_role_at_site(&mut tx, person_id, *site, drop, keep, by).await?;
             }
+            for site in &added {
+                role::assign(&mut *tx, person_id, keep, Some(*site), by).await?;
+            }
         }
     }
     let detail = format!("role:{}", role_of_dto(new).as_str());
     let mut fields = vec!["role".to_string(), detail];
+    if matches!(new, RoleDto::Employee | RoleDto::Manager) {
+        fields.extend(added.iter().map(|id| format!("added:{id}")));
+    }
     fields.extend(clear_managed_groups_if_no_manager(&mut tx, person_id, by).await?);
     let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
     audit(
@@ -3408,7 +3427,7 @@ mod tests {
             StaffError::Forbidden
         );
         assert_eq!(
-            set_person_role(&e, m, s.emp_a, RoleDto::Admin)
+            set_person_role(&e, m, s.emp_a, RoleDto::Admin, Vec::new())
                 .await
                 .unwrap_err(),
             StaffError::Forbidden
@@ -4053,19 +4072,19 @@ mod tests {
             role: r,
             site_id: Some(s.site_b),
         };
-        set_person_role(&e, &s.admin, p, RoleDto::Manager)
+        set_person_role(&e, &s.admin, p, RoleDto::Manager, Vec::new())
             .await
             .unwrap();
         assert_eq!(roles().await, vec![at_b(Role::Manager)]);
-        set_person_role(&e, &s.admin, p, RoleDto::Employee)
+        set_person_role(&e, &s.admin, p, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         assert_eq!(roles().await, vec![at_b(Role::Employee)]);
-        set_person_role(&e, &s.admin, p, RoleDto::Admin)
+        set_person_role(&e, &s.admin, p, RoleDto::Admin, Vec::new())
             .await
             .unwrap();
         assert!(role::is_admin(&pool, p).await.unwrap());
-        set_person_role(&e, &s.admin, p, RoleDto::Employee)
+        set_person_role(&e, &s.admin, p, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         assert!(!role::is_admin(&pool, p).await.unwrap());
@@ -4073,11 +4092,11 @@ mod tests {
         // A manager needs a school; unknown people are not found.
         let nobody = mk_person(&pool, &k, "Zonder School").await;
         assert!(matches!(
-            set_person_role(&e, &s.admin, nobody, RoleDto::Manager).await,
+            set_person_role(&e, &s.admin, nobody, RoleDto::Manager, Vec::new()).await,
             Err(StaffError::Invalid(_))
         ));
         assert_eq!(
-            set_person_role(&e, &s.admin, Uuid::new_v4(), RoleDto::Admin).await,
+            set_person_role(&e, &s.admin, Uuid::new_v4(), RoleDto::Admin, Vec::new()).await,
             Err(StaffError::NotFound)
         );
         assert_eq!(
@@ -4097,19 +4116,82 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         assert!(matches!(
-            set_person_role(&e, &s.admin, s.admin.person_id, RoleDto::Employee).await,
+            set_person_role(
+                &e,
+                &s.admin,
+                s.admin.person_id,
+                RoleDto::Employee,
+                Vec::new()
+            )
+            .await,
             Err(StaffError::Invalid(_))
         ));
         assert!(role::is_admin(&pool, s.admin.person_id).await.unwrap());
         // Another admin can be demoted by this admin.
-        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Admin)
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Admin, Vec::new())
             .await
             .unwrap();
-        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Employee)
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         assert!(!role::is_admin(&pool, s.emp_a).await.unwrap());
     }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_organisation_role_becomes_employee_with_the_given_site(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let hr = mk_person(&pool, &k, "Hanne Personeel").await;
+        role::assign(&pool, hr, Role::Hr, None, None).await.unwrap();
+        // Without a site there is nothing to be employee at.
+        assert_eq!(
+            set_person_role(&e, &s.admin, hr, RoleDto::Employee, Vec::new()).await,
+            Err(StaffError::Invalid("site"))
+        );
+        // An inactive or unknown site is refused and nothing changes.
+        set_site_active(&e, &s.admin, s.site_b, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            set_person_role(&e, &s.admin, hr, RoleDto::Employee, vec![s.site_b]).await,
+            Err(StaffError::Invalid("site"))
+        );
+        assert_eq!(
+            set_person_role(&e, &s.admin, hr, RoleDto::Manager, vec![Uuid::new_v4()]).await,
+            Err(StaffError::NotFound)
+        );
+        let held = role::RoleAssignment {
+            role: Role::Hr,
+            site_id: None,
+        };
+        assert_eq!(role::roles_of(&pool, hr).await.unwrap(), vec![held]);
+        let before = audit_actions(&pool).await;
+        set_person_role(&e, &s.admin, hr, RoleDto::Employee, vec![s.site_a])
+            .await
+            .unwrap();
+        assert_eq!(
+            role::roles_of(&pool, hr).await.unwrap(),
+            vec![role::RoleAssignment {
+                role: Role::Employee,
+                site_id: Some(s.site_a),
+            }]
+        );
+        let after = audit_actions(&pool).await;
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after.last().map(String::as_str), Some("role.changed"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_site_outside_the_reach_of_the_caller_is_refused_for_a_role_change(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        assert_eq!(
+            set_person_role(&e, &s.mgr_a, s.emp_a, RoleDto::Manager, vec![s.site_b]).await,
+            Err(StaffError::Forbidden)
+        );
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn sites_of_a_person_are_replaced_within_scope(pool: PgPool) {
         let k = keys();
@@ -4358,7 +4440,7 @@ mod tests {
             .unwrap();
         // `keyless` is an admin but cannot sign in, so `working` is the only usable admin.
         assert!(matches!(
-            set_person_role(&e, &a.keyless, target, RoleDto::Employee).await,
+            set_person_role(&e, &a.keyless, target, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Invalid(_))
         ));
         assert!(matches!(
@@ -4412,7 +4494,14 @@ mod tests {
             Err(StaffError::Invalid(_))
         ));
         assert!(matches!(
-            set_person_role(&e, &a.keyless, a.working.person_id, RoleDto::Employee).await,
+            set_person_role(
+                &e,
+                &a.keyless,
+                a.working.person_id,
+                RoleDto::Employee,
+                Vec::new()
+            )
+            .await,
             Ok(())
         ));
     }
@@ -4472,7 +4561,7 @@ mod tests {
 
         fail_audit_of(&pool, "role.changed").await;
         assert_eq!(
-            set_person_role(&e, &s.admin, other_admin, RoleDto::Employee).await,
+            set_person_role(&e, &s.admin, other_admin, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Internal)
         );
         assert!(role::is_admin(&pool, other_admin).await.unwrap());
@@ -4792,10 +4881,16 @@ mod tests {
             Act::AddManager => add(RoleDto::Manager, Some(site_a)).await.map(drop),
             Act::AddHr => add(RoleDto::Hr, None).await.map(drop),
             Act::AddAdmin => add(RoleDto::Admin, None).await.map(drop),
-            Act::SetRoleEmployee => set_person_role(e, scope, target, RoleDto::Employee).await,
-            Act::SetRoleManager => set_person_role(e, scope, target, RoleDto::Manager).await,
-            Act::SetRoleHr => set_person_role(e, scope, target, RoleDto::Hr).await,
-            Act::SetRoleAdmin => set_person_role(e, scope, target, RoleDto::Admin).await,
+            Act::SetRoleEmployee => {
+                set_person_role(e, scope, target, RoleDto::Employee, Vec::new()).await
+            }
+            Act::SetRoleManager => {
+                set_person_role(e, scope, target, RoleDto::Manager, Vec::new()).await
+            }
+            Act::SetRoleHr => set_person_role(e, scope, target, RoleDto::Hr, Vec::new()).await,
+            Act::SetRoleAdmin => {
+                set_person_role(e, scope, target, RoleDto::Admin, Vec::new()).await
+            }
             Act::SetSitesOwn => set_person_sites(e, scope, target, vec![site_a]).await,
             Act::SetSitesBoth => set_person_sites(e, scope, target, vec![site_a, w.s.site_b]).await,
             Act::Deactivate => set_person_active(e, scope, target, false).await,
@@ -4928,7 +5023,7 @@ mod tests {
         let k = keys();
         let w = world(&pool, &k).await;
         let e = env(&pool, &k);
-        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Manager)
+        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Manager, Vec::new())
             .await
             .unwrap();
         assert_eq!(
@@ -4938,7 +5033,7 @@ mod tests {
                 site_id: Some(w.s.site_b)
             }]
         );
-        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Employee)
+        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         set_person_sites(&e, &w.hr, w.s.emp_b, vec![w.s.site_a])
@@ -4974,26 +5069,26 @@ mod tests {
             add_person_with_role(&e, &w.s.admin, "X", RoleDto::Hr, Some(w.s.site_a)).await,
             Err(StaffError::Invalid(_))
         ));
-        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Hr)
+        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Hr, Vec::new())
             .await
             .unwrap();
         let roles = role::roles_of(&pool, w.s.emp_a).await.unwrap();
         assert!(roles.iter().any(|r| r.role == Role::Hr));
         // Admin replaces HR (admin outranks it), then back to a plain employee.
-        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Admin)
+        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Admin, Vec::new())
             .await
             .unwrap();
         let roles = role::roles_of(&pool, w.s.emp_a).await.unwrap();
         assert!(roles.iter().all(|r| r.role != Role::Hr));
         assert!(role::is_admin(&pool, w.s.emp_a).await.unwrap());
-        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Employee)
+        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         let roles = role::roles_of(&pool, w.s.emp_a).await.unwrap();
         assert!(roles.iter().all(|r| r.role == Role::Employee));
         // An admin cannot demote themselves to HR.
         assert_eq!(
-            set_person_role(&e, &w.s.admin, w.s.admin.person_id, RoleDto::Hr).await,
+            set_person_role(&e, &w.s.admin, w.s.admin.person_id, RoleDto::Hr, Vec::new()).await,
             Err(StaffError::Invalid("self"))
         );
     }
@@ -5016,7 +5111,7 @@ mod tests {
             Err(StaffError::Invalid(_))
         ));
         assert!(matches!(
-            set_person_role(&e, &a.keyless, a.working.person_id, RoleDto::Hr).await,
+            set_person_role(&e, &a.keyless, a.working.person_id, RoleDto::Hr, Vec::new()).await,
             Err(StaffError::Invalid(_))
         ));
         assert!(role::is_admin(&pool, a.working.person_id).await.unwrap());
@@ -5045,7 +5140,7 @@ mod tests {
                     .unwrap();
             };
             assert_eq!(
-                set_person_role_gap(&e, &w.hr, target, new, promote).await,
+                set_person_role_gap(&e, &w.hr, target, new, Vec::new(), promote).await,
                 Err(StaffError::Forbidden)
             );
             assert!(role::is_admin(&pool, target).await.unwrap());
@@ -5112,14 +5207,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            set_person_role(&e, &s.admin, ex_admin, RoleDto::Employee).await,
+            set_person_role(&e, &s.admin, ex_admin, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Invalid("site"))
         );
         assert!(role::is_admin(&pool, ex_admin).await.unwrap());
         // Neither can someone without any role.
         let nobody = mk_person(&pool, &k, "Zonder Rol").await;
         assert_eq!(
-            set_person_role(&e, &s.admin, nobody, RoleDto::Employee).await,
+            set_person_role(&e, &s.admin, nobody, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Invalid("site"))
         );
         // Emptying the schools of someone whose only roles are school roles is refused.
@@ -5154,7 +5249,7 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Manager)
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Manager, Vec::new())
             .await
             .unwrap();
         assert_eq!(
