@@ -14,6 +14,7 @@ pub mod impersonation;
 pub mod integrations;
 pub mod messages;
 pub mod my_hours;
+pub mod org_config;
 pub mod push;
 pub mod setup;
 pub mod staff;

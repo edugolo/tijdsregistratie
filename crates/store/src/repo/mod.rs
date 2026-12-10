@@ -15,6 +15,7 @@ pub mod export_profile;
 pub mod impersonation;
 pub mod location_purge;
 pub mod message;
+pub mod org_config;
 pub mod passkey;
 pub mod person;
 pub mod push;

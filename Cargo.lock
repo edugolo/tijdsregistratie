@@ -10,6 +10,7 @@ dependencies = [
  "chrono",
  "clap",
  "crypto",
+ "orgconfig",
  "push",
  "qrcode",
  "serde",
@@ -186,6 +187,7 @@ dependencies = [
  "i18n-embed-fl",
  "js-sys",
  "lettre",
+ "orgconfig",
  "push",
  "qrcode",
  "reqwest",
@@ -3928,6 +3930,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "orgconfig"
+version = "0.3.3"
+dependencies = [
+ "domain",
+ "serde",
+ "toml 1.2.1+spec-1.1.0",
+]
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5443,6 +5454,7 @@ dependencies = [
  "chrono-tz",
  "crypto",
  "domain",
+ "orgconfig",
  "rand 0.10.4",
  "serde",
  "serde_json",

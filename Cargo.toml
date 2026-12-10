@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/domain", "crates/crypto", "crates/store", "crates/app", "crates/admin", "crates/theme", "crates/export", "crates/push"]
+members = ["crates/domain", "crates/crypto", "crates/store", "crates/app", "crates/admin", "crates/theme", "crates/export", "crates/push", "crates/orgconfig"]
 
 [workspace.package]
 version = "0.3.3"
@@ -16,6 +16,7 @@ store = { path = "crates/store" }
 theme = { path = "crates/theme" }
 export = { path = "crates/export" }
 push = { path = "crates/push" }
+orgconfig = { path = "crates/orgconfig" }
 
 # Dioxus fullstack
 dioxus = { version = "0.7.10", features = ["fullstack", "router"] }

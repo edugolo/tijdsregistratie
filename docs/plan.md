@@ -342,6 +342,18 @@ Encrypted columns marked 🔒.
   names only. A 409 names what clashed in `details`: `key`, `in_use` or `one_accrue`. Pure rules for
   key, colour, export code, label and cost centre, and the enums `KindCategory`, `Pay` and `EnteredBy`,
   are in `domain::catalogue`.
+- Organisation file (TOML, import and export; the database stays live): crate `crates/orgconfig` (serde
+  and toml, no IO) parses and validates a file, reporting every problem together, and writes it with
+  fixed section order and entries sorted by key. `store::repo::org_config` has `snapshot` (current state,
+  keys derived from the name for rows without one) and `apply` (idempotent, one transaction or savepoint,
+  `dry_run` rolls back, never deletes, `deactivate_missing` optional, absent sections untouched, audit
+  rows with field `source:toml` plus one `org_config.imported` row). Sections: `site_group`, `site`,
+  `steering_group`, `contract_type`, `time_kind`, `activity`; matching on `key` (sites and groups with a
+  one-time fallback on the name for a row without a key), on `code` without regard to case (steering
+  groups, contract types) or on `key`. People, roles, schedules and agreements never go into the file.
+  The `[organisation]`, `[overtime]` and `[export]` tables of the design follow with the settings they
+  describe. CLI: `admin import-config`, `admin export-config`; `seed-sites` wraps `apply`. Server
+  functions `import_org_config(toml, dry_run)` and `export_org_config(sections)`, admin only, 256 KiB.
 - `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, the first a letter or digit, unique without regard to case), name (1 to
   100 chars on one line, unique without regard to case), active, created_at. Organisation
   configuration in plaintext, not personal data; separate from the cost centre of a site or a
@@ -377,9 +389,10 @@ crates/push/          Web Push: VAPID key, subscription validation, delivery (no
 crates/app/           Dioxus fullstack app (features: web, server)
   src/client/         screens, components, PWA glue, geolocation, WebAuthn glue
   src/server/         server functions, passkey auth, sessions, roles, repository (sqlx), audit
-crates/admin/         CLI: bootstrap first admin, seed sites from TOML, purge coordinates, rotate key
+crates/orgconfig/     organisation file (TOML): parse, validate, write (no IO)
+crates/admin/         CLI: bootstrap first admin, import/export the organisation file, purge coordinates, rotate key
 migrations/           sqlx migrations
-config/example/       example settings and sites.toml
+config/example/       example settings, organisation.toml and sites.toml
 public/               manifest, icons, service worker
 tests/e2e/            browser tests (virtual WebAuthn authenticator, geolocation override)
 deploy/               Dockerfile, compose file, operator docs
