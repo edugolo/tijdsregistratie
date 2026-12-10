@@ -50,6 +50,8 @@ editable in the UI, exportable), never code or shipped defaults.
 
 - **Settings UI for the catalogues** (absence kinds, activities, staff kinds) with TOML import and
   export from the screen; the organisation, overtime and export settings in the TOML file.
+- **Contract type flags in the screen:** "clocks" and "accrues overtime" exist since 0.4.0 (API and
+  TOML import) but the contract types screen cannot set them yet.
 - **Shareable views:** every filter and view state in the URL (see `AGENTS.md`, "URL state").
 - **A searchable site filter** that scales to many sites; break per weekday as a select (inherit,
   no break, fixed steps, keeps an odd value).
@@ -59,7 +61,7 @@ editable in the UI, exportable), never code or shipped defaults.
 - **Calendar per person:** a month view with the schedule, absences and overtime, editable ahead.
 - **Absence kinds** chosen per day instead of entering hours, with a payroll code per kind; public
   holidays may be left to the payroll provider (configurable per kind).
-- **Personal agreements:** a schedule that differs for a period, approved by the manager.
+- **Personal agreements:** the person level of the settings cascade above.
 - **Overtime banking:** overtime builds a balance per person and can be taken later; accrual and
   taking are configurable kinds with their own export codes; off, automatic or approved.
 - **Planned overtime and planned exceptions** entered ahead by managers: no early or late signal,
