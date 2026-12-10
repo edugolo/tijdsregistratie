@@ -364,7 +364,8 @@ mod tests {
             .await
             .unwrap()
             .id;
-        // Managers and employees belong to a site; admins and HR work organisation-wide.
+        // A manager belongs to a site; admins and HR work organisation-wide. Employees have no
+        // staff scope at all: the staff session refuses them before these functions run.
         let site_id = match role {
             Role::Admin | Role::Hr => None,
             _ => Some(
@@ -434,11 +435,7 @@ mod tests {
         let act = create_activity(&e, &admin, activity_form("supervision"))
             .await
             .unwrap();
-        for (name, role) in [
-            ("Hanna HR", Role::Hr),
-            ("Mieke Manager", Role::Manager),
-            ("Eva Employee", Role::Employee),
-        ] {
+        for (name, role) in [("Hanna HR", Role::Hr), ("Mieke Manager", Role::Manager)] {
             let who = scope_with(&pool, &k, name, role).await;
             assert_eq!(
                 create_time_kind(&e, &who, kind_form("other", KindCategory::Absence)).await,
