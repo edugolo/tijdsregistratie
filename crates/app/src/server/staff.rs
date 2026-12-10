@@ -328,13 +328,15 @@ fn may_manage_identity(scope: &StaffScope, roles: &[role::RoleAssignment]) -> bo
 /// [`reached_by_group`]).
 fn may_manage_schedule(scope: &StaffScope, roles: &[role::RoleAssignment], by_group: bool) -> bool {
     match scope.kind {
-        ScopeKind::Manager => by_group && roles.iter().all(|r| r.role == Role::Employee),
+        ScopeKind::Manager => {
+            by_group && !roles.is_empty() && roles.iter().all(|r| r.role == Role::Employee)
+        }
         ScopeKind::Admin | ScopeKind::Hr => may_manage_identity(scope, roles),
     }
 }
 
 /// R1g for the schedule: whether a manager reaches the person through a steering group
-/// that is one of the scope's today (see [`hours::reaches_by_group`]). `db` reads the links, so a
+/// that is one of the scope's today (see [`hours::wholly_in_groups`]). `db` reads the links, so a
 /// mutation passes its transaction.
 async fn reached_by_group<'e>(
     env: &StaffEnv<'_>,
@@ -349,12 +351,7 @@ async fn reached_by_group<'e>(
     let today = hours::local_today(env, Utc::now())
         .await
         .map_err(|_| StaffError::Internal)?;
-    let sites: Vec<Uuid> = roles
-        .iter()
-        .filter(|r| r.role == Role::Employee)
-        .filter_map(|r| r.site_id)
-        .collect();
-    hours::reaches_by_group(db, scope, person_id, &sites, today, today)
+    hours::wholly_in_groups(db, scope, person_id, roles, today)
         .await
         .map_err(|_| StaffError::Internal)
 }
@@ -455,6 +452,17 @@ pub(super) async fn roles_for_schedule_change(
             .await?
             .ok_or(StaffError::NotFound)?;
     }
+    // A manager's groups are read again here, after the lock: the scope may be stale.
+    let fresh;
+    let scope = if scope.kind == ScopeKind::Manager {
+        fresh = StaffScope {
+            steering_group_ids: steering_group::managed_by(&mut *conn, scope.person_id).await?,
+            ..scope.clone()
+        };
+        &fresh
+    } else {
+        scope
+    };
     let roles = role::roles_of(&mut *conn, person_id).await?;
     let by_group = reached_by_group(env, &mut *conn, scope, person_id, &roles).await?;
     may_manage_schedule(scope, &roles, by_group)
@@ -872,7 +880,7 @@ pub async fn today_overview(
         let today = hours::local_today(env, now)
             .await
             .map_err(|_| StaffError::Internal)?;
-        hours::group_reach_ids(env, scope, today, today)
+        hours::group_reach_ids(env, scope, hours::GroupReach::Whole(today))
             .await
             .map_err(|_| StaffError::Internal)?
     } else {
@@ -1472,32 +1480,43 @@ pub async fn people(
         return Err(StaffError::Forbidden);
     }
     let by_group: Option<HashSet<Uuid>> = match group_filter {
-        Some(id) => Some(people_in_groups_today(env, &[id], now).await?),
+        Some(id) => Some(people_in_groups_today(env, scope, &[id], now).await?),
         None => None,
     };
-    let (by_scope_group, by_group_reach): (HashSet<Uuid>, HashSet<Uuid>) =
-        if scope.can_view_all_sites() {
-            (HashSet::new(), HashSet::new())
-        } else {
-            let today = hours::local_today(env, now)
+    // Who is listed (read only) through a group today, and who is wholly in a group today.
+    let (by_scope_group, in_group_today, whole_today): (
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+    ) = if scope.can_view_all_sites() {
+        (HashSet::new(), HashSet::new(), HashSet::new())
+    } else {
+        let today = hours::local_today(env, now)
+            .await
+            .map_err(|_| StaffError::Internal)?;
+        let ids = |how| async move {
+            hours::group_reach_ids(env, scope, how)
                 .await
-                .map_err(|_| StaffError::Internal)?;
-            let reach = hours::group_reach_ids(env, scope, today, today)
-                .await
-                .map_err(|_| StaffError::Internal)?;
-            (
-                people_in_groups_today(env, &scope.steering_group_ids, now).await?,
-                reach.into_iter().collect(),
-            )
+                .map(|ids| ids.into_iter().collect::<HashSet<Uuid>>())
+                .map_err(|_| StaffError::Internal)
         };
+        (
+            people_in_groups_today(env, scope, &scope.steering_group_ids, now).await?,
+            ids(hours::GroupReach::Days(today, today)).await?,
+            ids(hours::GroupReach::Whole(today)).await?,
+        )
+    };
     let names = site_names(env).await?;
     let mut rows = Vec::new();
     for p in person::list_all_people(env.pool, env.keys).await? {
         let roles = role::roles_of(env.pool, p.id).await?;
         let at = |site: Uuid| roles.iter().any(|r| r.site_id == Some(site));
         let by_site = scope.site_ids.iter().any(|s| at(*s));
-        let by_group = by_group_reach.contains(&p.id);
-        if !scope.can_view_all_sites() && !by_site && !by_group && !by_scope_group.contains(&p.id) {
+        if !scope.can_view_all_sites()
+            && !by_site
+            && !in_group_today.contains(&p.id)
+            && !by_scope_group.contains(&p.id)
+        {
             continue;
         }
         if site_filter.is_some_and(|id| !at(id)) {
@@ -1512,7 +1531,7 @@ pub async fn people(
             active: p.active,
             device_linked: passkey::count_active(env.pool, p.id).await? > 0,
             can_manage: may_manage_identity(scope, &roles),
-            can_schedule: may_manage_schedule(scope, &roles, by_group),
+            can_schedule: may_manage_schedule(scope, &roles, whole_today.contains(&p.id)),
             site_reach: scope.can_view_all_sites() || by_site,
             roles: roles
                 .iter()
@@ -1530,11 +1549,14 @@ pub async fn people(
 /// The people whose steering group today is one of `groups`, among those ever linked to one.
 async fn people_in_groups_today(
     env: &StaffEnv<'_>,
+    scope: &StaffScope,
     groups: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<HashSet<Uuid>> {
     let tz = settings::get_settings(env.pool).await?.timezone;
-    let ids = steering_group::people_ever_in(env.pool, groups).await?;
+    let ids = hours::group_members(env, scope, groups)
+        .await
+        .map_err(|_| StaffError::Internal)?;
     hours::people_in_groups_on(env, tz, &ids, groups, hours::local_date(tz, now), now)
         .await
         .map_err(|_| StaffError::Internal)
