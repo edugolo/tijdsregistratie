@@ -52,6 +52,15 @@ pub struct DayHoursDto {
     pub steering_group_code: Option<String>,
     #[serde(default)]
     pub steering_group_name: Option<String>,
+    /// The site where the day started was recorded; `None` when nothing was recorded.
+    #[serde(default)]
+    pub site_name: Option<String>,
+    /// That site is not one of the person's employee sites ("Andere vestiging").
+    #[serde(default)]
+    pub other_site: bool,
+    /// The person's default site: their first employee site.
+    #[serde(default)]
+    pub default_site_name: Option<String>,
 }
 
 /// One person's days (only days with events or corrections, plus past days with contract

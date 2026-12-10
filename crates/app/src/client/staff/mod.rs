@@ -31,6 +31,7 @@ mod person_steering;
 mod profiles;
 pub mod settings;
 pub mod signals;
+mod site_chip;
 pub mod sites;
 mod steering_groups;
 pub(crate) mod timing;

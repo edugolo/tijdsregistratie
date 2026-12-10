@@ -902,9 +902,34 @@ fn full_day_site(bucket: &Bucket) -> Option<Uuid> {
     signals::day_site(&bucket.events, &effective)
 }
 
+/// Where a day started, relative to the person's own sites.
+#[derive(Default)]
+pub(super) struct SitePlacement {
+    pub(super) site_name: Option<String>,
+    /// The site is not one of the person's employee sites.
+    pub(super) other_site: bool,
+    /// The person's first employee site.
+    pub(super) default_site_name: Option<String>,
+}
+
+/// The [`SitePlacement`] of a day started at `site` for a person with employee sites `own`.
+pub(super) fn site_placement(
+    site: Option<Uuid>,
+    own: &[Uuid],
+    sites: &HashMap<Uuid, Site>,
+) -> SitePlacement {
+    let name = |id: &Uuid| sites.get(id).map(|s| s.name.clone());
+    SitePlacement {
+        site_name: site.as_ref().and_then(name),
+        other_site: site.is_some_and(|s| !own.contains(&s)),
+        default_site_name: own.first().and_then(name),
+    }
+}
+
 /// One day as computed, before the choice what to show.
 pub(super) struct DayFacts {
     pub(super) date: NaiveDate,
+    placement: SitePlacement,
     summary: DaySummary,
     /// 0 on a day off.
     contract_minutes: u32,
@@ -945,6 +970,9 @@ pub(super) fn day_dto(day: DayFacts, labels: &HashMap<Uuid, (String, String)>) -
         flags: day.flags,
         steering_group_code: label.map(|(code, _)| code.clone()),
         steering_group_name: label.map(|(_, name)| name.clone()),
+        site_name: day.placement.site_name,
+        other_site: day.placement.other_site,
+        default_site_name: day.placement.default_site_name,
     }
 }
 
@@ -1154,6 +1182,7 @@ pub(super) async fn day_facts(
                 let steering_applies = steering_from.is_some_and(|from| date >= from);
                 days.push(DayFacts {
                     date,
+                    placement: site_placement(day_site, all_own, &sites),
                     summary: computed.summary,
                     contract_minutes: computed.contract_minutes,
                     day_off: computed.day_off,
@@ -3416,6 +3445,34 @@ mod tests {
             (p.worked_minutes, p.contract_minutes, p.deviation_minutes),
             (480, 912, -432)
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_day_started_at_another_site_names_it_and_is_marked(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        eva_monday(&pool, &k, &s).await;
+        // Tuesday: Eva (employee at A) starts at site B.
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Start,
+            at(3, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        let out = hours(&e, &s.admin, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        let days = &out.people[0].days;
+        assert_eq!(days[0].site_name.as_deref(), Some("School A"));
+        assert!(!days[0].other_site);
+        assert_eq!(days[1].site_name.as_deref(), Some("School B"));
+        assert!(days[1].other_site);
+        assert_eq!(days[1].default_site_name.as_deref(), Some("School A"));
     }
 
     #[sqlx::test(migrations = "../../migrations")]

@@ -822,6 +822,12 @@ async fn today_overview_of(
         .collect();
     let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
     let statuses = day_statuses(env, &ids, now).await?;
+    let sites: HashMap<Uuid, Site> = site::list_sites(env.pool, env.keys, false)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let own_sites = hours::employee_sites_of(env.pool, &ids).await?;
     // Every person here is in scope, so their notes may be shown.
     let flagged: Vec<Uuid> = statuses.iter().filter_map(|s| s.flagged).collect();
     let mut notes = clock_note::notes_for_events(env.pool, env.keys, &flagged).await?;
@@ -829,12 +835,17 @@ async fn today_overview_of(
     let mut attention = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (p, status) in people.iter().zip(statuses) {
         overview.signals += u32::from(is_signal(&status.today));
+        let own = own_sites.get(&p.id).map_or(&[][..], Vec::as_slice);
+        let placement = hours::site_placement(status.day_site, own, &sites);
         let row = TodayRowDto {
             id: p.id,
             name: p.display_name.clone(),
             today: status.today.clone(),
             note: status.flagged.and_then(|id| notes.remove(&id)),
             stop_deviation: status.stop,
+            site_name: placement.site_name,
+            other_site: placement.other_site,
+            default_site_name: placement.default_site_name,
         };
         match status.today {
             TodayStatusDto::Started(_) => {

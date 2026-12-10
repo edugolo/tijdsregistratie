@@ -95,7 +95,10 @@ pub fn today_bounds(tz: Tz, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>
 }
 
 struct Context {
+    /// The person's own (employee) sites: break rules, signals and the block policy.
     sites: Vec<Site>,
+    /// Every site of the organisation: a person may start at any site (zone check, site names).
+    all_sites: Vec<Site>,
     tz: Tz,
     zone: domain::ZoneConfig,
     signals: SignalSettings,
@@ -106,14 +109,16 @@ async fn context(pool: &PgPool, keys: &DataKeys, person_id: Uuid) -> Result<Cont
     if ids.is_empty() {
         return Err(ClockError::NoSites);
     }
-    let sites = site::list_sites(pool, keys, false)
-        .await?
-        .into_iter()
+    let all_sites = site::list_sites(pool, keys, false).await?;
+    let sites = all_sites
+        .iter()
         .filter(|s| ids.contains(&s.id))
+        .cloned()
         .collect();
     let org = settings::get_settings(pool).await?;
     Ok(Context {
         sites,
+        all_sites,
         tz: org.timezone,
         zone: org.zone,
         signals: org.signals,
@@ -193,10 +198,30 @@ async fn stop_deviation_at(
     ))
 }
 
+/// Classifies a fix against every active site. A fix that is in the zone of no site is classified
+/// against the person's own sites instead, so a flagged event still names the nearest own site.
+fn classify_at(fix: Option<&Fix>, ctx: &Context) -> domain::ZoneResult {
+    let zones_of = |sites: &[Site]| -> Vec<_> {
+        sites
+            .iter()
+            .filter(|s| s.active)
+            .filter_map(site::to_zone)
+            .collect()
+    };
+    let anywhere = classify(fix, &zones_of(&ctx.all_sites), &ctx.zone);
+    if anywhere.status == ZoneStatus::InZone {
+        anywhere
+    } else {
+        classify(fix, &zones_of(&ctx.sites), &ctx.zone)
+    }
+}
+
 /// Handles a start/stop tap of `person_id` at server time `now`.
 ///
-/// Zone policy: if ANY of the person's active sites with coordinates has the `block` policy, a start is only accepted when
-/// the status is in-zone (the safest choice for people who work at several sites). Stopping is
+/// Zone policy: a person may start at any site of the organisation, so the zone check looks at
+/// all active sites. If ANY of the person's own active sites with coordinates has the `block`
+/// policy, a start is only accepted when the status is in-zone, at any site (the safest choice for
+/// people who work at several sites). Stopping is
 /// never blocked, so nobody is stuck in an open day. The read of the last event and the insert run
 /// in one transaction under a per-person advisory lock, so concurrent taps cannot both be accepted.
 pub async fn clock_for(
@@ -224,7 +249,7 @@ pub async fn clock_for(
             kind: last.map_or(EventKind::Stop, |e| e.kind),
             at: last.map_or(now, |e| e.server_ts),
             zone_status: last.map_or(ZoneStatus::NoLocation, |e| e.zone_status),
-            site_name: name_of(&ctx.sites, last.and_then(|e| e.site_id)),
+            site_name: name_of(&ctx.all_sites, last.and_then(|e| e.site_id)),
             accepted: false,
             event_id: None,
             code: Some(CODE_DAY_CLOSED.to_string()),
@@ -238,7 +263,7 @@ pub async fn clock_for(
             kind: last.map_or(EventKind::Stop, |e| e.kind),
             at: last.map_or(now, |e| e.server_ts),
             zone_status: last.map_or(ZoneStatus::NoLocation, |e| e.zone_status),
-            site_name: name_of(&ctx.sites, last.and_then(|e| e.site_id)),
+            site_name: name_of(&ctx.all_sites, last.and_then(|e| e.site_id)),
             accepted: false,
             event_id: None,
             stop_deviation: None,
@@ -261,14 +286,8 @@ pub async fn clock_for(
             accuracy_m: f.accuracy_m,
         })
         .filter(|f| f.point.is_valid());
-    let zones: Vec<_> = ctx
-        .sites
-        .iter()
-        .filter(|s| s.active)
-        .filter_map(site::to_zone)
-        .collect();
-    let result = classify(fix.as_ref(), &zones, &ctx.zone);
-    let nearest = ctx.sites.iter().find(|s| Some(s.id) == result.site_id);
+    let result = classify_at(fix.as_ref(), &ctx);
+    let nearest = ctx.all_sites.iter().find(|s| Some(s.id) == result.site_id);
 
     // A refused start must not leave a trace (the transaction is dropped without commit).
     if kind == EventKind::Start
@@ -416,7 +435,7 @@ pub async fn today_for(
         break_rule_minutes: rule.minutes,
         break_after_minutes: rule.applies_after_minutes,
         open: summary.open,
-        site_name: name_of(&ctx.sites, site_id),
+        site_name: name_of(&ctx.all_sites, site_id),
         stale_open_since,
     })
 }
@@ -738,6 +757,73 @@ mod tests {
         let r = tap(&pool, &k, p, EventKind::Start, here(), T0()).await;
         assert!(r.accepted);
         assert_eq!(r.zone_status, ZoneStatus::InZone);
+    }
+
+    /// A site of the organisation the person does not work at, north of the person's own site.
+    async fn seed_other_site(pool: &PgPool, k: &DataKeys, policy: ZonePolicy) -> Uuid {
+        let mut other = input(policy);
+        other.name = "School Zuid".to_string();
+        other.lat = Some(52.0);
+        site::create_site(pool, k, &other).await.unwrap().id
+    }
+
+    fn at_other_site() -> Option<FixDto> {
+        Some(FixDto {
+            lat: 52.0,
+            lng: 4.0,
+            accuracy_m: 10.0,
+        })
+    }
+
+    async fn recorded_site(pool: &PgPool) -> Option<Uuid> {
+        sqlx::query_scalar("SELECT site_id FROM time_event")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_start_at_another_site_is_in_zone_and_records_that_site(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        let other = seed_other_site(&pool, &k, ZonePolicy::Flag).await;
+        let r = tap(&pool, &k, p, EventKind::Start, at_other_site(), T0()).await;
+        assert!(r.accepted);
+        assert_eq!(r.zone_status, ZoneStatus::InZone);
+        assert_eq!(r.site_name.as_deref(), Some("School Zuid"));
+        assert_eq!(recorded_site(&pool).await, Some(other));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn block_policy_accepts_a_start_in_the_zone_of_another_site(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Block).await;
+        let other = seed_other_site(&pool, &k, ZonePolicy::Flag).await;
+        let r = tap(&pool, &k, p, EventKind::Start, at_other_site(), T0()).await;
+        assert!(r.accepted);
+        assert_eq!(r.zone_status, ZoneStatus::InZone);
+        assert_eq!(recorded_site(&pool).await, Some(other));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn block_policy_still_refuses_a_start_outside_every_site(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Block).await;
+        seed_other_site(&pool, &k, ZonePolicy::Flag).await;
+        let r = tap(&pool, &k, p, EventKind::Start, far(), T0()).await;
+        assert!(!r.accepted);
+        assert_eq!(r.code.as_deref(), Some("clock-blocked"));
+        assert_eq!(event_count(&pool).await, 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_block_site_of_someone_else_blocks_nobody_else(pool: PgPool) {
+        let k = keys();
+        let p = seed(&pool, &k, ZonePolicy::Flag).await;
+        seed_other_site(&pool, &k, ZonePolicy::Block).await;
+        let r = tap(&pool, &k, p, EventKind::Start, far(), T0()).await;
+        assert!(r.accepted);
+        assert_eq!(r.zone_status, ZoneStatus::OutOfZone);
     }
 
     /// Six simultaneous taps of the same kind; returns how many were accepted.
