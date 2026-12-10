@@ -453,8 +453,6 @@ struct SignalDay<'a> {
     person_sites: &'a [Uuid],
     overrides: &'a HashMap<Uuid, SignalOverrides>,
     organisation: &'a SignalSettings,
-    /// Local date the person was created; no start signal before it.
-    enrolled_on: Option<NaiveDate>,
     /// What the contract says for this weekday; a day off turns it into 0 (see [`DaysOff`]).
     contract_minutes: u32,
     days_off: &'a DaysOff,
@@ -498,11 +496,9 @@ fn compute_day(
         contract_minutes,
         settings.difference_margin_minutes,
     );
-    // Nobody can have a missing registration from before they existed as a person.
-    let existed = signal.enrolled_on.is_none_or(|d| signal.date >= d);
     let signal = missing_signal(
         &plain,
-        if existed { contract_minutes } else { 0 },
+        contract_minutes,
         now,
         signal.local_time,
         &settings,
@@ -1077,11 +1073,17 @@ pub(super) async fn day_facts(
         };
         let only_allowed = own_sites.len() == all_own.len();
         let schedule = schedules.get(id).copied();
+        let enrolled_on = created.get(id).map(|t| t.with_timezone(&tz).date_naive());
         let links: &[SteeringLink] = steering_links.get(id).map_or(&[][..], Vec::as_slice);
         let mut days = Vec::new();
         let mut date = from;
         while date <= to {
-            let scheduled = schedule.map_or(0, |s| contract_minutes_on(&s, date));
+            // Nobody has a contract day, nor a missing registration, from before they existed as
+            // a person.
+            let existed = enrolled_on.is_none_or(|d| date >= d);
+            let scheduled = schedule
+                .filter(|_| existed)
+                .map_or(0, |s| contract_minutes_on(&s, date));
             let full = buckets.remove(&(*id, date));
             // The day's site and group come from everything recorded that day, before a
             // restriction hides part of it: the group of a day never depends on who asks.
@@ -1132,7 +1134,6 @@ pub(super) async fn day_facts(
                         person_sites: &own_sites,
                         overrides: &overrides,
                         organisation: &org_signals,
-                        enrolled_on: created.get(id).map(|t| t.with_timezone(&tz).date_naive()),
                         contract_minutes: scheduled,
                         days_off: &days_off,
                         local_time,
@@ -3049,7 +3050,6 @@ mod tests {
             person_sites: &no_sites,
             overrides: &overrides,
             organisation: &settings,
-            enrolled_on: None,
             contract_minutes: 0,
             days_off: &no_off,
             local_time: hms(12, 0),
@@ -5675,6 +5675,30 @@ mod tests {
         assert_eq!(row_of(&out.over, s.emp_a), Some((480, 456, 24)));
         assert_eq!(row_of(&out.under, s.emp_b), Some((455, 912, -457)));
         assert!(row_of(&out.under, s.emp_a).is_none() && row_of(&out.over, s.emp_b).is_none());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn contract_days_before_the_person_was_created_do_not_count(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        // Created now (after the fixed test dates), Monday to Friday contract.
+        let newcomer = mk_person(&pool, &k, "Nina Newcomer", Role::Employee, Some(s.site_a)).await;
+        set_contract(
+            &e,
+            &s.hr,
+            newcomer,
+            [456, 456, 456, 456, 456, 0, 0],
+            [None; 7],
+        )
+        .await
+        .unwrap();
+        let overview = hours(&e, &s.admin, d(2), d(8), None, None, now())
+            .await
+            .unwrap();
+        assert!(overview.people.iter().all(|p| p.person_id != newcomer));
+        let out = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        assert!(row_of(&out.under, newcomer).is_none() && row_of(&out.over, newcomer).is_none());
     }
 
     #[sqlx::test(migrations = "../../migrations")]
