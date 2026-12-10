@@ -376,36 +376,81 @@ pub(super) fn require_reauth(reauth: Reauth) -> Result<()> {
         .ok_or(StaffError::ReauthRequired)
 }
 
-/// Person scope, see [`may_manage_identity`]. Unknown people are `NotFound` for admins and HR (who see
-/// everyone) and look the same as out-of-scope ones for managers.
-async fn check_person(env: &StaffEnv<'_>, scope: &StaffScope, person_id: Uuid) -> Result<()> {
+/// What a person check asks for: an identity action or the contract schedule.
+#[derive(Clone, Copy)]
+pub(super) enum Right {
+    Identity,
+    Schedule,
+}
+
+/// The person check, also again inside a mutation's transaction after its lock, on freshly read
+/// roles: an early [`check_person`] may be stale by then. Returns the roles the person has when
+/// the scope has `right` on them (see [`may_manage_identity`] and
+/// [`may_manage_schedule`]). Unknown people are `NotFound` for admins and HR (who see everyone)
+/// and look the same as out-of-scope ones for managers. For the schedule a manager's groups are
+/// read again, so a mutation passes its transaction: the scope may be stale.
+pub(super) async fn roles_for_change(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    right: Right,
+) -> Result<Vec<role::RoleAssignment>> {
     if scope.can_view_all_sites() {
-        person::get_person(env.pool, env.keys, person_id)
+        person::get_person(&mut *conn, env.keys, person_id)
             .await?
             .ok_or(StaffError::NotFound)?;
     }
-    let roles = role::roles_of(env.pool, person_id).await?;
-    may_manage_identity(scope, &roles)
-        .then_some(())
-        .ok_or(StaffError::Forbidden)
+    let roles = role::roles_of(&mut *conn, person_id).await?;
+    let allowed = match right {
+        Right::Identity => may_manage_identity(scope, &roles),
+        Right::Schedule => {
+            let scope = current_groups(&mut *conn, scope).await?;
+            let by_group = reached_by_group(env, &mut *conn, &scope, person_id, &roles).await?;
+            may_manage_schedule(&scope, &roles, by_group)
+        }
+    };
+    allowed.then_some(roles).ok_or(StaffError::Forbidden)
 }
 
-/// Person scope for the contract schedule, see [`may_manage_schedule`].
+/// The scope with the steering groups its manager has now, not those of the request's start.
+pub(super) async fn current_groups(
+    conn: &mut PgConnection,
+    scope: &StaffScope,
+) -> Result<StaffScope> {
+    let mut fresh = scope.clone();
+    if scope.kind == ScopeKind::Manager {
+        fresh.steering_group_ids = steering_group::managed_by(&mut *conn, scope.person_id).await?;
+    }
+    Ok(fresh)
+}
+
+/// Person scope for identity actions, see [`roles_for_change`].
+async fn check_person(env: &StaffEnv<'_>, scope: &StaffScope, person_id: Uuid) -> Result<()> {
+    let mut conn = env
+        .pool
+        .acquire()
+        .await
+        .map_err(store::repo::RepoError::from)?;
+    roles_for_change(env, scope, &mut conn, person_id, Right::Identity)
+        .await
+        .map(|_| ())
+}
+
+/// Person scope for the contract schedule, see [`roles_for_change`].
 pub(super) async fn check_person_schedule(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
 ) -> Result<()> {
-    if scope.can_view_all_sites() {
-        person::get_person(env.pool, env.keys, person_id)
-            .await?
-            .ok_or(StaffError::NotFound)?;
-    }
-    let roles = role::roles_of(env.pool, person_id).await?;
-    let by_group = reached_by_group(env, env.pool, scope, person_id, &roles).await?;
-    may_manage_schedule(scope, &roles, by_group)
-        .then_some(())
-        .ok_or(StaffError::Forbidden)
+    let mut conn = env
+        .pool
+        .acquire()
+        .await
+        .map_err(store::repo::RepoError::from)?;
+    roles_for_change(env, scope, &mut conn, person_id, Right::Schedule)
+        .await
+        .map(|_| ())
 }
 
 /// [`check_person`], except that staff may always look at and manage their own devices.
@@ -418,56 +463,6 @@ async fn check_person_or_self(
         return Ok(());
     }
     check_person(env, scope, person_id).await
-}
-
-/// The person check again, inside the mutation's transaction and after its lock, on freshly read
-/// roles: the early [`check_person`] may be stale by then. Returns those roles; the writes must
-/// be based on them.
-pub(super) async fn roles_for_change(
-    env: &StaffEnv<'_>,
-    scope: &StaffScope,
-    conn: &mut PgConnection,
-    person_id: Uuid,
-) -> Result<Vec<role::RoleAssignment>> {
-    if scope.can_view_all_sites() {
-        person::get_person(&mut *conn, env.keys, person_id)
-            .await?
-            .ok_or(StaffError::NotFound)?;
-    }
-    let roles = role::roles_of(&mut *conn, person_id).await?;
-    may_manage_identity(scope, &roles)
-        .then_some(roles)
-        .ok_or(StaffError::Forbidden)
-}
-
-/// [`roles_for_change`] for the contract schedule (see [`may_manage_schedule`]).
-pub(super) async fn roles_for_schedule_change(
-    env: &StaffEnv<'_>,
-    scope: &StaffScope,
-    conn: &mut PgConnection,
-    person_id: Uuid,
-) -> Result<Vec<role::RoleAssignment>> {
-    if scope.can_view_all_sites() {
-        person::get_person(&mut *conn, env.keys, person_id)
-            .await?
-            .ok_or(StaffError::NotFound)?;
-    }
-    // A manager's groups are read again here, after the lock: the scope may be stale.
-    let fresh;
-    let scope = if scope.kind == ScopeKind::Manager {
-        fresh = StaffScope {
-            steering_group_ids: steering_group::managed_by(&mut *conn, scope.person_id).await?,
-            ..scope.clone()
-        };
-        &fresh
-    } else {
-        scope
-    };
-    let roles = role::roles_of(&mut *conn, person_id).await?;
-    let by_group = reached_by_group(env, &mut *conn, scope, person_id, &roles).await?;
-    may_manage_schedule(scope, &roles, by_group)
-        .then_some(roles)
-        .ok_or(StaffError::Forbidden)
 }
 
 /// An existing, active site, read inside the transaction with a share lock so it cannot be
@@ -864,6 +859,33 @@ async fn sites_in_scope(
     })
 }
 
+/// The active people a "Vandaag" request covers: the employees of the sites in scope and, for a
+/// manager without a site filter, the people wholly in their steering groups today (R1g). The
+/// overview and the badge both count these.
+async fn today_ids(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    site_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+    let site_ids = sites_in_scope(env, scope, site_id).await?;
+    let mut ids = person::ids_for_sites(env.pool, &site_ids).await?;
+    if site_id.is_none() && !scope.can_view_all_sites() {
+        let today = hours::local_today(env, now)
+            .await
+            .map_err(|_| StaffError::Internal)?;
+        let by_group = hours::group_reach_ids(env, scope, hours::GroupReach::Whole(today))
+            .await
+            .map_err(|_| StaffError::Internal)?;
+        for id in person::active_ids_among(env.pool, &by_group).await? {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// The "Vandaag" overview for one site, or for all sites in scope when `site_id` is `None`.
 /// Counts cover active employees: working (started in the zone), not started, started outside
 /// the zone, and not stopped (a start that is still open). People who already stopped are in
@@ -875,18 +897,8 @@ pub async fn today_overview(
     site_id: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
-    let site_ids = sites_in_scope(env, scope, site_id).await?;
-    let by_group = if site_id.is_none() && !scope.can_view_all_sites() {
-        let today = hours::local_today(env, now)
-            .await
-            .map_err(|_| StaffError::Internal)?;
-        hours::group_reach_ids(env, scope, hours::GroupReach::Whole(today))
-            .await
-            .map_err(|_| StaffError::Internal)?
-    } else {
-        Vec::new()
-    };
-    today_overview_of(env, &site_ids, &by_group, now).await
+    let ids = today_ids(env, scope, site_id, now).await?;
+    today_overview_of(env, &ids, now).await
 }
 
 /// [`today_overview`] for the sites of a group, limited to the caller's scope (see
@@ -898,26 +910,18 @@ pub async fn today_overview_group(
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
     let site_ids = site_groups::sites_in_scope(env, scope, group_id).await?;
-    today_overview_of(env, &site_ids, &[], now).await
+    let ids = person::ids_for_sites(env.pool, &site_ids).await?;
+    today_overview_of(env, &ids, now).await
 }
 
-/// The overview of `site_ids` and of the people `by_group` (R1g), which the caller has already
-/// checked against the scope.
+/// The overview of the active people `ids`, which the caller has already checked against the
+/// scope.
 async fn today_overview_of(
     env: &StaffEnv<'_>,
-    site_ids: &[Uuid],
-    by_group: &[Uuid],
+    ids: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
-    let mut people = person::list_people_for_sites(env.pool, env.keys, site_ids).await?;
-    let extra: Vec<Uuid> = by_group
-        .iter()
-        .copied()
-        .filter(|id| !people.iter().any(|p| p.id == *id))
-        .collect();
-    people.extend(person::list_people_by_ids(env.pool, env.keys, &extra).await?);
-    people.sort_by_cached_key(|p| (p.display_name.to_lowercase(), p.id));
-    let people: Vec<person::Person> = people.into_iter().filter(|p| p.active).collect();
+    let people = person::list_people_by_ids(env.pool, env.keys, ids).await?;
     let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
     let statuses = day_statuses(env, &ids, now).await?;
     // Every person here is in scope, so their notes may be shown.
@@ -971,8 +975,7 @@ pub async fn today_signal_count(
     scope: &StaffScope,
     now: DateTime<Utc>,
 ) -> Result<u32> {
-    let site_ids = sites_in_scope(env, scope, None).await?;
-    let ids = person::ids_for_sites(env.pool, &site_ids).await?;
+    let ids = today_ids(env, scope, None, now).await?;
     let count = day_statuses(env, &ids, now)
         .await?
         .iter()
@@ -1087,7 +1090,7 @@ pub async fn delete_person(
     }
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    roles_for_change(env, scope, &mut tx, person_id).await?;
+    roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     keep_one_working_admin(&mut tx, person_id).await?;
     match person::delete_without_history(&mut tx, person_id).await? {
         person::DeleteOutcome::Deleted => {}
@@ -1108,7 +1111,7 @@ pub async fn revoke_devices(
     require_reauth(reauth)?;
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    roles_for_change(env, scope, &mut tx, person_id).await?;
+    roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     keep_one_working_admin(&mut tx, person_id).await?;
     audit(
         &mut *tx,
@@ -1252,7 +1255,7 @@ async fn revoke_device_gap(
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
     if person_id != scope.person_id {
-        roles_for_change(env, scope, &mut tx, person_id).await?;
+        roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     }
     if passkey::count_active_except(&mut *tx, person_id, passkey_id).await? == 0 {
         keep_one_working_admin(&mut tx, person_id).await?;
@@ -1596,7 +1599,7 @@ async fn set_person_role_gap(
     gap.await;
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let current = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let current = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     let mut sites: Vec<Uuid> = current.iter().filter_map(|r| r.site_id).collect();
     sites.sort();
     sites.dedup();
@@ -1704,7 +1707,7 @@ pub async fn set_managed_steering_groups(
     }
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let roles = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let roles = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     if !roles.iter().any(|r| r.role == Role::Manager) {
         return Err(StaffError::Invalid("role"));
     }
@@ -1775,7 +1778,7 @@ async fn set_person_sites_gap(
     gap.await;
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let current = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let current = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     let holds = |site: Uuid| {
         current
             .iter()

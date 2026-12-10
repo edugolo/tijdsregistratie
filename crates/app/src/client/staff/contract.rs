@@ -128,8 +128,9 @@ impl TypeChoice {
     }
 }
 
-/// `can_schedule` alone (a manager on someone of their steering groups) enables the weekdays and
-/// breaks, not the type and the payroll number. `can_manage` is false for HR on a person they may not change: the whole block is shown, but
+/// `can_schedule` alone (a manager on someone of their steering groups) shows and enables the
+/// weekdays and breaks only; the contract type and the payroll number need `can_manage`.
+/// `can_manage` is false for HR on a person they may not change: the whole block is shown, but
 /// off (the server refuses the change anyway). The minutes and the payroll number do not
 /// depend on the list of types: when that list fails to load, only the select shows the error.
 #[component]
@@ -203,64 +204,66 @@ fn ContractForm(
     let total = parse_week(&texts.read()).map(|w| w.iter().sum::<u32>());
     rsx! {
         ErrorNotice { message }
-        div { class: "st-form",
-            match (types.as_deref(), types_failed) {
-                (Some(_), _) => rsx! {
-                    Field {
-                        control_id: "contract-type",
-                        label: fl!(LANGUAGE_LOADER, "contract-type-label"),
-                        select {
-                            id: "contract-type",
-                            class: "st-input",
-                            disabled: !can_manage || busy(),
-                            onchange: move |e| {
-                                // Chosen and saved at once, like the role and the schools above.
-                                let picked = Uuid::parse_str(&e.value()).ok();
-                                saved.set(None);
-                                if !choice.write().pick(picked) {
-                                    return;
-                                }
-                                busy.set(true);
-                                spawn(async move {
-                                    match set_person_contract_type(person_id, picked).await {
-                                        Ok(()) => {
-                                            choice.write().saved_ok();
-                                            saved.set(Some("type"));
-                                        }
-                                        Err(e) => {
-                                            choice.write().refused();
-                                            report_error(&e, message);
-                                        }
+        if can_manage {
+            div { class: "st-form",
+                match (types.as_deref(), types_failed) {
+                    (Some(_), _) => rsx! {
+                        Field {
+                            control_id: "contract-type",
+                            label: fl!(LANGUAGE_LOADER, "contract-type-label"),
+                            select {
+                                id: "contract-type",
+                                class: "st-input",
+                                disabled: !can_manage || busy(),
+                                onchange: move |e| {
+                                    // Chosen and saved at once, like the role and the schools above.
+                                    let picked = Uuid::parse_str(&e.value()).ok();
+                                    saved.set(None);
+                                    if !choice.write().pick(picked) {
+                                        return;
                                     }
-                                    busy.set(false);
-                                });
-                            },
-                            option {
-                                value: "",
-                                selected: choice.read().shown.is_none(),
-                                {fl!(LANGUAGE_LOADER, "contract-type-none")}
-                            }
-                            for t in options.iter() {
+                                    busy.set(true);
+                                    spawn(async move {
+                                        match set_person_contract_type(person_id, picked).await {
+                                            Ok(()) => {
+                                                choice.write().saved_ok();
+                                                saved.set(Some("type"));
+                                            }
+                                            Err(e) => {
+                                                choice.write().refused();
+                                                report_error(&e, message);
+                                            }
+                                        }
+                                        busy.set(false);
+                                    });
+                                },
                                 option {
-                                    key: "{t.id}",
-                                    value: "{t.id}",
-                                    selected: choice.read().shown == Some(t.id),
-                                    {option_label(t)}
+                                    value: "",
+                                    selected: choice.read().shown.is_none(),
+                                    {fl!(LANGUAGE_LOADER, "contract-type-none")}
+                                }
+                                for t in options.iter() {
+                                    option {
+                                        key: "{t.id}",
+                                        value: "{t.id}",
+                                        selected: choice.read().shown == Some(t.id),
+                                        {option_label(t)}
+                                    }
                                 }
                             }
                         }
-                    }
-                },
-                (_, true) => rsx! {
-                    p { class: "st-error", role: "alert",
-                        Icon { kind: IconKind::Alert, size: 14 }
-                        {fl!(LANGUAGE_LOADER, "contract-type-err-load")}
-                    }
-                },
-                _ => rsx! { Skeleton { rows: 1 } },
-            }
-            if saved() == Some("type") {
-                span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
+                    },
+                    (_, true) => rsx! {
+                        p { class: "st-error", role: "alert",
+                            Icon { kind: IconKind::Alert, size: 14 }
+                            {fl!(LANGUAGE_LOADER, "contract-type-err-load")}
+                        }
+                    },
+                    _ => rsx! { Skeleton { rows: 1 } },
+                }
+                if saved() == Some("type") {
+                    span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
+                }
             }
         }
         form {
@@ -365,70 +368,72 @@ fn ContractForm(
                 }
             }
         }
-        form {
-            class: "st-form",
-            novalidate: true,
-            onsubmit: move |e| {
-                e.prevent_default();
-                saved.set(None);
-                let Ok(number) = check_payroll_number(&payroll.read()) else {
-                    payroll_problem.set(Some(fl!(LANGUAGE_LOADER, "contract-err-payroll")));
-                    return;
-                };
-                payroll_problem.set(None);
-                let typed = payroll.read().clone();
-                spawn(async move {
-                    let mut payroll_problem = payroll_problem;
-                    match set_payroll_number(person_id, number).await {
-                        Ok(()) => {
-                            saved_payroll.set(typed);
-                            saved.set(Some("payroll"));
+        if can_manage {
+            form {
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    saved.set(None);
+                    let Ok(number) = check_payroll_number(&payroll.read()) else {
+                        payroll_problem.set(Some(fl!(LANGUAGE_LOADER, "contract-err-payroll")));
+                        return;
+                    };
+                    payroll_problem.set(None);
+                    let typed = payroll.read().clone();
+                    spawn(async move {
+                        let mut payroll_problem = payroll_problem;
+                        match set_payroll_number(person_id, number).await {
+                            Ok(()) => {
+                                saved_payroll.set(typed);
+                                saved.set(Some("payroll"));
+                            }
+                            Err(e) if error_code(&e) == Some(409) => {
+                                payroll_problem.set(Some(fl!(LANGUAGE_LOADER, "contract-err-taken")));
+                            }
+                            Err(e) => report_error(&e, message),
                         }
-                        Err(e) if error_code(&e) == Some(409) => {
-                            payroll_problem.set(Some(fl!(LANGUAGE_LOADER, "contract-err-taken")));
+                    });
+                },
+                Field {
+                    control_id: "payroll-number",
+                    label: fl!(LANGUAGE_LOADER, "contract-payroll"),
+                    error: payroll_problem(),
+                    div { class: "st-inline st-reveal",
+                        input {
+                            id: "payroll-number",
+                            class: "st-input",
+                            r#type: if revealed() { "text" } else { "password" },
+                            autocomplete: "off",
+                            spellcheck: "false",
+                            disabled: !can_manage,
+                            aria_invalid: payroll_problem().is_some(),
+                            aria_describedby: payroll_problem().is_some().then(|| error_id("payroll-number")),
+                            value: "{payroll}",
+                            oninput: move |e| payroll.set(e.value()),
                         }
-                        Err(e) => report_error(&e, message),
-                    }
-                });
-            },
-            Field {
-                control_id: "payroll-number",
-                label: fl!(LANGUAGE_LOADER, "contract-payroll"),
-                error: payroll_problem(),
-                div { class: "st-inline st-reveal",
-                    input {
-                        id: "payroll-number",
-                        class: "st-input",
-                        r#type: if revealed() { "text" } else { "password" },
-                        autocomplete: "off",
-                        spellcheck: "false",
-                        disabled: !can_manage,
-                        aria_invalid: payroll_problem().is_some(),
-                        aria_describedby: payroll_problem().is_some().then(|| error_id("payroll-number")),
-                        value: "{payroll}",
-                        oninput: move |e| payroll.set(e.value()),
-                    }
-                    button {
-                        class: "st-icon-btn",
-                        r#type: "button",
-                        aria_pressed: "{revealed}",
-                        aria_label: if revealed() {
-                            fl!(LANGUAGE_LOADER, "contract-hide")
-                        } else {
-                            fl!(LANGUAGE_LOADER, "contract-show")
-                        },
-                        onclick: move |_| revealed.set(!revealed()),
-                        Icon {
-                            kind: if revealed() { IconKind::EyeOff } else { IconKind::Eye },
-                            size: 20,
+                        button {
+                            class: "st-icon-btn",
+                            r#type: "button",
+                            aria_pressed: "{revealed}",
+                            aria_label: if revealed() {
+                                fl!(LANGUAGE_LOADER, "contract-hide")
+                            } else {
+                                fl!(LANGUAGE_LOADER, "contract-show")
+                            },
+                            onclick: move |_| revealed.set(!revealed()),
+                            Icon {
+                                kind: if revealed() { IconKind::EyeOff } else { IconKind::Eye },
+                                size: 20,
+                            }
                         }
                     }
                 }
-            }
-            div { class: "st-inline",
-                button { class: "st-btn st-btn-tonal", r#type: "submit", disabled: !can_manage, {fl!(LANGUAGE_LOADER, "contract-payroll-save")} }
-                if saved() == Some("payroll") {
-                    span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
+                div { class: "st-inline",
+                    button { class: "st-btn st-btn-tonal", r#type: "submit", disabled: !can_manage, {fl!(LANGUAGE_LOADER, "contract-payroll-save")} }
+                    if saved() == Some("payroll") {
+                        span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
+                    }
                 }
             }
         }
