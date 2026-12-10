@@ -117,6 +117,43 @@ pub fn has_link_in_force(
     }
 }
 
+/// Whether the person's group is one of `groups` on any day of `from..=to`, for the default or
+/// for work at any of `sites` (the person's employee sites). The group only changes on the start
+/// date of a link, so those days (and `from`) are the only ones to look at.
+pub fn in_groups_during(
+    links: &[SteeringLink],
+    groups: &[Uuid],
+    sites: &[Uuid],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> bool {
+    let changes = links
+        .iter()
+        .map(|l| l.valid_from)
+        .filter(|date| *date > from && *date <= to);
+    std::iter::once(from).chain(changes).any(|date| {
+        std::iter::once(None)
+            .chain(sites.iter().copied().map(Some))
+            .any(|site| {
+                steering_group_on(links, date, site).is_some_and(|group| groups.contains(&group))
+            })
+    })
+}
+
+/// Whether the person is wholly in `groups` on `date`: the default group and the group at every one
+/// of `sites` (the person's employee sites, falling back to the default) are among them. A person
+/// with a link of another group at one site is not wholly in the groups.
+pub fn wholly_in_groups_on(
+    links: &[SteeringLink],
+    groups: &[Uuid],
+    sites: &[Uuid],
+    date: NaiveDate,
+) -> bool {
+    let in_groups =
+        |site| steering_group_on(links, date, site).is_some_and(|g| groups.contains(&g));
+    in_groups(None) && sites.iter().all(|site| in_groups(Some(*site)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +340,41 @@ mod tests {
         // A day without a site counts the rows of the person's sites.
         assert!(has_link_in_force(&other, d(10), None, &sites));
         assert!(!has_link_in_force(&other, d(10), None, &[id(1)]));
+    }
+
+    #[test]
+    fn a_group_counts_when_it_is_in_force_on_any_day_of_the_period() {
+        let groups = [id(100)];
+        let links = [link(None, Some(100), 5), link(None, Some(101), 10)];
+        assert!(in_groups_during(&links, &groups, &[], d(5), d(5)));
+        assert!(in_groups_during(&links, &groups, &[], d(1), d(9)));
+        // The period starts before the first link or after the group was left.
+        assert!(!in_groups_during(&links, &groups, &[], d(1), d(4)));
+        assert!(!in_groups_during(&links, &groups, &[], d(10), d(20)));
+        // A period that straddles the change counts through its earlier days.
+        assert!(in_groups_during(&links, &groups, &[], d(9), d(12)));
+    }
+
+    #[test]
+    fn a_site_link_counts_for_the_sites_of_the_person_only() {
+        let groups = [id(100)];
+        let links = [link(Some(1), Some(100), 5)];
+        assert!(in_groups_during(&links, &groups, &[id(1)], d(5), d(6)));
+        assert!(!in_groups_during(&links, &groups, &[id(2)], d(5), d(6)));
+        assert!(!in_groups_during(&links, &groups, &[], d(5), d(6)));
+        assert!(!in_groups_during(&[], &groups, &[id(1)], d(5), d(6)));
+    }
+
+    #[test]
+    fn wholly_in_groups_needs_the_default_and_every_site() {
+        let groups = [id(100)];
+        let links = [link(None, Some(100), 5), link(Some(2), Some(101), 5)];
+        assert!(wholly_in_groups_on(&links, &groups, &[id(1)], d(5)));
+        assert!(!wholly_in_groups_on(&links, &groups, &[id(1), id(2)], d(5)));
+        assert!(!wholly_in_groups_on(&links, &groups, &[id(1)], d(4)));
+        // Only a site link: the default is not in the groups.
+        let site_only = [link(Some(1), Some(100), 5)];
+        assert!(!wholly_in_groups_on(&site_only, &groups, &[id(1)], d(5)));
+        assert!(wholly_in_groups_on(&links, &groups, &[], d(5)));
     }
 }

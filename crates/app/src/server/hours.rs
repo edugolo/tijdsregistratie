@@ -17,13 +17,13 @@ use domain::{
     day_steering_group, free_text, has_link_in_force, margined_deviation, missing_signal,
     personal_break_on, single_line_allowed, summarize_day,
 };
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use store::repo::clock_note;
 use store::repo::contract::{self, Breaks, Schedule};
 use store::repo::contract_type::{self, ContractType};
 use store::repo::correction::{self, CorrectionRow, NewCorrection, Target};
 use store::repo::export_batch::{self, BatchSummary};
-use store::repo::role::{self, Role, StaffScope};
+use store::repo::role::{self, Role, ScopeKind, StaffScope};
 use store::repo::site::{self, Site};
 use store::repo::steering_group;
 use store::repo::time_event::{self, EventRow};
@@ -209,6 +209,105 @@ async fn check_person(
         .ok_or(HoursError::Forbidden)
 }
 
+/// Today's date in the organisation's time zone.
+pub(super) async fn local_today(env: &StaffEnv<'_>, now: DateTime<Utc>) -> Result<NaiveDate> {
+    Ok(local_date(
+        settings::get_settings(env.pool).await?.timezone,
+        now,
+    ))
+}
+
+/// R1g for one person: whether the person is wholly in the manager's steering groups on `date`
+/// (see [`role::scope_wholly_in_groups`]), which gives the whole person (schedule, whole days)
+/// rather than days. `roles` are the person's roles. Reads nothing for a scope without groups.
+pub(super) async fn wholly_in_groups<'e>(
+    db: impl PgExecutor<'e>,
+    scope: &StaffScope,
+    person_id: Uuid,
+    roles: &[role::RoleAssignment],
+    date: NaiveDate,
+) -> Result<bool> {
+    if scope.steering_group_ids.is_empty() {
+        return Ok(false);
+    }
+    let links = steering_group::links_of(db, &[person_id]).await?;
+    let links = links.get(&person_id).map_or(&[][..], Vec::as_slice);
+    Ok(role::scope_wholly_in_groups(
+        scope, person_id, roles, links, date,
+    ))
+}
+
+/// The people ever linked to one of `groups` whom the scope may reach through a group: for a
+/// manager only employees other than themselves (see [`role::group_reach_candidate`]); admin and
+/// HR see everyone.
+pub(super) async fn group_members(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    groups: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let mut ids = steering_group::people_ever_in(env.pool, groups).await?;
+    if !scope.can_view_all_sites() {
+        let roles = role::roles_of_many(env.pool, &ids).await?;
+        ids.retain(|id| {
+            role::group_reach_candidate(scope, *id, roles.get(id).map_or(&[][..], Vec::as_slice))
+        });
+    }
+    Ok(ids)
+}
+
+/// Adds the people `ids` that are not in `people` yet and sorts by name. Returns the ids that were
+/// added.
+pub(super) async fn add_people(
+    env: &StaffEnv<'_>,
+    people: &mut Vec<person::Person>,
+    mut ids: Vec<Uuid>,
+) -> Result<Vec<Uuid>> {
+    ids.retain(|id| !people.iter().any(|p| p.id == *id));
+    people.extend(person::list_people_by_ids(env.pool, env.keys, &ids).await?);
+    people.sort_by_cached_key(|p| (p.display_name.to_lowercase(), p.id));
+    Ok(ids)
+}
+
+/// What [`group_reach_ids`] asks of each candidate.
+#[derive(Clone, Copy)]
+pub(super) enum GroupReach {
+    /// In the manager's groups on some day of the period: listed, with the days of those groups.
+    Days(NaiveDate, NaiveDate),
+    /// Wholly in the manager's groups on this day.
+    Whole(NaiveDate),
+}
+
+/// R1g for many: the employees a manager reaches through their steering groups (see
+/// [`GroupReach`]). Sorted, never the scope's own person, never a manager, HR or admin; empty for
+/// anyone but a manager with groups.
+pub(super) async fn group_reach_ids(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    how: GroupReach,
+) -> Result<Vec<Uuid>> {
+    if scope.steering_group_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = group_members(env, scope, &scope.steering_group_ids).await?;
+    let links = steering_group::links_of(env.pool, &ids).await?;
+    let roles = role::roles_of_many(env.pool, &ids).await?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| {
+            let links = links.get(id).map_or(&[][..], Vec::as_slice);
+            let roles = roles.get(id).map_or(&[][..], Vec::as_slice);
+            match how {
+                GroupReach::Days(from, to) => {
+                    role::scope_reaches_by_group(scope, *id, roles, links, from, to)
+                }
+                GroupReach::Whole(date) => {
+                    role::scope_wholly_in_groups(scope, *id, roles, links, date)
+                }
+            }
+        })
+        .collect())
+}
+
 /// How a scope reaches one day of a person, with the person's employee sites.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Reach {
@@ -228,15 +327,17 @@ impl Reach {
 }
 
 /// Whether the scope reaches the day `date` of `person_id`, whose recorded and effective events
-/// are in `data`: through the person ([`check_person`]), else through an event that day at one of
-/// its sites, else through the steering group of the day. Anyone else, and an unknown person,
-/// gives the same `Forbidden` for a manager (admins and HR get `NotFound` for an unknown person).
+/// are in `data`: through the person ([`check_person`]) or wholly their steering group now and on
+/// that day (R1g), else through an event that day at one of its sites, else through the steering
+/// group of the day. Anyone else, and an unknown person, gives the same `Forbidden` for a manager
+/// (admins and HR get `NotFound` for an unknown person).
 async fn check_day(
     conn: &mut PgConnection,
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
     date: NaiveDate,
+    today: NaiveDate,
     data: &DayData,
 ) -> Result<Reach> {
     if scope.can_view_all_sites() {
@@ -248,6 +349,16 @@ async fn check_day(
     if role::scope_allows_sites(scope, &sites) {
         return Ok(Reach::Person(sites));
     }
+    if !scope.steering_group_ids.is_empty() {
+        let roles = role::roles_of(&mut *conn, person_id).await?;
+        // Wholly in the groups both now and on that day, else only the day is reached: a former
+        // member keeps no more than the days of the group, a future member none yet.
+        if wholly_in_groups(&mut *conn, scope, person_id, &roles, today).await?
+            && wholly_in_groups(&mut *conn, scope, person_id, &roles, date).await?
+        {
+            return Ok(Reach::Person(sites));
+        }
+    }
     let at_scope_site = data
         .raw
         .iter()
@@ -256,6 +367,10 @@ async fn check_day(
         return Ok(Reach::Day(sites));
     }
     if !scope.steering_group_ids.is_empty() {
+        let roles = role::roles_of(&mut *conn, person_id).await?;
+        if !role::group_reach_candidate(scope, person_id, &roles) {
+            return Err(HoursError::Forbidden);
+        }
         let links = steering_group::links_of(&mut *conn, &[person_id]).await?;
         let links: &[SteeringLink] = links.get(&person_id).map_or(&[][..], Vec::as_slice);
         let day_site = signals::day_site(&data.raw, &data.effective);
@@ -626,6 +741,7 @@ async fn people_at(
 /// one of `sites`, and the people ever linked to one of `groups`. Sorted, without duplicates.
 async fn day_reach_ids(
     env: &StaffEnv<'_>,
+    scope: &StaffScope,
     tz: Tz,
     sites: &[Uuid],
     groups: &[Uuid],
@@ -635,7 +751,7 @@ async fn day_reach_ids(
     let (start, _) = day_bounds(tz, from)?;
     let (_, end) = day_bounds(tz, to)?;
     let mut ids = time_event::people_at_sites_between(env.pool, sites, start, end).await?;
-    ids.extend(steering_group::people_ever_in(env.pool, groups).await?);
+    ids.extend(group_members(env, scope, groups).await?);
     ids.sort();
     ids.dedup();
     Ok(ids)
@@ -676,10 +792,8 @@ async fn hours_with_day_reach(
         return hours_of(env, tz, people, from, to, now).await;
     }
     let groups = reach_groups(scope, with_groups);
-    let mut day_only = day_reach_ids(env, tz, sites, groups, from, to).await?;
-    day_only.retain(|id| !people.iter().any(|p| p.id == *id));
-    people.extend(person::list_people_by_ids(env.pool, env.keys, &day_only).await?);
-    people.sort_by_cached_key(|p| (p.display_name.to_lowercase(), p.id));
+    let day_only = day_reach_ids(env, scope, tz, sites, groups, from, to).await?;
+    let day_only = add_people(env, &mut people, day_only).await?;
     let mut filters = DayFilters::all();
     for id in day_only {
         filters
@@ -689,9 +803,10 @@ async fn hours_with_day_reach(
     hours_of_sites(env, tz, people, from, to, now, &filters).await
 }
 
-/// The overview of the people at the sites in scope (or at `site_id`), nothing more: whoever works
-/// at a site in scope, with all their days. The follow-up builds on this, so it never inherits the
-/// days a manager reaches through a single day or a steering group.
+/// The overview of the people at the sites in scope (or at `site_id`) with all their days and, for
+/// a manager without a site filter, of the employees of their steering groups (R1g) with only the
+/// days that belong to those groups, as far as today. The follow-up builds on this, so it never
+/// inherits the days a manager reaches through a single day only.
 pub async fn hours_of_people(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
@@ -705,8 +820,24 @@ pub async fn hours_of_people(
         check_site(scope, site_id)?;
     }
     let tz = settings::get_settings(env.pool).await?.timezone;
-    let people = people_at(env, scope, site_id).await?;
-    hours_of(env, tz, people, from, to, now).await
+    let mut people = people_at(env, scope, site_id).await?;
+    let today = local_date(tz, now);
+    if site_id.is_some() || scope.can_view_all_sites() || from > today {
+        return hours_of(env, tz, people, from, to, now).await;
+    }
+    let by_group = group_reach_ids(env, scope, GroupReach::Days(from, to.min(today))).await?;
+    let by_group = add_people(env, &mut people, by_group).await?;
+    let mut filters = DayFilters::all();
+    for id in by_group {
+        filters.people.insert(
+            id,
+            DayFilter::Reach {
+                sites: &[],
+                groups: &scope.steering_group_ids,
+            },
+        );
+    }
+    hours_of_sites(env, tz, people, from, to, now, &filters).await
 }
 
 /// The hours overview: of one person (`person_id`), of one site, or of everything in scope. A
@@ -754,7 +885,7 @@ pub async fn hours(
     let groups = reach_groups(scope, with_groups);
     let mut filters = DayFilters::all();
     if !whole_person {
-        let reached = day_reach_ids(env, tz, &sites, groups, from, to)
+        let reached = day_reach_ids(env, scope, tz, &sites, groups, from, to)
             .await?
             .contains(&id);
         if !reached {
@@ -859,7 +990,7 @@ pub async fn hours_steering_group(
         return Err(HoursError::Forbidden);
     }
     let tz = settings::get_settings(env.pool).await?.timezone;
-    let ids = steering_group::people_ever_in(env.pool, &[group_id]).await?;
+    let ids = group_members(env, scope, &[group_id]).await?;
     let people = person::list_people_by_ids(env.pool, env.keys, &ids).await?;
     let only = [group_id];
     let filters = DayFilters::fallback(DayFilter::Reach {
@@ -1517,11 +1648,13 @@ pub async fn day_detail(
 ) -> Result<DayDetailDto> {
     let tz = settings::get_settings(env.pool).await?.timezone;
     let mut conn = env.pool.acquire().await?;
+    let scope = &staff::current_groups(&mut conn, scope).await?;
     let data = load_day(&mut conn, person_id, tz, date).await?;
-    let reach = check_day(&mut conn, env, scope, person_id, date, &data).await?;
+    let today = local_date(tz, now);
+    let reach = check_day(&mut conn, env, scope, person_id, date, today, &data).await?;
     let visible = match reach {
         Reach::Person(_) => None,
-        Reach::Day(_) if date > local_date(tz, now) => return Err(HoursError::Forbidden),
+        Reach::Day(_) if date > today => return Err(HoursError::Forbidden),
         Reach::Day(_) => Some(scope.site_ids.as_slice()),
     };
     detail(
@@ -1553,10 +1686,17 @@ pub async fn correct(
         return Err(HoursError::Invalid("date"));
     }
     let mut tx = env.pool.begin().await?;
+    // A manager's steering groups change under the admin-change lock: take it, and read them
+    // again, so a manager who lost a group cannot correct on the strength of the old scope.
+    if scope.kind == ScopeKind::Manager && !scope.steering_group_ids.is_empty() {
+        role::lock_admin_changes(&mut tx).await?;
+    }
+    let scope = &staff::current_groups(&mut tx, scope).await?;
     // One writer per person: corrections and clocking see each other's result.
     time_event::lock_person(&mut tx, person_id).await?;
     let data = load_day(&mut tx, person_id, tz, date).await?;
-    let reach = check_day(&mut tx, env, scope, person_id, date, &data).await?;
+    let today = local_date(tz, now);
+    let reach = check_day(&mut tx, env, scope, person_id, date, today, &data).await?;
     let sites = reach.sites();
     // Separation of duties: managers do not correct their own hours; HR and admins may.
     if person_id == scope.person_id && !scope.can_view_all_sites() {
@@ -1638,7 +1778,7 @@ pub async fn correct(
         // and a correction can change the first event of the day: the day must still be in reach
         // with the correction applied, else nothing is written.
         let after = load_day(&mut tx, person_id, tz, date).await?;
-        check_day(&mut tx, env, scope, person_id, date, &after).await?;
+        check_day(&mut tx, env, scope, person_id, date, today, &after).await?;
     }
     audit::record(
         &mut *tx,
@@ -1848,14 +1988,21 @@ async fn contract_change(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
+    schedule_only: bool,
 ) -> Result<Transaction<'static, Postgres>> {
     let mut tx = env.pool.begin().await?;
     role::lock_admin_changes(&mut tx).await?;
-    staff::roles_for_change(env, scope, &mut tx, person_id).await?;
+    let right = if schedule_only {
+        staff::Right::Schedule
+    } else {
+        staff::Right::Identity
+    };
+    staff::roles_for_change(env, scope, &mut tx, person_id, right).await?;
     Ok(tx)
 }
 
-/// HR and admins, on people they may manage (see [`contract_change`]). Monday first, each day
+/// HR and admins, and a manager on the people of their steering groups (see [`contract_change`]).
+/// Monday first, each day
 /// at most 1440 minutes. `break_per_weekday` is the personal break of each day (at most 600
 /// minutes, 0 is no break); `None` follows the break of the school.
 pub async fn set_contract(
@@ -1865,7 +2012,6 @@ pub async fn set_contract(
     minutes_per_weekday: Schedule,
     break_per_weekday: Breaks,
 ) -> Result<()> {
-    require_org_wide(scope)?;
     if minutes_per_weekday
         .iter()
         .any(|m| *m > MAX_CONTRACT_MINUTES)
@@ -1879,7 +2025,7 @@ pub async fn set_contract(
     {
         return Err(HoursError::Invalid("break_minutes"));
     }
-    let mut tx = contract_change(env, scope, person_id).await?;
+    let mut tx = contract_change(env, scope, person_id, true).await?;
     contract::set_schedule(&mut tx, person_id, &minutes_per_weekday).await?;
     contract::set_breaks(&mut tx, person_id, &break_per_weekday).await?;
     audit::record(
@@ -1907,7 +2053,7 @@ pub async fn set_payroll_number(
     let number = payroll_number
         .map(|n| validate_code(n, PAYROLL_NUMBER_MAX_CHARS, "payroll_number"))
         .transpose()?;
-    let mut tx = contract_change(env, scope, person_id).await?;
+    let mut tx = contract_change(env, scope, person_id, false).await?;
     // A taken number aborts the statement; the transaction is dropped (rolled back) then.
     if !person::set_payroll_number(&mut *tx, env.keys, env.blind, person_id, number.as_deref())
         .await?
@@ -1957,10 +2103,14 @@ pub async fn person_contract(
     scope: &StaffScope,
     person_id: Uuid,
 ) -> Result<ContractDto> {
-    require_org_wide(scope)?;
-    person::get_person(env.pool, env.keys, person_id)
-        .await?
-        .ok_or(HoursError::NotFound)?;
+    // Admin and HR read everyone; a manager only the people of their groups.
+    if scope.can_view_all_sites() {
+        person::get_person(env.pool, env.keys, person_id)
+            .await?
+            .ok_or(HoursError::NotFound)?;
+    } else {
+        staff::check_person_schedule(env, scope, person_id).await?;
+    }
     let minutes_per_weekday = contract::schedules(env.pool, &[person_id])
         .await?
         .get(&person_id)
@@ -1970,12 +2120,20 @@ pub async fn person_contract(
         .await?
         .remove(&person_id)
         .unwrap_or_default();
-    let payroll_number = person::payroll_numbers(env.pool, env.keys, &[person_id])
-        .await?
-        .remove(&person_id);
-    let contract_type_id = person::contract_type_ids(env.pool, &[person_id])
-        .await?
-        .remove(&person_id);
+    // Only admin and HR see the payroll number and the type: a manager who reaches the person
+    // through a steering group gets the schedule and breaks.
+    let (payroll_number, contract_type_id) = if scope.can_view_all_sites() {
+        (
+            person::payroll_numbers(env.pool, env.keys, &[person_id])
+                .await?
+                .remove(&person_id),
+            person::contract_type_ids(env.pool, &[person_id])
+                .await?
+                .remove(&person_id),
+        )
+    } else {
+        (None, None)
+    };
     Ok(ContractDto {
         minutes_per_weekday,
         break_per_weekday,
@@ -2132,7 +2290,7 @@ pub async fn set_person_contract_type(
     contract_type_id: Option<Uuid>,
 ) -> Result<()> {
     require_org_wide(scope)?;
-    let mut tx = contract_change(env, scope, person_id).await?;
+    let mut tx = contract_change(env, scope, person_id, false).await?;
     if let Some(id) = contract_type_id {
         let active = contract_type::get_for_share(&mut tx, id)
             .await?
@@ -6446,6 +6604,425 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn a_group_manager_reaches_and_corrects_a_person_of_the_group_at_another_school(
+        pool: PgPool,
+    ) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        link(&pool, s.emp_a, None, f.g1, 1).await;
+        let start = work(&pool, &k, s.emp_b, s.site_b, 2, 7, 11).await;
+        work(&pool, &k, s.emp_a, s.site_a, 2, 7, 11).await;
+        // Bob (school B, group 2) is in the overview of the manager of group 2 at school C; Eva
+        // (school A, group 1) is not.
+        let out = hours(&e, &f.gm, d(2), d(3), None, None, now())
+            .await
+            .unwrap();
+        assert_eq!(dates(&out, s.emp_b), vec![d(2)]);
+        assert!(out.people.iter().all(|p| p.person_id != s.emp_a));
+        let one = hours(&e, &f.gm, d(2), d(3), None, Some(s.emp_b), now())
+            .await
+            .unwrap();
+        assert_eq!(dates(&one, s.emp_b), vec![d(2)]);
+        assert_eq!(
+            hours(&e, &f.gm, d(2), d(3), None, Some(s.emp_a), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        // The person panel gives the schedule right on Bob, no identity right, none on Eva.
+        let people = staff::people(&e, &f.gm, None, None, now()).await.unwrap();
+        let row = people.iter().find(|p| p.id == s.emp_b).unwrap();
+        assert!(row.can_schedule && !row.can_manage && !row.site_reach);
+        assert!(people.iter().all(|p| p.id != s.emp_a));
+        // The day can be corrected and the schedule changed; no identity action is allowed.
+        let void = CorrectionChangeDto::Void { event_id: start };
+        correct(&e, &f.gm, s.emp_b, d(2), void, REASON, now())
+            .await
+            .unwrap();
+        person_contract(&e, &f.gm, s.emp_b).await.unwrap();
+        set_contract(&e, &f.gm, s.emp_b, [456, 0, 0, 0, 0, 0, 0], [None; 7])
+            .await
+            .unwrap();
+        let fresh = crate::server::session::Reauth::new(Some(now()), now());
+        assert_eq!(
+            staff::set_person_active(&e, &f.gm, s.emp_b, false)
+                .await
+                .unwrap_err(),
+            staff::StaffError::Forbidden
+        );
+        assert_eq!(
+            staff::start_enrollment(&e, &f.gm, s.emp_b, fresh)
+                .await
+                .unwrap_err(),
+            staff::StaffError::Forbidden
+        );
+        assert_eq!(
+            staff::revoke_devices(&e, &f.gm, s.emp_b, fresh)
+                .await
+                .unwrap_err(),
+            staff::StaffError::Forbidden
+        );
+        assert_eq!(
+            staff::delete_person(&e, &f.gm, s.emp_b, fresh).await,
+            Err(staff::StaffError::Forbidden)
+        );
+        assert_eq!(
+            staff::set_person_sites(&e, &f.gm, s.emp_b, vec![f.site_c])
+                .await
+                .unwrap_err(),
+            staff::StaffError::Forbidden
+        );
+        assert_eq!(
+            set_payroll_number(&e, &f.gm, s.emp_b, Some("123"))
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        let eva = day_detail(&e, &s.admin, s.emp_a, d(2), now())
+            .await
+            .unwrap();
+        let void = CorrectionChangeDto::Void {
+            event_id: eva.effective[0].key,
+        };
+        assert_eq!(
+            day_detail(&e, &f.gm, s.emp_a, d(2), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        assert_eq!(
+            correct(&e, &f.gm, s.emp_a, d(2), void, REASON, now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        assert_eq!(
+            set_contract(&e, &f.gm, s.emp_a, [456; 7], [None; 7])
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        // Bob moves to group 1 from day 5: a period after that no longer reaches the person, and
+        // neither does today.
+        link(&pool, s.emp_b, None, f.g1, 5).await;
+        let later = hours(&e, &f.gm, d(6), d(8), None, None, now())
+            .await
+            .unwrap();
+        assert!(dates(&later, s.emp_b).is_empty());
+        assert_eq!(
+            set_contract(&e, &f.gm, s.emp_b, [456; 7], [None; 7])
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        // The overview of an earlier period still has him.
+        let before = hours(&e, &f.gm, d(2), d(8), None, None, now())
+            .await
+            .unwrap();
+        assert!(before.people.iter().any(|p| p.person_id == s.emp_b));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_group_never_reaches_a_manager_hr_or_admin_person(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        let others = [s.mgr_a.person_id, s.hr.person_id, s.admin.person_id];
+        for who in others {
+            link(&pool, who, None, f.g2, 1).await;
+        }
+        for how in [GroupReach::Days(d(2), d(3)), GroupReach::Whole(d(3))] {
+            assert!(group_reach_ids(&e, &f.gm, how).await.unwrap().is_empty());
+        }
+        for who in others {
+            assert_eq!(
+                set_contract(&e, &f.gm, who, [456; 7], [None; 7])
+                    .await
+                    .unwrap_err(),
+                HoursError::Forbidden
+            );
+            assert_eq!(
+                person_contract(&e, &f.gm, who).await.unwrap_err(),
+                HoursError::Forbidden
+            );
+        }
+        // Not day-only either: no day, no overview of the person, not in the group overview.
+        for who in others {
+            assert_eq!(
+                day_detail(&e, &f.gm, who, d(2), now()).await.unwrap_err(),
+                HoursError::Forbidden
+            );
+            assert_eq!(
+                hours(&e, &f.gm, d(2), d(3), None, Some(who), now())
+                    .await
+                    .unwrap_err(),
+                HoursError::Forbidden
+            );
+        }
+        let group = hours_steering_group(&e, &f.gm, d(2), d(3), f.g2, now())
+            .await
+            .unwrap();
+        assert!(group.people.iter().all(|p| !others.contains(&p.person_id)));
+        let people = staff::people(&e, &f.gm, None, None, now()).await.unwrap();
+        assert!(
+            people
+                .iter()
+                .all(|p| !others.contains(&p.id) || (!p.can_schedule && !p.can_manage))
+        );
+        let out = hours_of_people(&e, &f.gm, d(2), d(8), None, now())
+            .await
+            .unwrap();
+        assert!(out.people.iter().all(|p| !others.contains(&p.person_id)));
+        let today = staff::today_overview(&e, &f.gm, None, now()).await.unwrap();
+        assert_eq!(today, crate::api::staff::TodayOverviewDto::default());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_group_manager_does_not_get_the_payroll_number_or_type(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        set_payroll_number(&e, &s.hr, s.emp_b, Some("123"))
+            .await
+            .unwrap();
+        let seen = person_contract(&e, &f.gm, s.emp_b).await.unwrap();
+        assert!(seen.payroll_number.is_none() && seen.contract_type_id.is_none());
+        let hr = person_contract(&e, &s.hr, s.emp_b).await.unwrap();
+        assert!(hr.payroll_number.is_some());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_follow_up_of_a_group_has_only_the_days_of_the_membership(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        // Bob: group 1 until day 2, group 2 on days 3 to 5, group 1 again from day 6.
+        link(&pool, s.emp_b, None, f.g1, 1).await;
+        link(&pool, s.emp_b, None, f.g2, 3).await;
+        link(&pool, s.emp_b, None, f.g1, 6).await;
+        for day in [2, 4, 7] {
+            work(&pool, &k, s.emp_b, s.site_b, day, 7, 11).await;
+        }
+        let out = hours_of_people(&e, &f.gm, d(2), d(8), None, now())
+            .await
+            .unwrap();
+        assert_eq!(dates(&out, s.emp_b), vec![d(4)]);
+        // The people of the manager's own school still have every day.
+        let all = hours_of_people(&e, &s.mgr_b, d(2), d(8), None, now())
+            .await
+            .unwrap();
+        assert_eq!(dates(&all, s.emp_b), vec![d(2), d(4), d(7)]);
+        // A period entirely outside the membership lists nobody.
+        let later = hours_of_people(&e, &f.gm, d(6), d(8), None, now())
+            .await
+            .unwrap();
+        assert!(later.people.iter().all(|p| p.person_id != s.emp_b));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_site_link_does_not_make_the_whole_person_the_group_managers(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        staff::set_person_sites(&e, &s.admin, s.emp_a, vec![s.site_a, s.site_b])
+            .await
+            .unwrap();
+        // School A is group 2, the default (so school B) is group 1.
+        link(&pool, s.emp_a, Some(s.site_a), f.g2, 1).await;
+        link(&pool, s.emp_a, None, f.g1, 1).await;
+        work(&pool, &k, s.emp_a, s.site_a, 2, 7, 11).await;
+        work(&pool, &k, s.emp_a, s.site_b, 3, 7, 11).await;
+        let people = staff::people(&e, &f.gm, None, None, now()).await.unwrap();
+        assert!(people.iter().all(|p| p.id != s.emp_a || !p.can_schedule));
+        assert_eq!(
+            set_contract(&e, &f.gm, s.emp_a, [456; 7], [None; 7])
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        // The day at school A is group 2's, the day at school B is not.
+        day_detail(&e, &f.gm, s.emp_a, d(2), now()).await.unwrap();
+        assert_eq!(
+            day_detail(&e, &f.gm, s.emp_a, d(3), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        let det = day_detail(&e, &s.admin, s.emp_a, d(3), now())
+            .await
+            .unwrap();
+        let void = CorrectionChangeDto::Void {
+            event_id: det.effective[0].key,
+        };
+        assert_eq!(
+            correct(&e, &f.gm, s.emp_a, d(3), void, REASON, now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_schedule_change_uses_the_groups_the_manager_has_now(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        // The request was authenticated with the groups of before.
+        let stale = f.gm.clone();
+        let mut conn = pool.acquire().await.unwrap();
+        steering_group::set_managed(&mut conn, stale.person_id, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            set_contract(&e, &stale, s.emp_b, [456; 7], [None; 7])
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn hr_and_admins_read_the_contract_of_anyone(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        for who in [s.admin.person_id, s.hr.person_id, s.emp_a] {
+            person_contract(&e, &s.hr, who).await.unwrap();
+            person_contract(&e, &s.admin, who).await.unwrap();
+        }
+        assert_eq!(
+            person_contract(&e, &s.hr, Uuid::new_v4())
+                .await
+                .unwrap_err(),
+            HoursError::NotFound
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_future_or_former_group_member_is_reached_by_the_day_only(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        // Today is 10 March. Eva joins group 2 on the 15th; Bob was in it until the 4th.
+        link(&pool, s.emp_a, None, f.g2, 15).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        link(&pool, s.emp_b, None, f.g1, 5).await;
+        for day in [16, 10] {
+            assert_eq!(
+                day_detail(&e, &f.gm, s.emp_a, d(day), now())
+                    .await
+                    .unwrap_err(),
+                HoursError::Forbidden
+            );
+        }
+        let start = work(&pool, &k, s.emp_b, s.site_b, 2, 7, 11).await;
+        store::repo::clock_note::add(&pool, &k.0, start, s.emp_b, "privé uitleg")
+            .await
+            .unwrap();
+        let det = day_detail(&e, &f.gm, s.emp_b, d(2), now()).await.unwrap();
+        assert!(
+            det.events
+                .iter()
+                .all(|ev| ev.note.is_none() && ev.location.is_none())
+        );
+        assert_eq!(
+            day_detail(&e, &f.gm, s.emp_b, d(11), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_correction_uses_the_groups_the_manager_has_now(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        let start = work(&pool, &k, s.emp_b, s.site_b, 2, 7, 11).await;
+        let stale = f.gm.clone();
+        let mut conn = pool.acquire().await.unwrap();
+        steering_group::set_managed(&mut conn, stale.person_id, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            day_detail(&e, &stale, s.emp_b, d(2), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+        let void = CorrectionChangeDto::Void { event_id: start };
+        assert_eq!(
+            correct(&e, &stale, s.emp_b, d(2), void, REASON, now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_badge_counts_the_people_of_vandaag_including_the_group(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        follow_up_seed(&pool, &k, &s).await;
+        link(&pool, s.emp_a, None, f.g2, 1).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        // An inactive member counts in neither.
+        staff::set_person_active(&e, &s.admin, s.emp_a, false)
+            .await
+            .unwrap();
+        for scope in [&f.gm, &s.mgr_b, &s.admin] {
+            let overview = staff::today_overview(&e, scope, None, now()).await.unwrap();
+            let badge = staff::today_signal_count(&e, scope, now()).await.unwrap();
+            assert_eq!(badge, overview.signals);
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_manager_never_reaches_themselves_through_their_group(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let f = reachers(&pool, &k).await;
+        let me = f.gm.person_id;
+        link(&pool, me, None, f.g2, 1).await;
+        link(&pool, s.emp_b, None, f.g2, 1).await;
+        let reached = group_reach_ids(&e, &f.gm, GroupReach::Days(d(2), d(3)))
+            .await
+            .unwrap();
+        assert_eq!(reached, vec![s.emp_b]);
+        assert_eq!(
+            staff::set_person_active(&e, &f.gm, me, true)
+                .await
+                .unwrap_err(),
+            staff::StaffError::Forbidden
+        );
+        let people = staff::people(&e, &f.gm, None, None, now()).await.unwrap();
+        let row = people.iter().find(|p| p.id == me).unwrap();
+        assert!(!row.can_manage && !row.can_schedule);
+        assert_eq!(
+            set_contract(&e, &f.gm, me, [456; 7], [None; 7])
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn a_group_manager_checks_only_the_days_of_their_group(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
@@ -6505,7 +7082,8 @@ mod tests {
             HoursError::NotFound
         );
 
-        // The day: allowed in the group, refused elsewhere, like an unknown person.
+        // The day: allowed in the group, refused elsewhere, like an unknown person. The group
+        // of that very day decides, also for Bob on day 3 (group 1 then).
         let det = day_detail(&e, &f.gm, s.emp_b, d(2), now()).await.unwrap();
         let first = det.effective[0].key;
         for (who, day) in [(s.emp_b, 3), (s.emp_a, 2), (Uuid::new_v4(), 2)] {
@@ -6548,14 +7126,16 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         let f = reachers(&pool, &k).await;
-        link(&pool, s.emp_b, Some(s.site_b), f.g2, 1).await;
-        link(&pool, s.emp_b, Some(s.site_a), f.g1, 1).await;
+        // Bob's own school (B) is in group 1: only his days that start at school A belong to
+        // group 2, so the group manager reaches single days, not the person.
+        link(&pool, s.emp_b, Some(s.site_a), f.g2, 1).await;
+        link(&pool, s.emp_b, Some(s.site_b), f.g1, 1).await;
         let z = ZoneStatus::InZone;
         let first = clock(
             &pool,
             &k,
             s.emp_b,
-            s.site_b,
+            s.site_a,
             EventKind::Start,
             at(2, 7, 0),
             z,
@@ -6565,7 +7145,7 @@ mod tests {
             &pool,
             &k,
             s.emp_b,
-            s.site_a,
+            s.site_b,
             EventKind::Start,
             at(2, 7, 30),
             z,
@@ -6575,13 +7155,13 @@ mod tests {
             &pool,
             &k,
             s.emp_b,
-            s.site_a,
+            s.site_b,
             EventKind::Stop,
             at(2, 12, 0),
             z,
         )
         .await;
-        // The day starts at site B: group 2. Voiding the first start makes it a day of group 1.
+        // The day starts at site A: group 2. Voiding the first start makes it a day of group 1.
         let void = CorrectionChangeDto::Void { event_id: first };
         assert_eq!(
             correct(&e, &f.gm, s.emp_b, d(2), void, REASON, now())
@@ -6609,14 +7189,16 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_group_manager_has_no_identity_contract_or_message_rights(pool: PgPool) {
+    async fn a_day_only_group_reach_gives_no_identity_contract_or_message_rights(pool: PgPool) {
         use crate::api::messages::AudienceDto;
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         let f = reachers(&pool, &k).await;
-        link(&pool, s.emp_b, None, f.g2, 1).await;
-        work(&pool, &k, s.emp_b, s.site_b, 2, 7, 11).await;
+        // Bob's own school has no group: only the day he works at school A is group 2's.
+        link(&pool, s.emp_b, Some(s.site_a), f.g2, 1).await;
+        work(&pool, &k, s.emp_b, s.site_a, 2, 7, 11).await;
+        work(&pool, &k, s.emp_b, s.site_a, 10, 7, 11).await;
         let gm = &f.gm;
         let unknown = Uuid::new_v4();
         for who in [s.emp_b, unknown] {
@@ -6701,10 +7283,11 @@ mod tests {
         staff::set_person_active(&e, &s.mgr_b, s.emp_b, true)
             .await
             .unwrap();
-        // The person panel lists the person read only, without any right on them.
+        // The person panel lists the person (today's day is group 2's) read only, without any
+        // right on them.
         let people = staff::people(&e, gm, None, None, now()).await.unwrap();
         let row = people.iter().find(|p| p.id == s.emp_b).unwrap();
-        assert!(!row.can_manage && !row.site_reach);
+        assert!(!row.can_manage && !row.can_schedule && !row.site_reach);
         assert!(people.iter().all(|p| p.id != s.emp_a));
         // Only the group the manager is responsible for may filter.
         let filtered = staff::people(&e, gm, None, Some(f.g2), now())
@@ -6720,7 +7303,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn follow_up_and_today_ignore_the_group_reach(pool: PgPool) {
+    async fn follow_up_and_today_include_the_people_of_the_group(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
@@ -6728,19 +7311,31 @@ mod tests {
         follow_up_seed(&pool, &k, &s).await;
         link(&pool, s.emp_a, None, f.g2, 1).await;
         link(&pool, s.emp_b, None, f.g2, 1).await;
-        // The overview of the group has both; the follow-up of the group manager has nobody.
-        let seen = hours_steering_group(&e, &f.gm, d(2), d(8), f.g2, now())
+        // The group manager (school C) follows up both people of group 2, like the admin does.
+        let all = follow_up(&e, &s.admin, None, 0, now()).await.unwrap();
+        let out = follow_up(&e, &f.gm, None, 0, now()).await.unwrap();
+        assert_eq!((&out.over, &out.under), (&all.over, &all.under));
+        assert!(row_of(&out.over, s.emp_a).is_some());
+        assert!(row_of(&out.under, s.emp_b).is_some());
+        // A view of one school stays with that school.
+        let at_c = follow_up(&e, &f.gm, Some(f.site_c), 0, now())
             .await
             .unwrap();
-        assert_eq!(seen.people.len(), 2);
-        let out = follow_up(&e, &f.gm, None, 0, now()).await.unwrap();
-        assert!(out.over.is_empty() && out.under.is_empty());
+        assert!(at_c.over.is_empty() && at_c.under.is_empty());
         // The follow-up of the site manager is as before.
         let out = follow_up(&e, &s.mgr_b, None, 0, now()).await.unwrap();
         assert!(row_of(&out.under, s.emp_b).is_some());
+        assert!(row_of(&out.over, s.emp_a).is_none() && row_of(&out.under, s.emp_a).is_none());
+        // Vandaag counts the same people as for the admin.
         let today = staff::today_overview(&e, &f.gm, None, now()).await.unwrap();
-        assert!(today.attention.is_empty() && today.working_rows.is_empty());
-        assert_eq!(today.not_started, 0);
+        let all = staff::today_overview(&e, &s.admin, None, now())
+            .await
+            .unwrap();
+        assert_eq!(today, all);
+        let at_c = staff::today_overview(&e, &f.gm, Some(f.site_c), now())
+            .await
+            .unwrap();
+        assert_eq!(at_c, crate::api::staff::TodayOverviewDto::default());
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -7020,31 +7615,28 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_manager_cannot_correct_their_own_day_through_a_group_or_a_site(pool: PgPool) {
+    async fn a_manager_is_not_reached_through_a_group_for_their_own_day(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         let f = reachers(&pool, &k).await;
         let me = f.gm.person_id;
         link(&pool, me, None, f.g2, 1).await;
-        // One day worked at school B (reach through the group), one at school C (through the site).
+        // One day worked at school B (the group does not reach a manager), one at school C (the
+        // own site shows the day, but nobody corrects their own).
         let at_b = work(&pool, &k, me, s.site_b, 2, 7, 11).await;
         let at_c = work(&pool, &k, me, f.site_c, 3, 7, 11).await;
+        let void = |event_id| CorrectionChangeDto::Void { event_id };
+        assert_eq!(
+            day_detail(&e, &f.gm, me, d(2), now()).await.unwrap_err(),
+            HoursError::Forbidden
+        );
+        day_detail(&e, &f.gm, me, d(3), now()).await.unwrap();
         for (day, event_id) in [(2, at_b), (3, at_c)] {
-            // Allowed to see, refused to correct.
-            day_detail(&e, &f.gm, me, d(day), now()).await.unwrap();
             assert_eq!(
-                correct(
-                    &e,
-                    &f.gm,
-                    me,
-                    d(day),
-                    CorrectionChangeDto::Void { event_id },
-                    REASON,
-                    now()
-                )
-                .await
-                .unwrap_err(),
+                correct(&e, &f.gm, me, d(day), void(event_id), REASON, now())
+                    .await
+                    .unwrap_err(),
                 HoursError::Forbidden
             );
         }
@@ -7056,8 +7648,8 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         let f = reachers(&pool, &k).await;
-        link(&pool, s.emp_b, None, f.g2, 1).await;
-        let start = work(&pool, &k, s.emp_b, s.site_b, 2, 7, 11).await;
+        link(&pool, s.emp_b, Some(s.site_a), f.g2, 1).await;
+        let start = work(&pool, &k, s.emp_b, s.site_a, 2, 7, 11).await;
         store::repo::clock_note::add(&pool, &k.0, start, s.emp_b, "privé uitleg")
             .await
             .unwrap();
@@ -7117,24 +7709,26 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_day_only_reach_gets_no_day_after_today(pool: PgPool) {
+    async fn a_group_reach_of_the_person_includes_days_after_today(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         let f = reachers(&pool, &k).await;
         link(&pool, s.emp_b, None, f.g2, 1).await;
-        // Today is 10 March; the 11th is out of reach for the group manager, like an unknown
-        // person, while the site manager of the person may look.
-        assert_eq!(
-            day_detail(&e, &f.gm, s.emp_b, d(11), now())
-                .await
-                .unwrap_err(),
-            HoursError::Forbidden
-        );
+        // Today is 10 March. Bob is in group 2 from day 1, so the group manager reaches the
+        // person, like the site manager of Bob: also a day to come.
+        day_detail(&e, &f.gm, s.emp_b, d(11), now()).await.unwrap();
         day_detail(&e, &s.mgr_b, s.emp_b, d(11), now())
             .await
             .unwrap();
         day_detail(&e, &f.gm, s.emp_b, d(10), now()).await.unwrap();
+        // Someone who is in no group of the manager stays out of reach.
+        assert_eq!(
+            day_detail(&e, &f.gm, s.emp_a, d(11), now())
+                .await
+                .unwrap_err(),
+            HoursError::Forbidden
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

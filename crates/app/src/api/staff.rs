@@ -249,6 +249,9 @@ pub struct PersonRowDto {
     pub device_linked: bool,
     /// Whether the caller may run identity actions (device, deactivate, sites) on this person.
     pub can_manage: bool,
+    /// Whether the caller may change the contract schedule and breaks: `can_manage`, or for a
+    /// manager someone of their steering groups (who has no identity actions for them).
+    pub can_schedule: bool,
     /// The person is in the caller's site scope (or the caller sees every site). A manager also
     /// lists, read only, people reached through a steering group: for those this is false.
     pub site_reach: bool,

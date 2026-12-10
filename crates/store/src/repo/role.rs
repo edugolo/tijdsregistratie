@@ -170,6 +170,29 @@ pub async fn roles_of<'e>(
         .collect()
 }
 
+/// The roles of many people, oldest first; people without a role are absent.
+pub async fn roles_of_many<'e>(
+    executor: impl PgExecutor<'e>,
+    person_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Vec<RoleAssignment>>> {
+    let rows: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT person_id, role, site_id FROM role_assignment WHERE person_id = ANY($1) \
+         ORDER BY created_at, id",
+    )
+    .bind(person_ids)
+    .fetch_all(executor)
+    .await?;
+    let mut out: std::collections::HashMap<Uuid, Vec<RoleAssignment>> =
+        std::collections::HashMap::new();
+    for (person_id, role, site_id) in rows {
+        out.entry(person_id).or_default().push(RoleAssignment {
+            role: role.parse()?,
+            site_id,
+        });
+    }
+    Ok(out)
+}
+
 async fn sites_with_role(pool: &PgPool, person_id: Uuid, role: Role) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT site_id FROM role_assignment \
@@ -218,9 +241,10 @@ pub enum ScopeKind {
 
 /// What a manager, HR member or admin may see and do: all sites (admin, HR) or the sites they
 /// manage. `site_ids` are the managed sites, also kept for admin and HR who manage some.
-/// `steering_group_ids` are the steering groups a manager checks the days of (empty for admin
+/// `steering_group_ids` are the steering groups a manager is responsible for (empty for admin
 /// and HR, who see everything, and for a scope built from roles alone: the caller fills it in).
-/// Only the hours checks look at it, never a site or identity check.
+/// They give the manager the people whose group it is ([`scope_reaches_by_group`]) and the days
+/// that belong to the group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaffScope {
     pub person_id: Uuid,
@@ -305,6 +329,66 @@ pub fn scope_covers_all_sites(scope: &StaffScope, person_employee_sites: &[Uuid]
                 .all(|s| scope.site_ids.contains(s)))
 }
 
+/// Whether a steering group can reach `person_id` for this scope at all, for people (R1g) and for
+/// single days alike: the scope is a manager with
+/// groups, the person is someone else, and holds employee roles only (a manager, HR or admin
+/// is never reached through a group).
+pub fn group_reach_candidate(
+    scope: &StaffScope,
+    person_id: Uuid,
+    roles: &[RoleAssignment],
+) -> bool {
+    scope.kind == ScopeKind::Manager
+        && person_id != scope.person_id
+        && !scope.steering_group_ids.is_empty()
+        && !roles.is_empty()
+        && roles.iter().all(|r| r.role == Role::Employee)
+}
+
+fn employee_sites_in(roles: &[RoleAssignment]) -> Vec<Uuid> {
+    roles.iter().filter_map(|r| r.site_id).collect()
+}
+
+/// Pure part of the group reach for lists: the person's steering group is one of the scope's on
+/// any day of `from..=to` (see [`domain::in_groups_during`]); the caller shows only the days that
+/// belong to the groups. See [`group_reach_candidate`] for who qualifies.
+pub fn scope_reaches_by_group(
+    scope: &StaffScope,
+    person_id: Uuid,
+    roles: &[RoleAssignment],
+    links: &[domain::SteeringLink],
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> bool {
+    from <= to
+        && group_reach_candidate(scope, person_id, roles)
+        && domain::in_groups_during(
+            links,
+            &scope.steering_group_ids,
+            &employee_sites_in(roles),
+            from,
+            to,
+        )
+}
+
+/// Pure part of the whole-person group reach (schedule, whole days): on `date` the default group
+/// and the group at every employee site are the scope's (see [`domain::wholly_in_groups_on`]).
+pub fn scope_wholly_in_groups(
+    scope: &StaffScope,
+    person_id: Uuid,
+    roles: &[RoleAssignment],
+    links: &[domain::SteeringLink],
+    date: chrono::NaiveDate,
+) -> bool {
+    group_reach_candidate(scope, person_id, roles)
+        && domain::wholly_in_groups_on(
+            links,
+            &scope.steering_group_ids,
+            &employee_sites_in(roles),
+            date,
+        )
+}
+
 /// Constant key of the advisory lock that serialises every change that can remove the ability
 /// of the last admin to sign in.
 const ADMIN_CHANGE_LOCK: i64 = 0x7469_6a64_6d69_6e01;
@@ -366,5 +450,51 @@ mod tests {
         assert!(!scope_covers_all_sites(&mgr, &[s2]));
         assert!(!scope_covers_all_sites(&mgr, &[]));
         assert!(scope_covers_all_sites(&admin, &[s1, s2]));
+    }
+
+    #[test]
+    fn a_manager_reaches_only_employees_of_their_groups_and_never_themselves() {
+        let day = |n| chrono::NaiveDate::from_ymd_opt(2026, 3, n).unwrap();
+        let (group, other, person) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let link = |group_id| domain::SteeringLink {
+            site_id: None,
+            group_id: Some(group_id),
+            valid_from: day(1),
+        };
+        let at = |role| {
+            [RoleAssignment {
+                role,
+                site_id: Some(Uuid::new_v4()),
+            }]
+        };
+        let mgr = StaffScope {
+            person_id: Uuid::new_v4(),
+            kind: ScopeKind::Manager,
+            site_ids: vec![],
+            steering_group_ids: vec![group],
+        };
+        let employee = at(Role::Employee);
+        let reaches = |scope: &StaffScope, who, roles: &[RoleAssignment], group_id| {
+            let links = [link(group_id)];
+            (
+                scope_reaches_by_group(scope, who, roles, &links, day(2), day(3)),
+                scope_wholly_in_groups(scope, who, roles, &links, day(2)),
+            )
+        };
+        assert_eq!(reaches(&mgr, person, &employee, group), (true, true));
+        assert_eq!(reaches(&mgr, person, &employee, other), (false, false));
+        assert_eq!(
+            reaches(&mgr, mgr.person_id, &employee, group),
+            (false, false)
+        );
+        assert_eq!(reaches(&mgr, person, &[], group), (false, false));
+        for role in [Role::Manager, Role::Hr, Role::Admin] {
+            assert_eq!(reaches(&mgr, person, &at(role), group), (false, false));
+        }
+        let admin = StaffScope {
+            kind: ScopeKind::Admin,
+            ..mgr.clone()
+        };
+        assert_eq!(reaches(&admin, person, &employee, group), (false, false));
     }
 }
