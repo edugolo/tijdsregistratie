@@ -19,21 +19,29 @@ pub fn is_outdated(running: &str, served: &str) -> bool {
 /// ignored: the next check tries again.
 pub fn use_version_watch() -> Signal<bool> {
     let outdated = use_signal(|| false);
-    use_hook(move || start(outdated));
+    // Browser listeners run outside any component, where `spawn` is not available: they only
+    // bump this counter, and the effect below (inside the component) runs the check.
+    let wakes = use_signal(|| 0u32);
+    use_hook(move || start(outdated, wakes));
+    use_effect(move || {
+        if wakes() > 0 && !*outdated.peek() {
+            spawn(check(outdated));
+        }
+    });
     outdated
 }
 
 #[cfg(feature = "web")]
-fn start(outdated: Signal<bool>) {
+fn start(outdated: Signal<bool>, wakes: Signal<u32>) {
     use super::glue::platform;
 
     const INTERVAL_MS: i32 = 60_000;
-    platform::on_visible(move || {
-        spawn(check(outdated));
-    });
-    platform::on_focus(move || {
-        spawn(check(outdated));
-    });
+    let wake = move || {
+        let mut wakes = wakes;
+        wakes += 1;
+    };
+    platform::on_visible(wake);
+    platform::on_focus(wake);
     spawn(async move {
         while !*outdated.peek() {
             platform::sleep_ms(INTERVAL_MS).await;
@@ -45,7 +53,10 @@ fn start(outdated: Signal<bool>) {
 }
 
 #[cfg(not(feature = "web"))]
-fn start(_outdated: Signal<bool>) {}
+fn start(_outdated: Signal<bool>, _wakes: Signal<u32>) {}
+
+#[cfg(not(feature = "web"))]
+async fn check(_outdated: Signal<bool>) {}
 
 #[cfg(feature = "web")]
 async fn check(mut outdated: Signal<bool>) {
