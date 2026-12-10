@@ -26,6 +26,7 @@ mod location_hint;
 mod managed_groups;
 mod map;
 mod messages;
+mod modal;
 pub mod people;
 mod person_steering;
 mod profiles;

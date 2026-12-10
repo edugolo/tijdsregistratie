@@ -104,8 +104,10 @@ async function linkDeviceAndEnroll(
   takeShots: boolean,
 ): Promise<Device> {
   const page = admin.page;
-  // The row opens the detail panel, which holds "Toestel koppelen".
-  await row(page, fullName).getByRole('button').click();
+  // The row opens the person's modal, which holds "Toestel koppelen" (a new person's opens by itself).
+  const person = page.getByRole('dialog');
+  if (!(await person.isVisible())) await row(page, fullName).getByRole('button').click();
+  await expect(person.getByRole('heading', { name: fullName })).toBeVisible();
   await page.getByRole('button', { name: 'Toestel koppelen' }).click();
 
   // Step-up: confirm with the passkey before the code is made, unless an earlier check is still fresh.
@@ -144,6 +146,7 @@ async function linkDeviceAndEnroll(
   // The manager page polls and flips to "Gekoppeld".
   await expect(page.getByText('Gekoppeld').first()).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: 'Klaar' }).click();
+  await person.getByRole('button', { name: 'Sluiten' }).click();
   await expect(row(page, fullName).getByText('Gekoppeld')).toBeVisible();
   return phone;
 }
@@ -402,24 +405,32 @@ test('7b. admin adds and edits a school in Instellingen', async () => {
   await shot(page, '15-admin-sites-390');
   await page.setViewportSize({ width: 1280, height: 720 });
 
-  // Edit opens that school; switching to a new one replaces the form.
+  // Edit opens that school in a modal; the page behind it is inert.
   await page.getByRole('button', { name: 'Bewerken: Tweede School' }).click();
-  await expect(page.getByRole('heading', { name: 'Vestiging bewerken: Tweede School' })).toBeVisible();
+  const siteDialog = page.getByRole('dialog');
+  await expect(siteDialog.getByRole('heading', { name: 'Vestiging bewerken: Tweede School' })).toBeVisible();
   await expect(page.getByLabel('Adres')).toHaveValue('Voorbeeldlaan 2');
+  await siteDialog.getByRole('button', { name: 'Annuleren' }).click();
+  await expect(siteDialog).toHaveCount(0);
   await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
-  await expect(page.getByRole('heading', { name: 'Nieuwe vestiging' })).toBeVisible();
+  await expect(siteDialog.getByRole('heading', { name: 'Nieuwe vestiging' })).toBeVisible();
   await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('');
+  await siteDialog.getByRole('button', { name: 'Annuleren' }).click();
+  await expect(siteDialog).toHaveCount(0);
 
-  // Unsaved changes are only discarded after confirmation.
+  // Unsaved changes are only discarded after confirmation, asked in the footer of the modal.
   await page.getByRole('button', { name: 'Bewerken: Tweede School' }).click();
   await page.getByLabel('Naam', { exact: true }).fill('Tweede School bis');
-  await page.getByRole('button', { name: 'Vestiging toevoegen' }).click();
-  await expect(page.getByRole('button', { name: 'Wijzigingen weggooien' })).toBeVisible();
-  await page.getByRole('button', { name: 'Verder bewerken' }).click();
+  await siteDialog.getByRole('button', { name: 'Annuleren' }).click();
+  await expect(siteDialog.getByRole('button', { name: 'Weggooien' })).toBeVisible();
+  await siteDialog.getByRole('button', { name: 'Verder bewerken' }).click();
   await expect(page.getByLabel('Naam', { exact: true })).toHaveValue('Tweede School bis');
-  await page.getByRole('button', { name: 'Opslaan' }).click();
+  await page.keyboard.press('Escape');
+  await expect(siteDialog.getByRole('button', { name: 'Weggooien' })).toBeVisible();
+  await siteDialog.getByRole('button', { name: 'Verder bewerken' }).click();
+  await siteDialog.getByRole('button', { name: 'Opslaan' }).click();
   await expect(row(page, 'Tweede School bis')).toBeVisible();
-  await expect(page.getByRole('heading', { name: /Vestiging bewerken/ })).toHaveCount(0);
+  await expect(siteDialog).toHaveCount(0);
 });
 
 test('7b2. a school added in Instellingen can be chosen for a new person without reloading', async () => {
@@ -468,12 +479,13 @@ test('7c. admin adds an HR person (personeelsdienst) without a school', async ()
   await expect(hr).toBeVisible();
   await expect(hr).toContainText('Personeelsdienst');
   await expect(hr).not.toContainText('Basisschool Voorbeeld');
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('heading', { name: 'Hanne Personeel' })).toBeVisible();
   await expect(panel).toContainText('Personeelsdienst');
   await expect(panel.locator('header p')).not.toContainText('·');
 
   // An admin who is also manager of a school shows "Beheerder" only, not the school.
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
   await row(page, 'Beheerder Test').getByRole('button').click();
   await expect(panel.locator('header p')).toHaveText('Beheerder');
 });
@@ -694,7 +706,7 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
 
   // Where Jonas's flagged registration happened: distance and direction, drawn as SVG.
   await card('Jonas Test').locator('button.st-link').click();
-  const where = page.locator('aside.st-panel');
+  const where = page.getByRole('dialog');
   const hint = /^(\d+ m|\d+,\d km) ten (noord|zuid|oost|west)\w* van Basisschool Voorbeeld \(straal \d+ m, nauwkeurigheid 10 m\)$/;
   await expect(where.getByText(hint)).toBeVisible();
   await expect(where.getByRole('img', { name: hint })).toBeVisible();
@@ -709,7 +721,7 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
 
   // Amira started without a location and never stopped: the admin adds the missing stop.
   await card('Amira Test').locator('button.st-link').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('heading', { name: 'Amira Test' })).toBeVisible();
   await expect(panel.getByText('Geen locatie')).toBeVisible();
   await panel.getByRole('button', { name: 'Ontbrekende start/stop toevoegen' }).click();
@@ -807,7 +819,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   const { page } = admin;
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('heading', { name: 'Contract' })).toBeVisible();
   await panel.locator('#contract-day-0').fill('7:36');
   await panel.locator('#contract-day-1').fill('x');
@@ -852,6 +864,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await shot(page, '23-admin-person-contract');
 
   // Taken by someone else.
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
   await row(page, 'Amira Test').getByRole('button').click();
   await panel.locator('#payroll-number').fill('p-100');
   await panel.getByRole('button', { name: 'Personeelsnummer opslaan' }).click();
@@ -868,6 +881,7 @@ test('7f. admin sets a contract type, contract, payroll number and cost centre',
   await expect(page.getByRole('status').filter({ hasText: 'Opgeslagen' })).toBeVisible();
   await page.getByRole('button', { name: 'Bewerken: Basisschool Voorbeeld' }).click();
   await expect(page.getByLabel('Kostenplaats')).toHaveValue('KP-1');
+  await page.getByRole('dialog').getByRole('button', { name: 'Annuleren' }).click();
 
   // Contract types are made under Instellingen, then chosen per person in the panel.
   await page.getByRole('button', { name: 'Contracttypes', exact: true }).click();
@@ -975,7 +989,7 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
     await preview.click();
     await problems.getByRole('button', { name, exact: true }).click();
     await expect(page).toHaveURL(/\/beheer\/mensen\?open=/);
-    const panel = page.locator('aside.st-panel');
+    const panel = page.getByRole('dialog');
     await expect(panel.getByRole('heading', { name })).toBeVisible();
     await panel.locator('#payroll-number').fill(`P-20${index}`);
     await panel.getByRole('button', { name: 'Personeelsnummer opslaan' }).click();
@@ -1018,11 +1032,12 @@ test('7g. HR or admin exports: problems first, then preview and download, then v
   await expect(bar).toContainText('Gevalideerd door Beheerder Test op');
   await shot(page, '34-admin-reopen-exported-warning');
   await warning.getByRole('button', { name: 'Toch heropenen' }).click();
-  await warning.getByRole('button', { name: 'Heropenen', exact: true }).click();
-  await expect(warning.getByText('Geef een reden van 3 tot 500 tekens.')).toBeVisible();
-  await warning.locator('#reopen-exported-reason').fill('Loonadministratie meldde een fout');
+  const reopenDialog = page.getByRole('dialog');
+  await reopenDialog.getByRole('button', { name: 'Heropenen', exact: true }).click();
+  await expect(reopenDialog.getByText('Geef een reden van 3 tot 500 tekens.')).toBeVisible();
+  await reopenDialog.locator('#reopen-exported-reason').fill('Loonadministratie meldde een fout');
   await shot(page, '35-admin-reopen-exported-reason');
-  await warning.getByRole('button', { name: 'Heropenen', exact: true }).click();
+  await reopenDialog.getByRole('button', { name: 'Heropenen', exact: true }).click();
   await expect(bar).toContainText('Niet gevalideerd');
   await expect(warning).toHaveCount(0);
   // Validate again, so the later scenarios start from the same state.
@@ -1110,13 +1125,14 @@ test('7i. admin makes an API key, sees it once, uses it and revokes it', async (
   await expect(page.getByRole('link', { name: 'API-documentatie' })).toHaveAttribute('target', '_blank');
 
   await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
-  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  const keyDialog = page.getByRole('dialog');
+  await keyDialog.getByRole('button', { name: 'Sleutel aanmaken' }).click();
   await expect(page.getByText('Geef een naam van 1 tot 100 tekens.')).toBeVisible();
   await page.getByLabel('Naam', { exact: true }).fill('Loonsync e2e');
-  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await keyDialog.getByRole('button', { name: 'Sleutel aanmaken' }).click();
   await expect(page.getByText('Kies minstens één recht.')).toBeVisible();
   await page.getByRole('checkbox', { name: /Mensen lezen/ }).check();
-  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await keyDialog.getByRole('button', { name: 'Sleutel aanmaken' }).click();
 
   const secret = page.locator('#new-api-key');
   await expect(secret).toBeVisible();
@@ -1173,7 +1189,7 @@ test('7j. admin sets "Geen start na" to a time that has passed: an employee with
   // Contract time on today's weekday: only then a missing start counts.
   await openPeople(page);
   await row(page, 'Noor Test').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   const weekday = await page.evaluate(() =>
     ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(
       new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Brussels', weekday: 'short' }).format(new Date()),
@@ -1251,7 +1267,7 @@ test('7k. a manager can manage several schools and a school can have several man
 
   // Mira also manages the second school: the school is added with her role, nothing is replaced.
   await row(page, 'Mira Meester').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
   await panel.getByRole('button', { name: second, exact: true }).click();
   await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -1288,6 +1304,7 @@ test('7k. a manager can manage several schools and a school can have several man
   await expect(panel.getByRole('button', { name: second, exact: true })).toHaveAttribute('aria-pressed', 'false');
   await expect(panel.getByRole('button', { name: first, exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(row(page, 'Mira Meester')).toContainText('Verantwoordelijke');
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
   await filter.getByRole('button', { name: second, exact: true }).click();
   await expect(row(page, 'Mira Meester')).toHaveCount(0);
 });
@@ -1302,7 +1319,7 @@ test('7l. an early stop with contract time: the employee may say why, the manage
   // Contract time on today's weekday, so that stopping right after the start is far too early.
   await openPeople(page);
   await row(page, 'Lotte Test').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   const weekday = await page.evaluate(() =>
     ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(
       new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Brussels', weekday: 'short' }).format(new Date()),
@@ -1347,7 +1364,7 @@ test('7l. an early stop with contract time: the employee may say why, the manage
     .filter({ hasText: 'Lotte Test' })
     .locator('button.st-link')
     .click();
-  const day = page.locator('aside.st-panel');
+  const day = page.getByRole('dialog');
   await expect(day.getByText(/^7 u 3\d vroeger gestopt$/)).toBeVisible();
   await expect(day.getByText('Dokter').first()).toBeVisible();
   await shot(page, '41-admin-hours-early-stop');
@@ -1732,7 +1749,7 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   await page.getByLabel('Naam', { exact: true }).fill('Fout Toegevoegd');
   await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
   await expect(row(page, 'Fout Toegevoegd')).toBeVisible();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('heading', { name: 'Fout Toegevoegd' })).toBeVisible();
 
   // Removing a school link is asked first, naming the school; focus lands on "Nee". An employee
@@ -1776,41 +1793,38 @@ test('7u. admin removes a person added by mistake; one with registrations is kep
   await expect(row(page, 'Fatima Test')).toBeVisible();
 });
 
-test('7v. unsaved input asks before it is lost: nav tab, other person, then the browser itself', async () => {
+test('7v. unsaved input asks before it is lost: closing the modal, Escape, then the browser itself', async () => {
   const { page } = admin;
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   const week = panel.locator('#contract-day-2');
   await expect(panel.getByRole('heading', { name: 'Contract' })).toBeVisible();
   const saved = await week.inputValue();
-  const dialog = page.getByRole('alertdialog');
-  const keep = dialog.getByRole('button', { name: 'Verder bewerken', exact: true });
+  const question = panel.getByText('Wijzigingen weggooien?');
+  const keep = panel.getByRole('button', { name: 'Verder bewerken', exact: true });
 
-  // Nothing typed yet: tabs switch without a question.
-  await page.getByRole('link', { name: 'Uren', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Uren', exact: true })).toBeVisible();
-  await page.getByRole('link', { name: 'Mensen', exact: true }).click();
+  // Nothing typed yet: the modal closes without a question, and focus returns to the row.
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(row(page, 'Fatima Test').getByRole('button')).toBeFocused();
   await row(page, 'Fatima Test').getByRole('button').click();
 
-  // Typing in the contract and leaving through a tab asks first; "Verder bewerken" keeps the text.
+  // Typing in the contract and closing asks first, in the footer of the modal itself.
   await week.fill('1:23');
-  await page.getByRole('link', { name: 'Uren', exact: true }).click();
-  await expect(dialog).toContainText(
-    'Je hebt wijzigingen aangebracht die nog niet opgeslagen zijn. Wil je de pagina verlaten zonder op te slaan?',
-  );
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
+  await expect(question).toBeVisible();
   await shot(page, '53-admin-unsaved-changes');
   await keep.click();
-  await expect(dialog).toHaveCount(0);
-  await expect(page).toHaveURL(/\/beheer\/mensen/);
+  await expect(question).toHaveCount(0);
   await expect(week).toHaveValue('1:23');
 
-  // Another person and closing the panel ask too.
-  await row(page, 'Amira Test').getByRole('button').click();
-  await expect(dialog).toBeVisible();
+  // Escape and a press on the backdrop ask too.
+  await page.keyboard.press('Escape');
+  await expect(question).toBeVisible();
   await keep.click();
-  await panel.getByRole('button', { name: 'Sluiten' }).click();
-  await expect(dialog).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(question).toBeVisible();
   await keep.click();
   await expect(week).toHaveValue('1:23');
 
@@ -1823,43 +1837,41 @@ test('7v. unsaved input asks before it is lost: nav tab, other person, then the 
   await prompt.dismiss();
   await expect(week).toHaveValue('1:23');
 
-  // "Wijzigingen weggooien" goes on to where the person wanted to go.
-  await page.getByRole('link', { name: 'Uren', exact: true }).click();
-  await dialog.getByRole('button', { name: 'Wijzigingen weggooien', exact: true }).click();
-  await expect(page).toHaveURL(/\/beheer\/uren/);
-  await expect(page.getByRole('heading', { name: 'Uren', exact: true })).toBeVisible();
-  await openPeople(page);
+  // "Weggooien" closes the modal; what was typed is gone when it opens again.
+  await page.keyboard.press('Escape');
+  await panel.getByRole('button', { name: 'Weggooien', exact: true }).click();
+  await expect(panel).toHaveCount(0);
   await row(page, 'Fatima Test').getByRole('button').click();
   await expect(week).toHaveValue(saved);
 });
 
-test('7v2. a typed settings form asks before another settings section opens', async () => {
+test('7v2. a typed settings form asks before its modal closes', async () => {
   const { page } = admin;
   await page.goto('/beheer/instellingen');
   await page.getByRole('button', { name: 'Sturingsgroepen', exact: true }).click();
   await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
-  const name = page.getByLabel('Naam', { exact: true });
-  const dialog = page.getByRole('alertdialog');
+  const dialog = page.getByRole('dialog');
+  const name = dialog.getByLabel('Naam', { exact: true });
+  const question = dialog.getByText('Wijzigingen weggooien?');
 
-  // Nothing typed yet: the section switches without a question.
-  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Vestigingen', exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Sturingsgroepen', exact: true }).click();
+  // Nothing typed yet: "Annuleren" closes it without a question.
+  await dialog.getByRole('button', { name: 'Annuleren' }).click();
+  await expect(dialog).toHaveCount(0);
   await page.getByRole('button', { name: 'Nieuwe sturingsgroep' }).click();
 
-  // Typed: the other section asks first; "Verder bewerken" keeps the text.
+  // Typed: closing asks first; "Verder bewerken" keeps the text.
   await name.fill('Nog niet bewaard');
-  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
-  await expect(dialog).toContainText('Je hebt wijzigingen aangebracht die nog niet opgeslagen zijn.');
+  await dialog.getByRole('button', { name: 'Annuleren' }).click();
+  await expect(question).toBeVisible();
   await dialog.getByRole('button', { name: 'Verder bewerken', exact: true }).click();
-  await expect(dialog).toHaveCount(0);
+  await expect(question).toHaveCount(0);
   await expect(name).toHaveValue('Nog niet bewaard');
 
-  // Discarding goes on to the section that was asked for.
-  await page.getByRole('button', { name: 'Vestigingen', exact: true }).click();
-  await dialog.getByRole('button', { name: 'Wijzigingen weggooien', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Vestigingen', exact: true })).toBeVisible();
-  await expect(name).toHaveCount(0);
+  // Discarding closes the modal.
+  await dialog.getByRole('button', { name: 'Annuleren' }).click();
+  await dialog.getByRole('button', { name: 'Weggooien', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
 });
 
 test('7w. admin sets up steering groups and links Fatima: a confirmation each time, the API shows the codes', async ({
@@ -1896,7 +1908,7 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   // Fatima works at two schools.
   await openPeople(page);
   await row(page, 'Fatima Test').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('heading', { name: 'Sturingsgroepen', exact: true })).toBeVisible();
   const secondSchool = panel.getByRole('button', { name: second, exact: true });
   // Start from a known state: Fatima works at the second school (linked here when she did not),
@@ -1945,7 +1957,7 @@ test('7w. admin sets up steering groups and links Fatima: a confirmation each ti
   await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
   await page.getByLabel('Naam', { exact: true }).fill('Sturing e2e');
   await page.getByRole('checkbox', { name: /Mensen lezen/ }).check();
-  await page.getByRole('button', { name: 'Sleutel aanmaken' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Sleutel aanmaken' }).click();
   const key = await page.locator('#new-api-key').inputValue();
   const auth = { Authorization: `Bearer ${key}` };
   const people = await (await request.get(origin() + '/api/v1/people', { headers: auth })).json();
@@ -2071,7 +2083,7 @@ test('7y. admin makes a manager responsible for a steering group: asked before i
   await addManager(page, 'Gert Groepsbeheer', 'Basisschool Voorbeeld');
   await openPeople(page);
   await row(page, 'Gert Groepsbeheer').getByRole('button').click();
-  const panel = page.locator('aside.st-panel');
+  const panel = page.getByRole('dialog');
   await expect(panel.getByRole('heading', { name: 'Verantwoordelijke van sturingsgroepen' })).toBeVisible();
   await expect(
     panel.getByText('Ziet en controleert de uren van iedereen in deze sturingsgroepen, ook op andere vestigingen.'),

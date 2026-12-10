@@ -115,39 +115,59 @@ fn call(action: &Action) {
 
 /// Handle of the staff layout's guard, for the screens below it.
 #[derive(Clone, Copy)]
-pub struct UnsavedGuard(Signal<Guard<Action>>);
+pub struct UnsavedGuard {
+    state: Signal<Guard<Action>>,
+    /// How many modals are open: they ask in their own footer, see [`Self::is_waiting`].
+    modals: Signal<usize>,
+}
 
 impl UnsavedGuard {
     pub fn is_dirty(self) -> bool {
-        self.0.read().is_dirty()
+        self.state.read().is_dirty()
     }
 
-    fn is_waiting(self) -> bool {
-        self.0.read().is_waiting()
+    /// An action waits for the decision to discard.
+    pub(super) fn is_waiting(self) -> bool {
+        self.state.read().is_waiting()
+    }
+
+    /// A modal is open: the page behind it is inert, so it asks in its footer, not in
+    /// [`GuardDialog`].
+    pub(super) fn modal_is_open(self) -> bool {
+        *self.modals.read() > 0
+    }
+
+    pub(super) fn set_modal_open(mut self, open: bool) {
+        let mut modals = self.modals.write();
+        *modals = if open {
+            *modals + 1
+        } else {
+            modals.saturating_sub(1)
+        };
     }
 
     fn set(mut self, source: &'static str, dirty: bool) {
-        self.0.write().set(source, dirty);
+        self.state.write().set(source, dirty);
     }
 
     /// Runs `action` now, or after the person agreed to discard the unsaved changes.
     pub fn run(mut self, action: impl FnMut() + 'static) {
         let action: Action = Rc::new(RefCell::new(action));
-        let now = self.0.write().request(action);
+        let now = self.state.write().request(action);
         if let Some(action) = now {
             call(&action);
         }
     }
 
-    fn discard(mut self) {
-        let action = self.0.write().discard();
+    pub(super) fn discard(mut self) {
+        let action = self.state.write().discard();
         if let Some(action) = action {
             call(&action);
         }
     }
 
-    fn keep(mut self) {
-        self.0.write().keep();
+    pub(super) fn keep(mut self) {
+        self.state.write().keep();
     }
 }
 
@@ -171,7 +191,8 @@ fn init_browser() {}
 /// before the page is left while something is unsaved.
 pub fn use_unsaved_guard_provider() -> UnsavedGuard {
     let state = use_signal(Guard::default);
-    let guard = use_context_provider(|| UnsavedGuard(state));
+    let modals = use_signal(|| 0);
+    let guard = use_context_provider(|| UnsavedGuard { state, modals });
     use_hook(init_browser);
     use_effect(move || sync_browser(guard.is_dirty()));
     use_drop(|| sync_browser(false));
@@ -192,7 +213,7 @@ pub fn use_unsaved(source: &'static str, dirty: impl Fn() -> bool + 'static) {
 
 /// The question to discard unsaved changes, in the page's own place (a panel).
 #[component]
-pub fn DiscardNotice(on_discard: EventHandler<()>, on_keep: EventHandler<()>) -> Element {
+fn DiscardNotice(on_discard: EventHandler<()>, on_keep: EventHandler<()>) -> Element {
     rsx! {
         div { class: "st-notice st-notice-warn", role: "alertdialog", aria_label: fl!(LANGUAGE_LOADER, "discard-title"),
             Icon { kind: IconKind::Alert, size: 20 }
@@ -217,11 +238,12 @@ pub fn DiscardNotice(on_discard: EventHandler<()>, on_keep: EventHandler<()>) ->
     }
 }
 
-/// The question for an action that waits in the staff layout's guard, above everything else.
+/// The question for an action that waits in the staff layout's guard, above everything else. An
+/// open modal asks in its own footer instead.
 #[component]
 pub fn GuardDialog() -> Element {
     let guard = use_unsaved_guard();
-    if !guard.is_waiting() {
+    if !guard.is_waiting() || guard.modal_is_open() {
         return rsx! {};
     }
     rsx! {

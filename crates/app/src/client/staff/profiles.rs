@@ -13,6 +13,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
+use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
 use super::unsaved::{text_changed, use_unsaved};
 use crate::api::export::{deactivate_profile, export_profiles, save_custom_profile};
@@ -46,23 +47,21 @@ pub fn ProfilesSection() -> Element {
         h2 { {fl!(LANGUAGE_LOADER, "profiles-title")} }
         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "profiles-intro")} }
         ErrorNotice { message }
-        if draft().is_none() {
-            div { class: "st-inline",
-                button {
-                    class: "st-btn st-btn-tonal",
-                    r#type: "button",
-                    onclick: move |_| {
-                        draft
-                            .set(
-                                Some(Draft {
-                                    id: None,
-                                    name: String::new(),
-                                    toml: String::new(),
-                                }),
-                            );
-                    },
-                    {fl!(LANGUAGE_LOADER, "profiles-new-title")}
-                }
+        div { class: "st-inline",
+            button {
+                class: "st-btn st-btn-tonal",
+                r#type: "button",
+                onclick: move |_| {
+                    draft
+                        .set(
+                            Some(Draft {
+                                id: None,
+                                name: String::new(),
+                                toml: String::new(),
+                            }),
+                        );
+                },
+                {fl!(LANGUAGE_LOADER, "profiles-new-title")}
             }
         }
         if let Some(current) = draft() {
@@ -195,163 +194,168 @@ fn ProfileEditor(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandl
         fl!(LANGUAGE_LOADER, "profiles-new-title")
     };
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            aria_label: "{title}",
-            onsubmit: move |e| {
-                e.prevent_default();
-                let trimmed = name.read().trim().to_string();
-                let length = trimmed.chars().count();
-                if length == 0 || length > NAME_MAX_CHARS {
-                    name_problem.set(true);
-                    return;
-                }
-                name_problem.set(false);
-                problems.set(Vec::new());
-                busy.set(true);
-                let text = toml.read().clone();
-                spawn(async move {
-                    let mut message = message;
-                    message.set(None);
-                    match save_custom_profile(id, trimmed, text).await {
-                        Ok(_) => on_saved.call(()),
-                        Err(e) => {
-                            let found = profile_messages(&e);
-                            if error_code(&e) == Some(400) {
-                                problems
-                                    .set(
-                                        if found.is_empty() {
-                                            vec![ProfileMessage::plain(fl!(LANGUAGE_LOADER, "profiles-err-toml"))]
-                                        } else {
-                                            found
-                                        },
-                                    );
-                            } else {
-                                report_error(&e, message);
-                            }
-                        }
-                    }
-                    busy.set(false);
-                });
-            },
-            h3 { "{title}" }
-            ErrorNotice { message }
-            Field {
-                control_id: "profile-name",
-                label: fl!(LANGUAGE_LOADER, "profiles-name"),
-                error: name_problem().then(|| fl!(LANGUAGE_LOADER, "profiles-err-name")),
-                input {
-                    id: "profile-name",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    value: "{name}",
-                    aria_invalid: name_problem(),
-                    aria_describedby: name_problem().then(|| error_id("profile-name")),
-                    oninput: move |e| name.set(e.value()),
-                }
-            }
-            div { class: "st-field",
-                label { class: "st-btn st-btn-tonal st-file-pick",
-                    {fl!(LANGUAGE_LOADER, "profiles-file-pick")}
-                    input {
-                        id: "profile-file",
-                        class: "st-visually-hidden",
-                        r#type: "file",
-                        accept: ".toml,text/plain",
-                        aria_describedby: file_problem().map(|_| error_id("profile-file")),
-                        onchange: move |e| {
-                            let Some(file) = e.files().into_iter().next() else {
-                                return;
-                            };
-                            spawn(async move {
-                                loaded_file.set(None);
-                                file_problem.set(None);
-                                let read = if profile_file_size_ok(file.size()) {
-                                    match file.read_bytes().await {
-                                        Ok(bytes) => decode_profile_file(&bytes),
-                                        Err(_) => Err(ProfileFileError::NotUtf8),
-                                    }
-                                } else {
-                                    Err(ProfileFileError::TooLarge)
-                                };
-                                match read {
-                                    Ok(text) => {
-                                        let file_name = file.name();
-                                        if name.read().trim().is_empty() {
-                                            let found = profile_name_from_toml(&text)
-                                                .or_else(|| profile_name_from_file_name(&file_name));
-                                            if let Some(found) = found {
-                                                name.set(found);
-                                                name_problem.set(false);
-                                            }
-                                        }
-                                        toml.set(text);
-                                        loaded_file.set(Some(file_name));
-                                    }
-                                    Err(problem) => file_problem.set(Some(problem)),
-                                }
-                            });
-                        },
-                    }
-                }
-                if let Some(problem) = file_problem() {
-                    span { class: "st-error", id: error_id("profile-file"), role: "alert",
-                        Icon { kind: IconKind::Alert, size: 14 }
-                        {
-                            match problem {
-                                ProfileFileError::TooLarge => fl!(LANGUAGE_LOADER, "profiles-err-file-large"),
-                                ProfileFileError::NotUtf8 => fl!(LANGUAGE_LOADER, "profiles-err-file-read"),
-                            }
-                        }
-                    }
-                }
-                if let Some(file_name) = loaded_file() {
-                    p { class: "st-sub", role: "status",
-                        {fl!(LANGUAGE_LOADER, "profiles-file-loaded", file = file_name)}
-                    }
-                }
-            }
-            Field {
-                control_id: "profile-toml",
-                label: fl!(LANGUAGE_LOADER, "profiles-toml"),
-                textarea {
-                    placeholder: fl!(LANGUAGE_LOADER, "profiles-toml-placeholder"),
-                    id: "profile-toml",
-                    class: "st-input st-textarea st-code",
-                    rows: "18",
-                    spellcheck: "false",
-                    autocomplete: "off",
-                    value: "{toml}",
-                    oninput: move |e| toml.set(e.value()),
-                }
-            }
-            if !problems.read().is_empty() {
-                div { class: "st-notice st-notice-warn", role: "alert",
-                    Icon { kind: IconKind::Alert, size: 20 }
-                    div { class: "st-form",
-                        h3 { {fl!(LANGUAGE_LOADER, "profiles-problems-title")} }
-                        ul { class: "st-issues",
-                            for (index, problem) in problems.read().iter().enumerate() {
-                                li { key: "{index}",
-                                    "{problem.text}"
-                                    if let Some(detail) = &problem.detail {
-                                        pre { class: "st-issue-detail", "{detail}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "st-inline",
-                button { class: "st-btn", r#type: "submit", disabled: busy(), {fl!(LANGUAGE_LOADER, "profiles-save")} }
+        Modal {
+            title,
+            size: ModalSize::Large,
+            on_close: on_cancel,
+            footer: rsx! {
                 button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "profiles-cancel")}
+                    class: "st-btn",
+                    r#type: "submit",
+                    form: "profile-form",
+                    disabled: busy(),
+                    {fl!(LANGUAGE_LOADER, "profiles-save")}
+                }
+            },
+            form {
+                id: "profile-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let trimmed = name.read().trim().to_string();
+                    let length = trimmed.chars().count();
+                    if length == 0 || length > NAME_MAX_CHARS {
+                        name_problem.set(true);
+                        return;
+                    }
+                    name_problem.set(false);
+                    problems.set(Vec::new());
+                    busy.set(true);
+                    let text = toml.read().clone();
+                    spawn(async move {
+                        let mut message = message;
+                        message.set(None);
+                        match save_custom_profile(id, trimmed, text).await {
+                            Ok(_) => on_saved.call(()),
+                            Err(e) => {
+                                let found = profile_messages(&e);
+                                if error_code(&e) == Some(400) {
+                                    problems
+                                        .set(
+                                            if found.is_empty() {
+                                                vec![ProfileMessage::plain(fl!(LANGUAGE_LOADER, "profiles-err-toml"))]
+                                            } else {
+                                                found
+                                            },
+                                        );
+                                } else {
+                                    report_error(&e, message);
+                                }
+                            }
+                        }
+                        busy.set(false);
+                    });
+                },
+                ErrorNotice { message }
+                Field {
+                    control_id: "profile-name",
+                    label: fl!(LANGUAGE_LOADER, "profiles-name"),
+                    error: name_problem().then(|| fl!(LANGUAGE_LOADER, "profiles-err-name")),
+                    input {
+                        id: "profile-name",
+                        autofocus: true,
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        value: "{name}",
+                        aria_invalid: name_problem(),
+                        aria_describedby: name_problem().then(|| error_id("profile-name")),
+                        oninput: move |e| name.set(e.value()),
+                    }
+                }
+                div { class: "st-field",
+                    label { class: "st-btn st-btn-tonal st-file-pick",
+                        {fl!(LANGUAGE_LOADER, "profiles-file-pick")}
+                        input {
+                            id: "profile-file",
+                            class: "st-visually-hidden",
+                            r#type: "file",
+                            accept: ".toml,text/plain",
+                            aria_describedby: file_problem().map(|_| error_id("profile-file")),
+                            onchange: move |e| {
+                                let Some(file) = e.files().into_iter().next() else {
+                                    return;
+                                };
+                                spawn(async move {
+                                    loaded_file.set(None);
+                                    file_problem.set(None);
+                                    let read = if profile_file_size_ok(file.size()) {
+                                        match file.read_bytes().await {
+                                            Ok(bytes) => decode_profile_file(&bytes),
+                                            Err(_) => Err(ProfileFileError::NotUtf8),
+                                        }
+                                    } else {
+                                        Err(ProfileFileError::TooLarge)
+                                    };
+                                    match read {
+                                        Ok(text) => {
+                                            let file_name = file.name();
+                                            if name.read().trim().is_empty() {
+                                                let found = profile_name_from_toml(&text)
+                                                    .or_else(|| profile_name_from_file_name(&file_name));
+                                                if let Some(found) = found {
+                                                    name.set(found);
+                                                    name_problem.set(false);
+                                                }
+                                            }
+                                            toml.set(text);
+                                            loaded_file.set(Some(file_name));
+                                        }
+                                        Err(problem) => file_problem.set(Some(problem)),
+                                    }
+                                });
+                            },
+                        }
+                    }
+                    if let Some(problem) = file_problem() {
+                        span { class: "st-error", id: error_id("profile-file"), role: "alert",
+                            Icon { kind: IconKind::Alert, size: 14 }
+                            {
+                                match problem {
+                                    ProfileFileError::TooLarge => fl!(LANGUAGE_LOADER, "profiles-err-file-large"),
+                                    ProfileFileError::NotUtf8 => fl!(LANGUAGE_LOADER, "profiles-err-file-read"),
+                                }
+                            }
+                        }
+                    }
+                    if let Some(file_name) = loaded_file() {
+                        p { class: "st-sub", role: "status",
+                            {fl!(LANGUAGE_LOADER, "profiles-file-loaded", file = file_name)}
+                        }
+                    }
+                }
+                Field {
+                    control_id: "profile-toml",
+                    label: fl!(LANGUAGE_LOADER, "profiles-toml"),
+                    textarea {
+                        placeholder: fl!(LANGUAGE_LOADER, "profiles-toml-placeholder"),
+                        id: "profile-toml",
+                        class: "st-input st-textarea st-code",
+                        rows: "18",
+                        spellcheck: "false",
+                        autocomplete: "off",
+                        value: "{toml}",
+                        oninput: move |e| toml.set(e.value()),
+                    }
+                }
+                if !problems.read().is_empty() {
+                    div { class: "st-notice st-notice-warn", role: "alert",
+                        Icon { kind: IconKind::Alert, size: 20 }
+                        div { class: "st-form",
+                            h3 { {fl!(LANGUAGE_LOADER, "profiles-problems-title")} }
+                            ul { class: "st-issues",
+                                for (index, problem) in problems.read().iter().enumerate() {
+                                    li { key: "{index}",
+                                        "{problem.text}"
+                                        if let Some(detail) = &problem.detail {
+                                            pre { class: "st-issue-detail", "{detail}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

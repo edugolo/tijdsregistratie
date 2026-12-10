@@ -48,7 +48,7 @@ pub fn ManagedGroupsSection(
     let mut pending = use_signal(|| None::<Uuid>);
     let message = use_signal(|| None::<String>);
     rsx! {
-        section { class: "st-panel-section",
+        section { class: "st-modal-section",
             h3 { {fl!(LANGUAGE_LOADER, "steering-managed-title")} }
             p { class: "st-sub", {fl!(LANGUAGE_LOADER, "steering-managed-hint")} }
             ErrorNotice { message }

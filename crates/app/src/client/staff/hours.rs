@@ -21,6 +21,7 @@ use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
 use super::location_hint::LocationHint;
 use super::map::matches_query;
+use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
 use super::timing::{date_label, local_ms, time_label, today_date};
 use super::unsaved::{text_changed, use_unsaved, use_unsaved_guard};
@@ -238,7 +239,6 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             .find(|p| p.person_id == id)
             .map(|p| (id, p.name.clone(), date))
     });
-    let panel_open = open_day.is_some();
     let range_now = range();
     let custom_error = preset() == Preset::Custom && range_now.is_none();
     let site_name = site().and_then(|id| {
@@ -400,48 +400,44 @@ fn HoursOverview(tabs: Element, focus: Option<Focus>) -> Element {
             } else if site().is_none() && range_now.is_some() {
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-pick-school")} }
             }
-            div { class: if panel_open { "st-split st-split-open" } else { "st-split" },
-                div { class: "st-split-main",
-                    if !custom_error {
-                        if data.is_some() {
-                            if people.is_empty() {
-                                p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-empty")} }
-                            }
-                            div { class: "st-hours-people",
-                                for person in people {
-                                    PersonHours {
-                                        key: "{person.person_id}",
-                                        selected: selected().and_then(|(id, date)| {
-                                            (id == person.person_id).then_some(date)
-                                        }),
-                                        person,
-                                        on_open: move |target| {
-                                            if selected() != Some(target) {
-                                                guard.run(move || selected.set(Some(target)));
-                                            }
-                                        },
+            if !custom_error {
+                if data.is_some() {
+                    if people.is_empty() {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-empty")} }
+                    }
+                    div { class: "st-hours-people",
+                        for person in people {
+                            PersonHours {
+                                key: "{person.person_id}",
+                                selected: selected().and_then(|(id, date)| {
+                                    (id == person.person_id).then_some(date)
+                                }),
+                                person,
+                                on_open: move |target| {
+                                    if selected() != Some(target) {
+                                        guard.run(move || selected.set(Some(target)));
                                     }
-                                }
+                                },
                             }
-                        } else if loaded.failed() {
-                            p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} }
-                        } else {
-                            Skeleton { rows: 6 }
                         }
                     }
+                } else if loaded.failed() {
+                    p { class: "st-sub", role: "alert", {fl!(LANGUAGE_LOADER, "staff-err-generic")} }
+                } else {
+                    Skeleton { rows: 6 }
                 }
-                if let Some((person_id, name, date)) = open_day {
-                    DayPanel {
-                        key: "{person_id}-{date}",
-                        person_id,
-                        name,
-                        date,
-                        site: site(),
-                        generation,
-                        can_reopen: ctx.can_view_all_sites(),
-                        on_close: move |_| guard.run(move || selected.set(None)),
-                        on_changed: move |_| reload(),
-                    }
+            }
+            if let Some((person_id, name, date)) = open_day {
+                DayPanel {
+                    key: "{person_id}-{date}",
+                    person_id,
+                    name,
+                    date,
+                    site: site(),
+                    generation,
+                    can_reopen: ctx.can_view_all_sites(),
+                    on_close: move |_| selected.set(None),
+                    on_changed: move |_| reload(),
                 }
             }
         }
@@ -762,85 +758,87 @@ fn ValidationBar(
                         p { {exported_warning(&batches)} }
                         if ctx.is_admin {
                             if let Some((a, b)) = range {
+                                button {
+                                    class: "st-btn st-btn-tonal",
+                                    r#type: "button",
+                                    onclick: move |_| forcing.set(true),
+                                    {fl!(LANGUAGE_LOADER, "hours-reopen-anyway")}
+                                }
                                 if forcing() {
-                                    form {
-                                        class: "st-form",
-                                        novalidate: true,
-                                        aria_label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
-                                        onsubmit: move |e| {
-                                            e.prevent_default();
-                                            if let Some(error) = reason_error(&reason.read()) {
-                                                reason_problem.set(Some(match error {
-                                                    FreeTextError::InvalidCharacters => "reason-chars",
-                                                    FreeTextError::TooShort | FreeTextError::TooLong => "reason",
-                                                }));
-                                                return;
-                                            }
+                                    Modal {
+                                        title: fl!(LANGUAGE_LOADER, "hours-reopen-anyway"),
+                                        size: ModalSize::Small,
+                                        on_close: move |_| {
+                                            forcing.set(false);
                                             reason_problem.set(None);
-                                            let text = reason.read().trim().to_string();
-                                            busy.set(true);
-                                            spawn(async move {
-                                                match reopen_exported_period(site_id, a, b, text).await {
-                                                    Ok(_) => {
-                                                        exported.set(None);
-                                                        forcing.set(false);
-                                                        reason.set(String::new());
-                                                        on_changed.call(());
-                                                    }
-                                                    Err(e) => report_error(&e, message),
-                                                }
-                                                busy.set(false);
-                                            });
                                         },
-                                        Field {
-                                            control_id: "reopen-exported-reason",
-                                            label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
-                                            error: reason_problem()
-                                                .map(|p| {
-                                                    if p == "reason-chars" {
-                                                        fl!(LANGUAGE_LOADER, "free-text-invalid")
-                                                    } else {
-                                                        fl!(LANGUAGE_LOADER, "hours-err-reason")
-                                                    }
-                                                }),
-                                            textarea {
-                                                id: "reopen-exported-reason",
-                                                class: "st-input st-textarea",
-                                                rows: "3",
-                                                maxlength: "{FREE_TEXT_MAX_CHARS}",
-                                                aria_invalid: reason_problem().is_some(),
-                                                aria_describedby: reason_problem().map(|_| error_id("reopen-exported-reason")),
-                                                value: "{reason}",
-                                                oninput: move |e| {
-                                                    reason.set(e.value());
-                                                    reason_problem.set(None);
-                                                },
-                                            }
-                                        }
-                                        div { class: "st-inline",
+                                        footer: rsx! {
                                             button {
-                                                class: "st-btn",
+                                                class: "st-btn st-btn-danger",
                                                 r#type: "submit",
+                                                form: "reopen-exported-form",
                                                 disabled: busy(),
                                                 {fl!(LANGUAGE_LOADER, "hours-reopen")}
                                             }
-                                            button {
-                                                class: "st-btn st-btn-ghost",
-                                                r#type: "button",
-                                                onclick: move |_| {
-                                                    forcing.set(false);
-                                                    reason_problem.set(None);
-                                                },
-                                                {fl!(LANGUAGE_LOADER, "hours-cancel")}
+                                        },
+                                        p { {exported_warning(&batches)} }
+                                        form {
+                                            id: "reopen-exported-form",
+                                            class: "st-form",
+                                            novalidate: true,
+                                            aria_label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
+                                            onsubmit: move |e| {
+                                                e.prevent_default();
+                                                if let Some(error) = reason_error(&reason.read()) {
+                                                    reason_problem.set(Some(match error {
+                                                        FreeTextError::InvalidCharacters => "reason-chars",
+                                                        FreeTextError::TooShort | FreeTextError::TooLong => "reason",
+                                                    }));
+                                                    return;
+                                                }
+                                                reason_problem.set(None);
+                                                let text = reason.read().trim().to_string();
+                                                busy.set(true);
+                                                spawn(async move {
+                                                    match reopen_exported_period(site_id, a, b, text).await {
+                                                        Ok(_) => {
+                                                            exported.set(None);
+                                                            forcing.set(false);
+                                                            reason.set(String::new());
+                                                            on_changed.call(());
+                                                        }
+                                                        Err(e) => report_error(&e, message),
+                                                    }
+                                                    busy.set(false);
+                                                });
+                                            },
+                                            Field {
+                                                control_id: "reopen-exported-reason",
+                                                label: fl!(LANGUAGE_LOADER, "hours-reopen-exported-reason"),
+                                                error: reason_problem()
+                                                    .map(|p| {
+                                                        if p == "reason-chars" {
+                                                            fl!(LANGUAGE_LOADER, "free-text-invalid")
+                                                        } else {
+                                                            fl!(LANGUAGE_LOADER, "hours-err-reason")
+                                                        }
+                                                    }),
+                                                textarea {
+                                                    id: "reopen-exported-reason",
+                                                    class: "st-input st-textarea",
+                                                    autofocus: true,
+                                                    rows: "3",
+                                                    maxlength: "{FREE_TEXT_MAX_CHARS}",
+                                                    aria_invalid: reason_problem().is_some(),
+                                                    aria_describedby: reason_problem().map(|_| error_id("reopen-exported-reason")),
+                                                    value: "{reason}",
+                                                    oninput: move |e| {
+                                                        reason.set(e.value());
+                                                        reason_problem.set(None);
+                                                    },
+                                                }
                                             }
                                         }
-                                    }
-                                } else {
-                                    button {
-                                        class: "st-btn st-btn-tonal",
-                                        r#type: "button",
-                                        onclick: move |_| forcing.set(true),
-                                        {fl!(LANGUAGE_LOADER, "hours-reopen-anyway")}
                                     }
                                 }
                             }
@@ -979,7 +977,7 @@ fn correction_text(c: &CorrectionDto) -> String {
     }
 }
 
-/// Side panel (full-screen sheet on phones) with the registrations and corrections of one day.
+/// The modal with the registrations and corrections of one day.
 #[component]
 fn DayPanel(
     person_id: Uuid,
@@ -1003,20 +1001,11 @@ fn DayPanel(
     let message = use_signal(|| None::<String>);
     let refresh = move || on_changed.call(());
     rsx! {
-        aside { class: "st-panel", aria_label: fl!(LANGUAGE_LOADER, "hours-panel-label", name = name.as_str(), date = day_label(date)),
-            header { class: "st-panel-head",
-                div {
-                    h2 { "{name}" }
-                    p { class: "st-sub", {day_label(date)} }
-                }
-                button {
-                    class: "st-icon-btn",
-                    r#type: "button",
-                    aria_label: fl!(LANGUAGE_LOADER, "panel-close"),
-                    onclick: move |_| on_close.call(()),
-                    Icon { kind: IconKind::Close, size: 20 }
-                }
-            }
+        Modal {
+            title: name,
+            subtitle: day_label(date),
+            cancel: false,
+            on_close,
             ErrorNotice { message }
             match detail.get() {
                 Some(day) => {
@@ -1117,7 +1106,7 @@ fn DayBody(
                 }
             }
         }
-        section { class: "st-panel-section st-stretch",
+        section { class: "st-modal-section st-stretch",
             h3 { {fl!(LANGUAGE_LOADER, "hours-effective")} }
             if day.effective.is_empty() {
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-none")} }
@@ -1153,7 +1142,7 @@ fn DayBody(
                 on_cancel: move |_| on_action.call(None),
             }
         }
-        section { class: "st-panel-section st-stretch",
+        section { class: "st-modal-section st-stretch",
             h3 { {fl!(LANGUAGE_LOADER, "hours-recorded")} }
             if day.events.is_empty() {
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-none")} }
@@ -1190,7 +1179,7 @@ fn DayBody(
                 }
             }
         }
-        section { class: "st-panel-section st-stretch",
+        section { class: "st-modal-section st-stretch",
             h3 { {fl!(LANGUAGE_LOADER, "hours-history")} }
             if day.corrections.is_empty() {
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "hours-no-corrections")} }
