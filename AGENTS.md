@@ -88,6 +88,27 @@ Run the tests for what you touched; the full suite runs in CI.
 - Fix lints at the root cause; do not silence them with `allow` attributes unless justified in a comment.
 - Keep organisation-specific values (names, colours, sites, durations) in configuration.
 
+### Configuration
+
+This is open software for any organisation. Hard-code nothing that belongs to one organisation or
+one payroll provider.
+
+- The code knows neutral concepts only (absence kinds, overtime, holidays, activities, staff
+  kinds, export profiles). Codes, labels and rules of a payroll provider never appear in code,
+  defaults, tests or shipped examples; examples use fictional values.
+- Configuration is described in TOML as much as possible. TOML is an import and an export, not
+  the live source: `admin` imports a file into the database (like `seed-sites`), admins may then
+  change it in the UI, and the current state can be exported back to TOML for review and version
+  control at the organisation. Imports are idempotent and match on a stable key.
+- Every new catalogue or setting ships with an example in `config/example/` and is documented.
+
+### URL state
+
+Every filter and view state lives in the URL search params, so a page can be shared, bookmarked
+and restored with the back button: period, site, steering group, tab, section, selected person or
+day, sort. Only ids, dates and enum values go into the URL. Never put typed free text (name
+search), tokens or unsaved form input in it. Defaults are left out of the URL.
+
 ### Tests
 
 - Test-driven: write the failing test first, then the code.

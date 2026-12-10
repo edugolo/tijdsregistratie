@@ -188,6 +188,11 @@ sensible defaults pre-filled, nothing saved until S5 succeeds (then everything i
 
 ## 7. Interaction details
 
+- Shareable state: every filter and view state (period, site, steering group, tab, section,
+  selected person or day) is kept in the URL search params, so a link opens the same view and the
+  back button restores the previous one. Ids, dates and enum values only; typed search text and
+  unsaved input stay out of the URL (see `AGENTS.md`, "URL state").
+
 - Tap START/STOP: button shows a spinner, location is read, then the confirmation appears in the same
   screen. No navigation, no extra confirm dialog.
 - Double tap protection: the button is disabled until the server answers or the action is queued.
