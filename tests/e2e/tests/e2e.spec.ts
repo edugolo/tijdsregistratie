@@ -106,7 +106,15 @@ async function linkDeviceAndEnroll(
   const page = admin.page;
   // The row opens the person's modal, which holds "Toestel koppelen" (a new person's opens by itself).
   const person = page.getByRole('dialog');
-  if (!(await person.isVisible())) await row(page, fullName).getByRole('button').click();
+  const own = person.getByRole('heading', { name: fullName });
+  if (!(await own.isVisible())) {
+    // Another person's modal may still be open from an earlier scenario: close it first.
+    if (await person.isVisible()) {
+      await page.keyboard.press('Escape');
+      await expect(person).toBeHidden();
+    }
+    await row(page, fullName).getByRole('button').click();
+  }
   await expect(person.getByRole('heading', { name: fullName })).toBeVisible();
   await page.getByRole('button', { name: 'Toestel koppelen' }).click();
 
@@ -775,6 +783,9 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   const correctedRow = panel.locator('li.st-event').filter({ hasText: `(was ${was})` });
   await expect(correctedRow.locator('s.st-event-was')).toHaveText(`(was ${was})`);
   await shot(page, '21b-admin-hours-day-panel-replaced');
+  // The day modal covers the page: close it to reach the validation bar.
+  await panel.getByRole('button', { name: 'Sluiten' }).click();
+  await expect(panel).toBeHidden();
   await bar.getByRole('button', { name: 'Periode valideren' }).click();
   // Jonas started outside the zone (4) and Mila with a too inaccurate location (5b).
   await expect(bar.getByText('2 dagen niet op de vestiging')).toBeVisible();
@@ -783,7 +794,8 @@ test('7e. admin follows up the hours: correct a day, validate the period, a corr
   await expect(card('Amira Test').getByText('Gevalideerd', { exact: true })).toBeVisible();
   await shot(page, '22-admin-hours-validated');
 
-  // The open day panel locks at once: the notice shows and no edit button is left.
+  // The day modal of a validated period is locked: the notice shows and no edit button is left.
+  await card('Amira Test').locator('button.st-link').click();
   await expect(panel.getByText('Deze periode is gevalideerd. Heropen ze eerst.')).toBeVisible();
   await expect(panel.getByRole('button', { name: 'Tijd aanpassen' })).toHaveCount(0);
   await expect(panel.getByRole('button', { name: 'Ongeldig maken' })).toHaveCount(0);
@@ -1255,6 +1267,9 @@ async function addManager(page: Page, fullName: string, school: string) {
   await page.locator('label.st-seg', { hasText: 'Verantwoordelijke' }).click();
   await page.getByRole('button', { name: 'Toevoegen', exact: true }).click();
   await expect(row(page, fullName)).toContainText('Verantwoordelijke');
+  // The new person's modal opens by itself: close it so the page behind it can be reached.
+  await page.getByRole('dialog').getByRole('button', { name: 'Sluiten' }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
 }
 
 test('7k. a manager can manage several schools and a school can have several managers', async () => {
