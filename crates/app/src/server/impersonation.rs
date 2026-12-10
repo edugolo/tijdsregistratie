@@ -31,6 +31,7 @@ use crate::api::impersonation::ImpersonationDto;
 /// exist yet.
 pub const VIEW_ONLY_ALLOWED: &[&str] = &[
     "/api/health",
+    "/api/version",
     "/api/auth/me",
     "/api/auth/logout",
     "/api/impersonation/end",

@@ -10,6 +10,7 @@ use super::devices::MyDevices;
 use super::email::EmailSettingsCard;
 use super::flow::{ErrorNotice, report_error};
 use super::groups::GroupsSection;
+use super::icons::{Icon, IconKind};
 use super::integrations::IntegrationsSection;
 use super::layout::{use_staff_context, use_staff_reload};
 use super::load::{Skeleton, use_loaded};
@@ -25,6 +26,7 @@ use crate::api::setup::{LastLocationPurge, LocationPurgeStatus, location_purge_s
 use crate::api::staff::{
     NoticeAudience, list_site_groups, list_sites, save_site, set_site_active, set_site_group,
 };
+use crate::api::{REPOSITORY, VERSION};
 use crate::client::components::{AppearancePicker, NotificationsAudience};
 use crate::client::employee::{EmailAddress, Notifications};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -43,10 +45,11 @@ enum Section {
     Email,
     Appearance,
     Devices,
+    About,
 }
 
 impl Section {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Organisation,
         Self::Sites,
         Self::DaysOff,
@@ -57,16 +60,17 @@ impl Section {
         Self::Email,
         Self::Appearance,
         Self::Devices,
+        Self::About,
     ];
 
-    /// Admins get every section, HR "Weergave" and "Mijn toestellen", managers only the latter.
+    /// Admins get every section, HR "Weergave", "Mijn toestellen" and "Over", managers the last two.
     fn available(is_admin: bool, is_hr: bool) -> Vec<Self> {
         if is_admin {
             Self::ALL.to_vec()
         } else if is_hr {
-            vec![Self::Appearance, Self::Devices]
+            vec![Self::Appearance, Self::Devices, Self::About]
         } else {
-            vec![Self::Devices]
+            vec![Self::Devices, Self::About]
         }
     }
 
@@ -82,6 +86,7 @@ impl Section {
             Self::Email => fl!(LANGUAGE_LOADER, "settings-email"),
             Self::Appearance => fl!(LANGUAGE_LOADER, "settings-appearance"),
             Self::Devices => fl!(LANGUAGE_LOADER, "settings-devices"),
+            Self::About => fl!(LANGUAGE_LOADER, "settings-about"),
         }
     }
 }
@@ -143,11 +148,52 @@ pub fn StaffSettingsPage() -> Element {
                                 NoticeAudience::None => rsx! { EmailAddress { audience: NotificationsAudience::Manager } },
                             }
                         },
+                        Section::About => rsx! { AboutSection {} },
                     }
                 }
             }
         }
     }
+}
+
+/// "Over": the running version and where to read what changed and the source.
+#[component]
+fn AboutSection() -> Element {
+    rsx! {
+        h2 { {fl!(LANGUAGE_LOADER, "settings-about")} }
+        div { class: "st-card st-about",
+            dl { class: "st-about-facts",
+                dt { {fl!(LANGUAGE_LOADER, "about-version")} }
+                dd { {VERSION} }
+            }
+            div { class: "st-inline",
+                a {
+                    class: "st-btn st-btn-text st-icon-text",
+                    href: changelog_url(REPOSITORY),
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    Icon { kind: IconKind::Document, size: 20 }
+                    {fl!(LANGUAGE_LOADER, "about-changelog")}
+                }
+                a {
+                    class: "st-btn st-btn-text st-icon-text",
+                    href: REPOSITORY,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    Icon { kind: IconKind::Code, size: 20 }
+                    {fl!(LANGUAGE_LOADER, "about-source")}
+                }
+            }
+        }
+    }
+}
+
+/// The changelog in the repository.
+fn changelog_url(repository: &str) -> String {
+    format!(
+        "{}/blob/main/CHANGELOG.md",
+        repository.trim_end_matches('/')
+    )
 }
 
 /// One line under the organisation form: when coordinates, clock notes and message texts were
@@ -303,9 +349,24 @@ mod tests {
         assert_eq!(Section::available(true, false), Section::ALL.to_vec());
         assert_eq!(
             Section::available(false, true),
-            vec![Section::Appearance, Section::Devices]
+            vec![Section::Appearance, Section::Devices, Section::About]
         );
-        assert_eq!(Section::available(false, false), vec![Section::Devices]);
+        assert_eq!(
+            Section::available(false, false),
+            vec![Section::Devices, Section::About]
+        );
+    }
+
+    #[test]
+    fn the_changelog_link_points_into_the_repository() {
+        assert_eq!(
+            changelog_url("https://example.org/org/repo"),
+            "https://example.org/org/repo/blob/main/CHANGELOG.md"
+        );
+        assert_eq!(
+            changelog_url("https://example.org/org/repo/"),
+            "https://example.org/org/repo/blob/main/CHANGELOG.md"
+        );
     }
 
     fn line(locations: i64, notes: i64, messages: i64) -> String {

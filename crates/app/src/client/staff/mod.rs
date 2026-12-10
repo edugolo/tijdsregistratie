@@ -17,7 +17,7 @@ mod free_text;
 mod groups;
 mod hours;
 mod hours_fmt;
-mod icons;
+pub(crate) mod icons;
 mod impersonate;
 mod integrations;
 pub mod layout;

@@ -21,6 +21,20 @@ pub mod steering_groups;
 
 use dioxus::prelude::*;
 
+/// Version of this build, which client and server share (the workspace version).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Repository of the project, for the links under "Over" in the settings.
+pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// The version the server runs. Public and cheap (no database): every open client asks it now and
+/// then, to notice that a newer version was deployed. Under `/api/`, so the service worker never
+/// caches it.
+#[get("/api/version")]
+pub async fn app_version() -> Result<String> {
+    Ok(VERSION.to_string())
+}
+
 /// Liveness probe: checks that the database answers.
 #[get("/api/health")]
 pub async fn health() -> Result<String> {

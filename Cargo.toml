@@ -6,6 +6,7 @@ members = ["crates/domain", "crates/crypto", "crates/store", "crates/app", "crat
 version = "0.3.3"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/edugolo/tijdsregistratie"
 publish = false
 
 [workspace.dependencies]

@@ -1862,6 +1862,53 @@ test('7v2. a typed settings form asks before another settings section opens', as
   await expect(name).toHaveCount(0);
 });
 
+test('7v3. a newer server version shows one toast with Herladen, and Instellingen > Over shows the version', async ({
+  browser,
+}) => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Over', exact: true }).click();
+  await expect(page.getByText('Versie', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Wijzigingen (changelog)' })).toHaveAttribute('href', /CHANGELOG\.md$/);
+  await expect(page.getByRole('link', { name: 'Broncode' })).toHaveAttribute('href', /^https:\/\//);
+
+  // Playwright cannot mock a request of a page that a service worker controls (the request hangs,
+  // even with route.continue), so the "newer server" is watched from a context without service
+  // worker, signed in with the admin's session. The service worker never handles /api/ anyway.
+  const context = await browser.newContext({
+    baseURL: origin(),
+    locale: 'nl-BE',
+    timezoneId: 'Europe/Brussels',
+    serviceWorkers: 'block',
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const watcher = await context.newPage();
+    await watcher.goto('/beheer/instellingen');
+    await expect(watcher.getByRole('heading', { name: 'Instellingen', exact: true })).toBeVisible();
+    const toast = watcher.getByRole('status').filter({ hasText: 'Er is een nieuwe versie.' });
+    await expect(toast).toHaveCount(0);
+
+    // The server answers with another version: coming back to the app shows the toast, once.
+    await watcher.route('**/api/version', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '"99.0.0"' }),
+    );
+    await watcher.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(toast).toHaveCount(1);
+    await watcher.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(toast).toHaveCount(1);
+    await expect(toast.getByRole('button', { name: 'Herladen', exact: true })).toBeVisible();
+
+    // Herladen reloads the page; with the real version again there is no toast.
+    await watcher.unroute('**/api/version');
+    await toast.getByRole('button', { name: 'Herladen', exact: true }).click();
+    await expect(watcher.getByRole('heading', { name: 'Instellingen', exact: true })).toBeVisible();
+    await expect(toast).toHaveCount(0);
+  } finally {
+    await context.close();
+  }
+});
+
 test('7w. admin sets up steering groups and links Fatima: a confirmation each time, the API shows the codes', async ({
   request,
 }) => {
