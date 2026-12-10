@@ -762,8 +762,13 @@ fn PersonPanel(
                 }
             }
 
-            if can_view_all {
-                ContractSection { key: "{id}", person_id: id, can_manage: manageable }
+            if can_view_all || person.can_schedule {
+                ContractSection {
+                    key: "{id}",
+                    person_id: id,
+                    can_manage: can_view_all && manageable,
+                    can_schedule: person.can_schedule,
+                }
             }
 
             if manageable && !is_self {

@@ -612,6 +612,7 @@ mod tests {
             active,
             device_linked: false,
             can_manage: true,
+            can_schedule: true,
             site_reach: true,
             roles: vec![],
         }

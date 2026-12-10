@@ -218,9 +218,10 @@ pub enum ScopeKind {
 
 /// What a manager, HR member or admin may see and do: all sites (admin, HR) or the sites they
 /// manage. `site_ids` are the managed sites, also kept for admin and HR who manage some.
-/// `steering_group_ids` are the steering groups a manager checks the days of (empty for admin
+/// `steering_group_ids` are the steering groups a manager is responsible for (empty for admin
 /// and HR, who see everything, and for a scope built from roles alone: the caller fills it in).
-/// Only the hours checks look at it, never a site or identity check.
+/// They give the manager the people whose group it is ([`scope_reaches_by_group`]) and the days
+/// that belong to the group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaffScope {
     pub person_id: Uuid,
@@ -305,6 +306,23 @@ pub fn scope_covers_all_sites(scope: &StaffScope, person_employee_sites: &[Uuid]
                 .all(|s| scope.site_ids.contains(s)))
 }
 
+/// Pure part of the group reach (R1g): a manager reaches the people whose steering group is one of
+/// the scope's on any day of `from..=to` (see [`domain::in_groups_during`]), also when they work at
+/// no site of the scope. Never for admin and HR (they see everyone anyway) and never for the
+/// scope's own person. `links` are the person's steering links, `employee_sites` their sites.
+pub fn scope_reaches_by_group(
+    scope: &StaffScope,
+    person_id: Uuid,
+    links: &[domain::SteeringLink],
+    employee_sites: &[Uuid],
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> bool {
+    scope.kind == ScopeKind::Manager
+        && person_id != scope.person_id
+        && domain::in_groups_during(links, &scope.steering_group_ids, employee_sites, from, to)
+}
+
 /// Constant key of the advisory lock that serialises every change that can remove the ability
 /// of the last admin to sign in.
 const ADMIN_CHANGE_LOCK: i64 = 0x7469_6a64_6d69_6e01;
@@ -366,5 +384,33 @@ mod tests {
         assert!(!scope_covers_all_sites(&mgr, &[s2]));
         assert!(!scope_covers_all_sites(&mgr, &[]));
         assert!(scope_covers_all_sites(&admin, &[s1, s2]));
+    }
+
+    #[test]
+    fn a_manager_reaches_the_people_of_their_groups_but_never_themselves() {
+        let day = |n| chrono::NaiveDate::from_ymd_opt(2026, 3, n).unwrap();
+        let (group, other, person) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let link = |group_id| domain::SteeringLink {
+            site_id: None,
+            group_id: Some(group_id),
+            valid_from: day(1),
+        };
+        let mgr = StaffScope {
+            person_id: Uuid::new_v4(),
+            kind: ScopeKind::Manager,
+            site_ids: vec![],
+            steering_group_ids: vec![group],
+        };
+        let reaches = |scope: &StaffScope, who, group_id| {
+            scope_reaches_by_group(scope, who, &[link(group_id)], &[], day(2), day(3))
+        };
+        assert!(reaches(&mgr, person, group));
+        assert!(!reaches(&mgr, person, other));
+        assert!(!reaches(&mgr, mgr.person_id, group));
+        let admin = StaffScope {
+            kind: ScopeKind::Admin,
+            ..mgr.clone()
+        };
+        assert!(!reaches(&admin, person, group));
     }
 }

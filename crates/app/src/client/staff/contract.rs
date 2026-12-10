@@ -128,11 +128,12 @@ impl TypeChoice {
     }
 }
 
-/// `can_manage` is false for HR on a person they may not change: the whole block is shown, but
+/// `can_schedule` alone (a manager on someone of their steering groups) enables the weekdays and
+/// breaks, not the type and the payroll number. `can_manage` is false for HR on a person they may not change: the whole block is shown, but
 /// off (the server refuses the change anyway). The minutes and the payroll number do not
 /// depend on the list of types: when that list fails to load, only the select shows the error.
 #[component]
-pub fn ContractSection(person_id: Uuid, can_manage: bool) -> Element {
+pub fn ContractSection(person_id: Uuid, can_manage: bool, can_schedule: bool) -> Element {
     let loaded = use_loaded(move || person_contract(person_id));
     let types = use_loaded(contract_types);
     rsx! {
@@ -146,6 +147,7 @@ pub fn ContractSection(person_id: Uuid, can_manage: bool) -> Element {
                         types: types.get(),
                         types_failed: types.failed(),
                         can_manage,
+                        can_schedule,
                     }
                 },
                 _ if loaded.failed() => rsx! {
@@ -165,6 +167,7 @@ fn ContractForm(
     types: Option<Vec<ContractTypeDto>>,
     types_failed: bool,
     can_manage: bool,
+    can_schedule: bool,
 ) -> Element {
     let week = contract.minutes_per_weekday;
     // The select follows this state, not its own last pick: a refused choice puts it back. It is
@@ -301,7 +304,7 @@ fn ContractForm(
                             inputmode: "numeric",
                             autocomplete: "off",
                             placeholder: "0:00",
-                            disabled: !can_manage,
+                            disabled: !can_schedule,
                             aria_invalid: week_problem() && parse_hhmm(&texts.read()[index]).is_none() && !texts.read()[index].trim().is_empty(),
                             value: "{texts.read()[index]}",
                             oninput: move |e| texts.write()[index] = e.value(),
@@ -333,7 +336,7 @@ fn ContractForm(
                             autocomplete: "off",
                             aria_label: fl!(LANGUAGE_LOADER, "contract-break-day", day = weekday_label(index)),
                             placeholder: fl!(LANGUAGE_LOADER, "contract-break-placeholder"),
-                            disabled: !can_manage,
+                            disabled: !can_schedule,
                             aria_describedby: "contract-break-hint",
                             aria_invalid: break_problem() && parse_break(&break_texts.read()[index]).is_none() && !break_texts.read()[index].trim().is_empty(),
                             value: "{break_texts.read()[index]}",
@@ -356,7 +359,7 @@ fn ContractForm(
                 p { class: "st-sub", {fl!(LANGUAGE_LOADER, "contract-total", time = format_duration(total))} }
             }
             div { class: "st-inline",
-                button { class: "st-btn st-btn-tonal", r#type: "submit", disabled: !can_manage, {fl!(LANGUAGE_LOADER, "contract-save")} }
+                button { class: "st-btn st-btn-tonal", r#type: "submit", disabled: !can_schedule, {fl!(LANGUAGE_LOADER, "contract-save")} }
                 if saved() == Some("contract") {
                     span { class: "st-sub", role: "status", {fl!(LANGUAGE_LOADER, "hours-saved")} }
                 }
