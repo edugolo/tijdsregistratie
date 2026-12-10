@@ -1,0 +1,79 @@
+# Example organisation file for `admin import-config --file organisation.toml`.
+# Export the current state with `admin export-config > organisation.toml`.
+#
+# The file is an import and an export, not the live source: the database is live. An import is
+# idempotent and matches entries on a stable key (sites and site groups: `key`, with a one-time
+# fallback on the exact name; steering groups and contract types: `code`, without regard to case;
+# time kinds and activities: `key`). Entries that are not in the file are never deleted; use
+# `--deactivate-missing` to deactivate them. A section that is absent is left alone.
+# Keys are 1 to 40 lower case letters, digits, `_` or `-`. All values below are fictional.
+
+format_version = 1
+
+[[site_group]]
+key = "campus-noord"
+name = "Campus Noord"
+cost_centre = "CC-100"
+
+[[site]]
+key = "school-noord"
+name = "Voorbeeldschool Noord"
+group = "campus-noord"          # a site_group key
+address = "Voorbeeldstraat 1, 9999 Voorbeeldstad"
+lat = 51.0000
+lng = 4.0000
+radius_m = 120
+zone_policy = "flag"            # flag | block
+cost_centre = "S01"
+break_minutes = 30
+break_after_minutes = 360
+difference_margin_minutes = 10  # optional override; omit = as the organisation
+active = true
+
+[[site]]
+key = "school-zuid"
+name = "Voorbeeldschool Zuid"
+address = "Proefplein 2, 9999 Voorbeeldstad"
+lat = 51.0100
+lng = 4.0200
+radius_m = 90
+
+[[steering_group]]
+code = "SG-01"
+name = "Groep Noord"
+
+[[contract_type]]
+code = "STUD"
+label = "Jobstudent"
+clocks = true
+accrues_overtime = false
+
+[[time_kind]]
+key = "sick"
+label = "Ziekte"
+category = "absence"            # absence | overtime_take | overtime_accrue | planned_extra
+colour = "#b91c1c"
+export_code = "X01"
+pay = "paid"                    # paid | leave | unpaid
+entered_by = "manager"          # manager | employee
+exported = true
+
+[[time_kind]]
+key = "public-holiday"
+label = "Feestdag"
+category = "absence"
+colour = "#7e22ce"
+exported = false                # the payroll provider fills it
+
+[[time_kind]]
+key = "overtime-accrue"
+label = "Overuren opbouwen"
+category = "overtime_accrue"
+colour = "#92400e"
+export_code = "X10"
+
+[[activity]]
+key = "supervision"
+label = "Toezicht"
+colour = "#5b21b6"
+cost_centre = "K01"

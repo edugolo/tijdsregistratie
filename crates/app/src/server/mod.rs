@@ -16,6 +16,7 @@ pub mod impersonation;
 pub mod location_purge;
 pub mod mail;
 pub mod messages;
+pub mod org_config;
 pub mod passkey;
 pub mod push;
 pub mod session;

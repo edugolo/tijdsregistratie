@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 clap = { workspace = true }
 store = { workspace = true }
+orgconfig = { workspace = true }
 crypto = { workspace = true }
 push = { workspace = true }
 sqlx = { workspace = true }
