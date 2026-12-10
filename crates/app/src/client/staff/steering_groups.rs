@@ -11,6 +11,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, conflict_of, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::{Loaded, Skeleton, use_loaded};
+use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
 use super::unsaved::{text_changed, use_unsaved};
 use crate::api::steering_groups::{
@@ -83,6 +84,21 @@ pub fn SteeringGroupsSection() -> Element {
         h2 { {fl!(LANGUAGE_LOADER, "steering-title")} }
         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "steering-intro")} }
         ErrorNotice { message }
+        div { class: "st-inline",
+            button {
+                class: "st-btn",
+                r#type: "button",
+                onclick: move |_| {
+                    editing.set(Some(Draft {
+                        id: None,
+                        code: String::new(),
+                        name: String::new(),
+                    }));
+                },
+                Icon { kind: IconKind::Plus }
+                {fl!(LANGUAGE_LOADER, "steering-add")}
+            }
+        }
         if let Some(current) = editing() {
             GroupForm {
                 key: "{current.id:?}",
@@ -95,22 +111,6 @@ pub fn SteeringGroupsSection() -> Element {
                     });
                 },
                 on_cancel: move |_| editing.set(None),
-            }
-        } else {
-            div { class: "st-inline",
-                button {
-                    class: "st-btn",
-                    r#type: "button",
-                    onclick: move |_| {
-                        editing.set(Some(Draft {
-                            id: None,
-                            code: String::new(),
-                            name: String::new(),
-                        }));
-                    },
-                    Icon { kind: IconKind::Plus }
-                    {fl!(LANGUAGE_LOADER, "steering-add")}
-                }
             }
         }
         if list.is_empty() {
@@ -236,94 +236,94 @@ fn GroupForm(
     };
     let (code_invalid, name_invalid) = (code_error.is_some(), name_error.is_some());
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            aria_label: "{title}",
-            onsubmit: move |e| {
-                e.prevent_default();
-                let (code, name) = match check_group_form(&code.read(), &name.read()) {
-                    Ok(checked) => checked,
-                    Err(found) => {
-                        problem.set(Some(found));
-                        return;
-                    }
-                };
-                problem.set(None);
-                conflict.set(None);
-                busy.set(true);
-                spawn(async move {
-                    let mut message = message;
-                    message.set(None);
-                    let form = SteeringGroupFormDto { id, code, name };
-                    match save_steering_group(form).await {
-                        Ok(_) => on_saved.call(()),
-                        Err(e) => match conflict_of(&e) {
-                            Some(what) => conflict.set(Some(what.to_string())),
-                            None => report_error(&e, message),
-                        },
-                    }
-                    busy.set(false);
-                });
-            },
-            h3 { "{title}" }
-            ErrorNotice { message }
-            Field {
-                control_id: "steering-code",
-                label: fl!(LANGUAGE_LOADER, "steering-code"),
-                error: code_error.clone(),
-                input {
-                    id: "steering-code",
-                    class: "st-input st-mono",
-                    r#type: "text",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    value: "{code}",
-                    aria_invalid: code_invalid,
-                    aria_describedby: code_error.is_some().then(|| error_id("steering-code")),
-                    oninput: move |e| {
-                        conflict.set(None);
-                        code.set(e.value());
-                    },
-                }
-                p { class: "st-sub",
-                    if in_use {
-                        {fl!(LANGUAGE_LOADER, "steering-in-use")}
-                    } else {
-                        {fl!(LANGUAGE_LOADER, "steering-code-hint")}
-                    }
-                }
-            }
-            Field {
-                control_id: "steering-name",
-                label: fl!(LANGUAGE_LOADER, "steering-name"),
-                error: name_error.clone(),
-                input {
-                    id: "steering-name",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    value: "{name}",
-                    aria_invalid: name_invalid,
-                    aria_describedby: name_error.is_some().then(|| error_id("steering-name")),
-                    oninput: move |e| {
-                        conflict.set(None);
-                        name.set(e.value());
-                    },
-                }
-            }
-            div { class: "st-inline",
+        Modal {
+            title,
+            size: ModalSize::Small,
+            on_close: on_cancel,
+            footer: rsx! {
                 button {
                     class: "st-btn",
                     r#type: "submit",
+                    form: "steering-form",
                     disabled: busy(),
                     {fl!(LANGUAGE_LOADER, "steering-save")}
                 }
-                button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "steering-cancel")}
+            },
+            form {
+                id: "steering-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let (code, name) = match check_group_form(&code.read(), &name.read()) {
+                        Ok(checked) => checked,
+                        Err(found) => {
+                            problem.set(Some(found));
+                            return;
+                        }
+                    };
+                    problem.set(None);
+                    conflict.set(None);
+                    busy.set(true);
+                    spawn(async move {
+                        let mut message = message;
+                        message.set(None);
+                        let form = SteeringGroupFormDto { id, code, name };
+                        match save_steering_group(form).await {
+                            Ok(_) => on_saved.call(()),
+                            Err(e) => match conflict_of(&e) {
+                                Some(what) => conflict.set(Some(what.to_string())),
+                                None => report_error(&e, message),
+                            },
+                        }
+                        busy.set(false);
+                    });
+                },
+                ErrorNotice { message }
+                Field {
+                    control_id: "steering-code",
+                    label: fl!(LANGUAGE_LOADER, "steering-code"),
+                    error: code_error.clone(),
+                    input {
+                        id: "steering-code",
+                        autofocus: true,
+                        class: "st-input st-mono",
+                        r#type: "text",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        value: "{code}",
+                        aria_invalid: code_invalid,
+                        aria_describedby: code_error.is_some().then(|| error_id("steering-code")),
+                        oninput: move |e| {
+                            conflict.set(None);
+                            code.set(e.value());
+                        },
+                    }
+                    p { class: "st-sub",
+                        if in_use {
+                            {fl!(LANGUAGE_LOADER, "steering-in-use")}
+                        } else {
+                            {fl!(LANGUAGE_LOADER, "steering-code-hint")}
+                        }
+                    }
+                }
+                Field {
+                    control_id: "steering-name",
+                    label: fl!(LANGUAGE_LOADER, "steering-name"),
+                    error: name_error.clone(),
+                    input {
+                        id: "steering-name",
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        value: "{name}",
+                        aria_invalid: name_invalid,
+                        aria_describedby: name_error.is_some().then(|| error_id("steering-name")),
+                        oninput: move |e| {
+                            conflict.set(None);
+                            name.set(e.value());
+                        },
+                    }
                 }
             }
         }

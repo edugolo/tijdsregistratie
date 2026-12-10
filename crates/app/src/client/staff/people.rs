@@ -21,8 +21,9 @@ use super::map::{
     shown_schools, toggle_site,
 };
 use super::messages::{LIST_VIEW, MESSAGES_VIEW, MessagesView, is_messages_view};
+use super::modal::{Modal, ModalSize};
 use super::person_steering::SteeringSection;
-use super::unsaved::use_unsaved_guard;
+use super::unsaved::{text_changed, use_unsaved, use_unsaved_guard};
 use crate::api::staff::{
     PersonRowDto, RoleDto, SiteOption, SteeringGroupOption, add_member, delete_person,
     people as fetch_people, revoke_devices, set_person_active, set_person_role, set_person_sites,
@@ -55,7 +56,6 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
     let open_person = selected()
         .and_then(|id| rows.iter().flatten().find(|p| p.id == id))
         .cloned();
-    let panel_open = open_person.is_some();
 
     // The two views of the page, in the URL so that they can be linked to and reloaded.
     let messages_view = is_messages_view(view.as_deref());
@@ -192,33 +192,29 @@ pub fn StaffPeoplePage(open: String, view: Option<String>, to: Option<String>) -
                 {filter}
                 {steering_filter}
             }
-            div { class: if panel_open { "st-split st-split-open" } else { "st-split" },
-                div { class: "st-split-main",
-                    PeopleList {
-                        loaded: rows.is_some(),
-                        failed: list.failed(),
-                        visible,
-                        selected: selected(),
-                        on_select: move |id| {
-                            if selected() != Some(id) {
-                                guard.run(move || selected.set(Some(id)));
-                            }
-                        },
+            PeopleList {
+                loaded: rows.is_some(),
+                failed: list.failed(),
+                visible,
+                selected: selected(),
+                on_select: move |id| {
+                    if selected() != Some(id) {
+                        guard.run(move || selected.set(Some(id)));
                     }
-                }
-                if let Some(person) = open_person {
-                    PersonPanel {
-                        key: "{person.id}",
-                        is_self: person.id == ctx.person_id,
-                        can_look_along: can_look_along(ctx.is_admin, person.id == ctx.person_id, &person),
-                        person,
-                        sites: ctx.sites.clone(),
-                        grantable,
-                        steering_groups: ctx.steering_groups.clone(),
-                        can_view_all: ctx.can_view_all_sites(),
-                        on_close: move |_| guard.run(move || selected.set(None)),
-                        on_changed: move |_| list.reload(),
-                    }
+                },
+            }
+            if let Some(person) = open_person {
+                PersonPanel {
+                    key: "{person.id}",
+                    is_self: person.id == ctx.person_id,
+                    can_look_along: can_look_along(ctx.is_admin, person.id == ctx.person_id, &person),
+                    person,
+                    sites: ctx.sites.clone(),
+                    grantable,
+                    steering_groups: ctx.steering_groups.clone(),
+                    can_view_all: ctx.can_view_all_sites(),
+                    on_close: move |_| selected.set(None),
+                    on_changed: move |_| list.reload(),
                 }
             }
         }
@@ -363,104 +359,107 @@ fn AddPerson(
     let mut problem = use_signal(|| None::<NewPersonError>);
     let mut saving = use_signal(|| false);
     let message = use_signal(|| None::<String>);
+    use_unsaved("add-person", move || text_changed(&name.read(), ""));
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            onsubmit: move |e| {
-                e.prevent_default();
-                match check_new_person(&name.read(), role(), site(), &grantable) {
-                    Err(found) => problem.set(Some(found)),
-                    Ok((typed, chosen, school)) => {
-                        problem.set(None);
-                        saving.set(true);
-                        spawn(async move {
-                            match add_member(typed, chosen, school).await {
-                                Ok(added) => on_added.call(added.id),
-                                Err(e) => report_error(&e, message),
-                            }
-                            saving.set(false);
-                        });
-                    }
-                }
-            },
-            ErrorNotice { message }
-            Field {
-                control_id: "person-name",
-                label: fl!(LANGUAGE_LOADER, "people-add-name"),
-                error: (problem() == Some(NewPersonError::Name))
-                    .then(|| fl!(LANGUAGE_LOADER, "people-add-err-name")),
-                input {
-                    id: "person-name",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    aria_invalid: problem() == Some(NewPersonError::Name),
-                    aria_describedby: (problem() == Some(NewPersonError::Name))
-                        .then(|| error_id("person-name")),
-                    value: "{name}",
-                    oninput: move |e| name.set(e.value()),
-                }
-            }
-            if grantable.len() > 1 {
-                div { class: "st-field", role: "radiogroup", aria_label: fl!(LANGUAGE_LOADER, "people-add-role"),
-                    span { {fl!(LANGUAGE_LOADER, "people-add-role")} }
-                    div { class: "st-segmented",
-                        for option in grantable.iter().copied() {
-                            label {
-                                key: "{option:?}",
-                                class: if option == role() { "st-seg st-seg-on" } else { "st-seg" },
-                                input {
-                                    r#type: "radio",
-                                    name: "add-role",
-                                    checked: option == role(),
-                                    onchange: move |_| role.set(option),
-                                }
-                                if option == role() {
-                                    Icon { kind: IconKind::Check, size: 14 }
-                                }
-                                {role_label(option)}
-                            }
-                        }
-                    }
-                }
-            }
-            if needs_school(role()) {
-                Field {
-                    control_id: "person-school",
-                    label: fl!(LANGUAGE_LOADER, "people-add-site"),
-                    error: (problem() == Some(NewPersonError::School))
-                        .then(|| fl!(LANGUAGE_LOADER, "people-add-err-school")),
-                    select {
-                        id: "person-school",
-                        class: "st-input",
-                        aria_invalid: problem() == Some(NewPersonError::School),
-                        aria_describedby: (problem() == Some(NewPersonError::School))
-                            .then(|| error_id("person-school")),
-                        onchange: move |e| site.set(Uuid::parse_str(&e.value()).ok()),
-                        for option in sites.iter() {
-                            option {
-                                key: "{option.id}",
-                                value: "{option.id}",
-                                selected: site() == Some(option.id),
-                                "{option.name}"
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "st-inline",
+        Modal {
+            title: fl!(LANGUAGE_LOADER, "people-add"),
+            size: ModalSize::Small,
+            on_close,
+            footer: rsx! {
                 button {
                     class: "st-btn",
                     r#type: "submit",
+                    form: "add-person-form",
                     disabled: saving(),
                     {fl!(LANGUAGE_LOADER, "people-add-submit")}
                 }
-                button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_close.call(()),
-                    {fl!(LANGUAGE_LOADER, "people-add-cancel")}
+            },
+            form {
+                id: "add-person-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    match check_new_person(&name.read(), role(), site(), &grantable) {
+                        Err(found) => problem.set(Some(found)),
+                        Ok((typed, chosen, school)) => {
+                            problem.set(None);
+                            saving.set(true);
+                            spawn(async move {
+                                match add_member(typed, chosen, school).await {
+                                    Ok(added) => on_added.call(added.id),
+                                    Err(e) => report_error(&e, message),
+                                }
+                                saving.set(false);
+                            });
+                        }
+                    }
+                },
+                ErrorNotice { message }
+                Field {
+                    control_id: "person-name",
+                    label: fl!(LANGUAGE_LOADER, "people-add-name"),
+                    error: (problem() == Some(NewPersonError::Name))
+                        .then(|| fl!(LANGUAGE_LOADER, "people-add-err-name")),
+                    input {
+                        id: "person-name",
+                        class: "st-input",
+                        autofocus: true,
+                        r#type: "text",
+                        autocomplete: "off",
+                        aria_invalid: problem() == Some(NewPersonError::Name),
+                        aria_describedby: (problem() == Some(NewPersonError::Name))
+                            .then(|| error_id("person-name")),
+                        value: "{name}",
+                        oninput: move |e| name.set(e.value()),
+                    }
+                }
+                if grantable.len() > 1 {
+                    div { class: "st-field", role: "radiogroup", aria_label: fl!(LANGUAGE_LOADER, "people-add-role"),
+                        span { {fl!(LANGUAGE_LOADER, "people-add-role")} }
+                        div { class: "st-segmented",
+                            for option in grantable.iter().copied() {
+                                label {
+                                    key: "{option:?}",
+                                    class: if option == role() { "st-seg st-seg-on" } else { "st-seg" },
+                                    input {
+                                        r#type: "radio",
+                                        name: "add-role",
+                                        checked: option == role(),
+                                        onchange: move |_| role.set(option),
+                                    }
+                                    if option == role() {
+                                        Icon { kind: IconKind::Check, size: 14 }
+                                    }
+                                    {role_label(option)}
+                                }
+                            }
+                        }
+                    }
+                }
+                if needs_school(role()) {
+                    Field {
+                        control_id: "person-school",
+                        label: fl!(LANGUAGE_LOADER, "people-add-site"),
+                        error: (problem() == Some(NewPersonError::School))
+                            .then(|| fl!(LANGUAGE_LOADER, "people-add-err-school")),
+                        select {
+                            id: "person-school",
+                            class: "st-input",
+                            aria_invalid: problem() == Some(NewPersonError::School),
+                            aria_describedby: (problem() == Some(NewPersonError::School))
+                                .then(|| error_id("person-school")),
+                            onchange: move |e| site.set(Uuid::parse_str(&e.value()).ok()),
+                            for option in sites.iter() {
+                                option {
+                                    key: "{option.id}",
+                                    value: "{option.id}",
+                                    selected: site() == Some(option.id),
+                                    "{option.name}"
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -510,7 +509,7 @@ enum Pending {
     Unlink(Uuid),
 }
 
-/// Side panel on wide screens, full-screen sheet on phones (see staff.css).
+/// The modal of one person: everything that can be changed, each part saving by itself.
 #[component]
 fn PersonPanel(
     person: PersonRowDto,
@@ -547,20 +546,6 @@ fn PersonPanel(
         role_options.push(role);
     }
 
-    if linking() {
-        return rsx! {
-            aside { class: "st-panel",
-                PanelHead { name: person.name.clone(), role, schools: shown_schools(&person), on_close }
-                EnrollFlow {
-                    person_id: id,
-                    person_name: person.name.clone(),
-                    on_close: move |_| linking.set(false),
-                    on_linked: move |_| on_changed.call(()),
-                }
-            }
-        };
-    }
-
     let run = move |call: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), ServerFnError>>>,
     >| {
@@ -571,271 +556,266 @@ fn PersonPanel(
             }
         });
     };
+    let schools = shown_schools(&person);
+    let subtitle = if schools.is_empty() {
+        role_label(role)
+    } else {
+        format!("{} · {schools}", role_label(role))
+    };
     rsx! {
-        aside { class: "st-panel",
-            PanelHead { name: person.name.clone(), role, schools: shown_schools(&person), on_close }
-            ErrorNotice { message }
-            ReauthGate { pending: reauth, message }
-            if !manageable {
-                p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-read-only")} }
-            }
-            // Nobody writes to themselves or to someone who is deactivated (the server refuses).
-            if person.active && !is_self && person.site_reach {
-                section { class: "st-panel-section",
-                    Link {
-                        class: "st-btn st-btn-tonal",
-                        to: format!("{MESSAGES_VIEW}&to={id}"),
-                        Icon { kind: IconKind::Message, size: 18 }
-                        {fl!(LANGUAGE_LOADER, "msg-send-person")}
-                    }
+        Modal {
+            title: person.name.clone(),
+            subtitle,
+            cancel: false,
+            on_close,
+            if linking() {
+                EnrollFlow {
+                    person_id: id,
+                    person_name: person.name.clone(),
+                    on_close: move |_| linking.set(false),
+                    on_linked: move |_| on_changed.call(()),
                 }
-            }
-
-            if can_look_along {
-                section { class: "st-panel-section",
-                    if looking() {
-                        LookAlong {
-                            person_id: id,
-                            name: person.name.clone(),
-                            on_close: move |_| looking.set(false),
-                        }
-                    } else {
-                        button {
+            } else {
+                ErrorNotice { message }
+                ReauthGate { pending: reauth, message }
+                if !manageable {
+                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-read-only")} }
+                }
+                // Nobody writes to themselves or to someone who is deactivated (the server refuses).
+                if person.active && !is_self && person.site_reach {
+                    section { class: "st-modal-section",
+                        Link {
                             class: "st-btn st-btn-tonal",
-                            r#type: "button",
-                            onclick: move |_| looking.set(true),
-                            {fl!(LANGUAGE_LOADER, "impersonation-open", name = first_name(&person.name))}
+                            to: format!("{MESSAGES_VIEW}&to={id}"),
+                            Icon { kind: IconKind::Message, size: 18 }
+                            {fl!(LANGUAGE_LOADER, "msg-send-person")}
                         }
                     }
                 }
-            }
 
-            section { class: "st-panel-section",
-                h3 { {fl!(LANGUAGE_LOADER, "panel-device")} }
-                if person.device_linked {
-                    if multiple_devices {
-                        DeviceList {
-                            person_id: id,
-                            can_revoke: manageable || is_self,
-                            on_changed: move |_| on_changed.call(()),
+                if can_look_along {
+                    section { class: "st-modal-section",
+                        if looking() {
+                            LookAlong {
+                                person_id: id,
+                                name: person.name.clone(),
+                                on_close: move |_| looking.set(false),
+                            }
+                        } else {
+                            button {
+                                class: "st-btn st-btn-tonal",
+                                r#type: "button",
+                                onclick: move |_| looking.set(true),
+                                {fl!(LANGUAGE_LOADER, "impersonation-open", name = first_name(&person.name))}
+                            }
+                        }
+                    }
+                }
+
+                section { class: "st-modal-section",
+                    h3 { {fl!(LANGUAGE_LOADER, "panel-device")} }
+                    if person.device_linked {
+                        if multiple_devices {
+                            DeviceList {
+                                person_id: id,
+                                can_revoke: manageable || is_self,
+                                on_changed: move |_| on_changed.call(()),
+                            }
+                        } else {
+                            span { class: "st-chip st-chip-ok",
+                                Icon { kind: IconKind::Check, size: 14 }
+                                {fl!(LANGUAGE_LOADER, "chip-linked")}
+                            }
                         }
                     } else {
-                        span { class: "st-chip st-chip-ok",
-                            Icon { kind: IconKind::Check, size: 14 }
-                            {fl!(LANGUAGE_LOADER, "chip-linked")}
+                        div { class: "st-notice st-notice-warn",
+                            Icon { kind: IconKind::Phone, size: 20 }
+                            p { {fl!(LANGUAGE_LOADER, "people-no-device-hint", name = person.name.as_str())} }
                         }
                     }
-                } else {
-                    div { class: "st-notice st-notice-warn",
-                        Icon { kind: IconKind::Phone, size: 20 }
-                        p { {fl!(LANGUAGE_LOADER, "people-no-device-hint", name = person.name.as_str())} }
+                    if manageable && person.active {
+                        if person.device_linked && !multiple_devices {
+                            Confirmable {
+                                label: fl!(LANGUAGE_LOADER, "panel-revoke"),
+                                asking: pending() == Some(Pending::Revoke),
+                                on_ask: move |_| pending.set(Some(Pending::Revoke)),
+                                on_cancel: move |_| pending.set(None),
+                                on_confirm: move |_| {
+                                    pending.set(None);
+                                    spawn(async move {
+                                        match revoke_devices(id).await {
+                                            Err(e) if is_reauth_required(&e) => {
+                                                ask_reauth(reauth, move || run(Box::pin(revoke_devices(id))));
+                                            }
+                                            Ok(()) => on_changed.call(()),
+                                            Err(e) => report_error(&e, message),
+                                        }
+                                    });
+                                },
+                            }
+                        } else {
+                            button {
+                                class: "st-btn st-btn-tonal",
+                                r#type: "button",
+                                onclick: move |_| linking.set(true),
+                                if person.device_linked {
+                                    {fl!(LANGUAGE_LOADER, "panel-link-more")}
+                                } else {
+                                    {fl!(LANGUAGE_LOADER, "panel-link")}
+                                }
+                            }
+                        }
                     }
                 }
-                if manageable && person.active {
-                    if person.device_linked && !multiple_devices {
+
+                section { class: "st-modal-section",
+                    h3 { {fl!(LANGUAGE_LOADER, "panel-role")} }
+                    div { class: "st-radios", role: "radiogroup", aria_label: fl!(LANGUAGE_LOADER, "panel-role"),
+                        for option in role_options {
+                            label { key: "{option:?}", class: "st-radio",
+                                input {
+                                    r#type: "radio",
+                                    name: "role",
+                                    checked: option == role,
+                                    disabled: !can_set_roles
+                                        || !grantable.contains(&option)
+                                        || is_self
+                                        || (option == RoleDto::Manager && chosen.is_empty()),
+                                    onchange: move |_| {
+                                        run(Box::pin(set_person_role(id, option)));
+                                    },
+                                }
+                                {role_label(option)}
+                            }
+                        }
+                    }
+                    if !can_view_all {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-role-admin-only")} }
+                    }
+                }
+
+                section { class: "st-modal-section",
+                    h3 { {fl!(LANGUAGE_LOADER, "panel-sites")} }
+                    if is_organisation_role(role) {
+                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-admin-sites")} }
+                    } else {
+                        div { class: "st-chips",
+                            for site in sites.iter() {
+                                SiteToggle {
+                                    key: "{site.id}",
+                                    name: site.name.clone(),
+                                    on: chosen.contains(&site.id),
+                                    // A manager cannot remove the last school: the person would
+                                    // leave their view.
+                                    disabled: !manageable
+                                        || (!can_view_all && chosen == [site.id]),
+                                    on_toggle: {
+                                        let (site_id, chosen) = (site.id, chosen.clone());
+                                        move |on| {
+                                            if on {
+                                                run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, on))));
+                                            } else {
+                                                pending.set(Some(Pending::Unlink(site_id)));
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        if let Some(Pending::Unlink(site_id)) = pending() {
+                            ConfirmBar {
+                                text: fl!(
+                                    LANGUAGE_LOADER,
+                                    "panel-unlink-site",
+                                    site = sites
+                                        .iter()
+                                        .find(|s| s.id == site_id)
+                                        .map(|s| s.name.clone())
+                                        .unwrap_or_default()
+                                ),
+                                on_cancel: move |_| pending.set(None),
+                                on_confirm: {
+                                    let chosen = chosen.clone();
+                                    move |_| {
+                                        pending.set(None);
+                                        run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, false))));
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+
+                if !is_organisation_role(role) && person.site_reach {
+                    // Keyed on the schools too: the block lists them, so it loads again when they change.
+                    SteeringSection {
+                        key: "{id}-{sites_key}",
+                        person_id: id,
+                        can_edit: can_view_all && manageable,
+                    }
+                }
+
+                if can_view_all && manageable && role == RoleDto::Manager {
+                    ManagedGroupsSection {
+                        key: "{id}",
+                        person_id: id,
+                        name: person.name.clone(),
+                        groups: steering_groups.clone(),
+                    }
+                }
+
+                if can_view_all || person.can_schedule {
+                    ContractSection {
+                        key: "{id}",
+                        person_id: id,
+                        can_view_all,
+                        can_manage: can_view_all && manageable,
+                        can_schedule: person.can_schedule,
+                    }
+                }
+
+                if manageable && !is_self {
+                    section { class: "st-modal-section",
+                        if person.active {
+                            Confirmable {
+                                label: fl!(LANGUAGE_LOADER, "panel-deactivate"),
+                                asking: pending() == Some(Pending::Deactivate),
+                                on_ask: move |_| pending.set(Some(Pending::Deactivate)),
+                                on_cancel: move |_| pending.set(None),
+                                on_confirm: move |_| {
+                                    pending.set(None);
+                                    run(Box::pin(set_person_active(id, false)));
+                                },
+                            }
+                        } else {
+                            button {
+                                class: "st-btn st-btn-tonal",
+                                r#type: "button",
+                                onclick: move |_| {
+                                    run(Box::pin(set_person_active(id, true)));
+                                },
+                                {fl!(LANGUAGE_LOADER, "panel-activate")}
+                            }
+                        }
+                        if pending() == Some(Pending::Delete) {
+                            p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-delete-explain", name = person.name.as_str())} }
+                        }
                         Confirmable {
-                            label: fl!(LANGUAGE_LOADER, "panel-revoke"),
-                            asking: pending() == Some(Pending::Revoke),
-                            on_ask: move |_| pending.set(Some(Pending::Revoke)),
-                            on_cancel: move |_| pending.set(None),
-                            on_confirm: move |_| {
-                                pending.set(None);
-                                spawn(async move {
-                                    match revoke_devices(id).await {
-                                        Err(e) if is_reauth_required(&e) => {
-                                            ask_reauth(reauth, move || run(Box::pin(revoke_devices(id))));
-                                        }
-                                        Ok(()) => on_changed.call(()),
-                                        Err(e) => report_error(&e, message),
-                                    }
-                                });
-                            },
-                        }
-                    } else {
-                        button {
-                            class: "st-btn st-btn-tonal",
-                            r#type: "button",
-                            onclick: move |_| linking.set(true),
-                            if person.device_linked {
-                                {fl!(LANGUAGE_LOADER, "panel-link-more")}
-                            } else {
-                                {fl!(LANGUAGE_LOADER, "panel-link")}
-                            }
-                        }
-                    }
-                }
-            }
-
-            section { class: "st-panel-section",
-                h3 { {fl!(LANGUAGE_LOADER, "panel-role")} }
-                div { class: "st-radios", role: "radiogroup", aria_label: fl!(LANGUAGE_LOADER, "panel-role"),
-                    for option in role_options {
-                        label { key: "{option:?}", class: "st-radio",
-                            input {
-                                r#type: "radio",
-                                name: "role",
-                                checked: option == role,
-                                disabled: !can_set_roles
-                                    || !grantable.contains(&option)
-                                    || is_self
-                                    || (option == RoleDto::Manager && chosen.is_empty()),
-                                onchange: move |_| {
-                                    run(Box::pin(set_person_role(id, option)));
-                                },
-                            }
-                            {role_label(option)}
-                        }
-                    }
-                }
-                if !can_view_all {
-                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-role-admin-only")} }
-                }
-            }
-
-            section { class: "st-panel-section",
-                h3 { {fl!(LANGUAGE_LOADER, "panel-sites")} }
-                if is_organisation_role(role) {
-                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-admin-sites")} }
-                } else {
-                    div { class: "st-chips",
-                        for site in sites.iter() {
-                            SiteToggle {
-                                key: "{site.id}",
-                                name: site.name.clone(),
-                                on: chosen.contains(&site.id),
-                                // A manager cannot remove the last school: the person would
-                                // leave their view.
-                                disabled: !manageable
-                                    || (!can_view_all && chosen == [site.id]),
-                                on_toggle: {
-                                    let (site_id, chosen) = (site.id, chosen.clone());
-                                    move |on| {
-                                        if on {
-                                            run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, on))));
-                                        } else {
-                                            pending.set(Some(Pending::Unlink(site_id)));
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                    if let Some(Pending::Unlink(site_id)) = pending() {
-                        ConfirmBar {
-                            text: fl!(
-                                LANGUAGE_LOADER,
-                                "panel-unlink-site",
-                                site = sites
-                                    .iter()
-                                    .find(|s| s.id == site_id)
-                                    .map(|s| s.name.clone())
-                                    .unwrap_or_default()
-                            ),
+                            label: fl!(LANGUAGE_LOADER, "panel-delete"),
+                            asking: pending() == Some(Pending::Delete),
+                            on_ask: move |_| pending.set(Some(Pending::Delete)),
                             on_cancel: move |_| pending.set(None),
                             on_confirm: {
-                                let chosen = chosen.clone();
+                                let name = person.name.clone();
                                 move |_| {
                                     pending.set(None);
-                                    run(Box::pin(set_person_sites(id, toggle_site(&chosen, site_id, false))));
+                                    start_delete(id, name.clone(), reauth, message, on_changed, on_close);
                                 }
                             },
                         }
                     }
                 }
-            }
 
-            if !is_organisation_role(role) && person.site_reach {
-                // Keyed on the schools too: the block lists them, so it loads again when they change.
-                SteeringSection {
-                    key: "{id}-{sites_key}",
-                    person_id: id,
-                    can_edit: can_view_all && manageable,
-                }
-            }
-
-            if can_view_all && manageable && role == RoleDto::Manager {
-                ManagedGroupsSection {
-                    key: "{id}",
-                    person_id: id,
-                    name: person.name.clone(),
-                    groups: steering_groups.clone(),
-                }
-            }
-
-            if can_view_all || person.can_schedule {
-                ContractSection {
-                    key: "{id}",
-                    person_id: id,
-                    can_view_all,
-                    can_manage: can_view_all && manageable,
-                    can_schedule: person.can_schedule,
-                }
-            }
-
-            if manageable && !is_self {
-                section { class: "st-panel-section st-panel-danger",
-                    if person.active {
-                        Confirmable {
-                            label: fl!(LANGUAGE_LOADER, "panel-deactivate"),
-                            asking: pending() == Some(Pending::Deactivate),
-                            on_ask: move |_| pending.set(Some(Pending::Deactivate)),
-                            on_cancel: move |_| pending.set(None),
-                            on_confirm: move |_| {
-                                pending.set(None);
-                                run(Box::pin(set_person_active(id, false)));
-                            },
-                        }
-                    } else {
-                        button {
-                            class: "st-btn st-btn-tonal",
-                            r#type: "button",
-                            onclick: move |_| {
-                                run(Box::pin(set_person_active(id, true)));
-                            },
-                            {fl!(LANGUAGE_LOADER, "panel-activate")}
-                        }
-                    }
-                    if pending() == Some(Pending::Delete) {
-                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "panel-delete-explain", name = person.name.as_str())} }
-                    }
-                    Confirmable {
-                        label: fl!(LANGUAGE_LOADER, "panel-delete"),
-                        asking: pending() == Some(Pending::Delete),
-                        on_ask: move |_| pending.set(Some(Pending::Delete)),
-                        on_cancel: move |_| pending.set(None),
-                        on_confirm: {
-                            let name = person.name.clone();
-                            move |_| {
-                                pending.set(None);
-                                start_delete(id, name.clone(), reauth, message, on_changed, on_close);
-                            }
-                        },
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn PanelHead(name: String, role: RoleDto, schools: String, on_close: EventHandler<()>) -> Element {
-    rsx! {
-        header { class: "st-panel-head",
-            div {
-                h2 { "{name}" }
-                p { class: "st-sub",
-                    {role_label(role)}
-                    if !schools.is_empty() {
-                        " · {schools}"
-                    }
-                }
-            }
-            button {
-                class: "st-icon-btn",
-                r#type: "button",
-                aria_label: fl!(LANGUAGE_LOADER, "panel-close"),
-                onclick: move |_| on_close.call(()),
-                Icon { kind: IconKind::Close, size: 20 }
             }
         }
     }

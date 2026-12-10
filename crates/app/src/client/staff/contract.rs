@@ -144,7 +144,7 @@ pub fn ContractSection(
     let loaded = use_loaded(move || person_contract(person_id));
     let types = use_loaded(contract_types);
     rsx! {
-        section { class: "st-panel-section st-stretch",
+        section { class: "st-modal-section st-stretch",
             h3 { {fl!(LANGUAGE_LOADER, "contract-title")} }
             match loaded.get() {
                 Some(contract) => rsx! {

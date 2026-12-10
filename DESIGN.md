@@ -116,6 +116,16 @@ flash briefly on load.
 - **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op de vestiging).
 - **Notice card**: icon + one or two sentences; used for messages and warnings.
 - **Day summary card**: rows Gestart / Gestopt / Pauze / Gewerkt.
+- **Modal** (staff screens): every form that edits one thing (a person, a day, a school, a group, a
+  contract type, a sturingsgroep, a day off, an export profile, an API key) opens in a native
+  `<dialog>`, in three widths (480, 720, 880 px). Header: title, subtitle and a close button
+  ("Sluiten"); the body scrolls; the footer stays in view with the primary action on the right and
+  the text button "Annuleren" next to it (a person or a day, whose parts save by themselves, has
+  only the close button and no footer). Escape, a press on the backdrop and the close button ask first when something is
+  unsaved: the footer then reads "Wijzigingen weggooien?" with "Verder bewerken" and "Weggooien",
+  never a second dialog. The page behind does not scroll, the focus returns to what opened it, and
+  below 600 px the modal is a full-screen sheet. A modal that shows something once (the new API
+  key) has no way out but its own button.
 - **QR panel**: QR code at least 200 px, name of the person next to it, countdown, cancel.
 - **Impersonation banner**: a full-width bar at the top of every screen, in the warning container
   colour of the theme, while an admin looks along as someone ("{beheerder} kijkt mee als {naam} ·
@@ -125,7 +135,7 @@ flash briefly on load.
   niet starten of stoppen." below it; other buttons stay visible and answer "Dit kan niet terwijl
   je meekijkt." when used.
 - **Look-along form** (Mensen, a person's panel, admins only): the button "Meekijken als {voornaam}"
-  opens a short form in the panel: one sentence of what you will and will not be able to do, a
+  opens a short form in the person's modal: one sentence of what you will and will not be able to do, a
   required reason ("Waarom kijk je mee?", placeholder "Bv. hulp bij het aanmelden", 5 to 500
   characters), the passkey check when the server asks for it, then "Starten" and "Annuleren".
 

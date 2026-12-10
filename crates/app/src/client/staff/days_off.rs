@@ -11,6 +11,7 @@ use super::flow::{ErrorNotice, report_error};
 use super::hours_fmt::parse_date;
 use super::icons::{Icon, IconKind};
 use super::load::{Skeleton, use_loaded};
+use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
 use super::unsaved::{text_changed, use_unsaved};
 use crate::api::days_off::{DayOffDto, add_day_off, days_off, delete_day_off};
@@ -100,6 +101,15 @@ pub fn DaysOffSection() -> Element {
         h2 { {fl!(LANGUAGE_LOADER, "days-off-title")} }
         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "days-off-intro")} }
         ErrorNotice { message }
+        div { class: "st-inline",
+            button {
+                class: "st-btn",
+                r#type: "button",
+                onclick: move |_| adding.set(true),
+                Icon { kind: IconKind::Plus }
+                {fl!(LANGUAGE_LOADER, "days-off-add")}
+            }
+        }
         if adding() {
             DayOffForm {
                 sites: options,
@@ -110,16 +120,6 @@ pub fn DaysOffSection() -> Element {
                     });
                 },
                 on_cancel: move |_| adding.set(false),
-            }
-        } else {
-            div { class: "st-inline",
-                button {
-                    class: "st-btn",
-                    r#type: "button",
-                    onclick: move |_| adding.set(true),
-                    Icon { kind: IconKind::Plus }
-                    {fl!(LANGUAGE_LOADER, "days-off-add")}
-                }
             }
         }
         if items.is_empty() {
@@ -188,113 +188,113 @@ fn DayOffForm(
     let dates_problem = problem() == Some(FormError::Dates);
     let label_problem = problem() == Some(FormError::Label);
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            aria_label: "{title}",
-            onsubmit: move |e| {
-                e.prevent_default();
-                let (first_day, last_day, text) =
-                    match check_form(&first.read(), &last.read(), &label.read()) {
-                        Ok(checked) => checked,
-                        Err(found) => {
-                            problem.set(Some(found));
-                            return;
-                        }
-                    };
-                let site_id = Uuid::parse_str(&scope.read()).ok();
-                problem.set(None);
-                busy.set(true);
-                spawn(async move {
-                    let mut message = message;
-                    message.set(None);
-                    match add_day_off(site_id, first_day, last_day, text).await {
-                        Ok(_) => on_saved.call(()),
-                        Err(e) => report_error(&e, message),
-                    }
-                    busy.set(false);
-                });
-            },
-            h3 { "{title}" }
-            ErrorNotice { message }
-            div { class: "st-inline",
-                Field {
-                    control_id: "days-off-from",
-                    label: fl!(LANGUAGE_LOADER, "days-off-from"),
-                    error: dates_problem.then(|| fl!(LANGUAGE_LOADER, "days-off-err-dates")),
-                    input {
-                        id: "days-off-from",
-                        class: "st-input",
-                        r#type: "date",
-                        value: "{first}",
-                        aria_invalid: dates_problem,
-                        aria_describedby: dates_problem.then(|| error_id("days-off-from")),
-                        oninput: move |e| first.set(e.value()),
-                    }
-                }
-                Field {
-                    control_id: "days-off-to",
-                    label: fl!(LANGUAGE_LOADER, "days-off-to"),
-                    input {
-                        id: "days-off-to",
-                        class: "st-input",
-                        r#type: "date",
-                        value: "{last}",
-                        aria_invalid: dates_problem,
-                        oninput: move |e| last.set(e.value()),
-                    }
-                }
-            }
-            Field {
-                control_id: "days-off-label",
-                label: fl!(LANGUAGE_LOADER, "days-off-label"),
-                error: label_problem.then(|| fl!(LANGUAGE_LOADER, "days-off-err-label")),
-                input {
-                    id: "days-off-label",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    placeholder: fl!(LANGUAGE_LOADER, "days-off-label-placeholder"),
-                    value: "{label}",
-                    aria_invalid: label_problem,
-                    aria_describedby: label_problem.then(|| error_id("days-off-label")),
-                    oninput: move |e| label.set(e.value()),
-                }
-            }
-            Field {
-                control_id: "days-off-scope",
-                label: fl!(LANGUAGE_LOADER, "days-off-scope"),
-                select {
-                    id: "days-off-scope",
-                    class: "st-input",
-                    onchange: move |e| scope.set(e.value()),
-                    option {
-                        value: "",
-                        selected: scope().is_empty(),
-                        {fl!(LANGUAGE_LOADER, "days-off-scope-all")}
-                    }
-                    for (id, name) in sites.iter() {
-                        option {
-                            key: "{id}",
-                            value: "{id}",
-                            selected: scope() == id.to_string(),
-                            "{name}"
-                        }
-                    }
-                }
-            }
-            div { class: "st-inline",
+        Modal {
+            title,
+            size: ModalSize::Small,
+            on_close: on_cancel,
+            footer: rsx! {
                 button {
                     class: "st-btn",
                     r#type: "submit",
+                    form: "day-off-form",
                     disabled: busy(),
                     {fl!(LANGUAGE_LOADER, "days-off-save")}
                 }
-                button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "days-off-cancel")}
+            },
+            form {
+                id: "day-off-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let (first_day, last_day, text) =
+                        match check_form(&first.read(), &last.read(), &label.read()) {
+                            Ok(checked) => checked,
+                            Err(found) => {
+                                problem.set(Some(found));
+                                return;
+                            }
+                        };
+                    let site_id = Uuid::parse_str(&scope.read()).ok();
+                    problem.set(None);
+                    busy.set(true);
+                    spawn(async move {
+                        let mut message = message;
+                        message.set(None);
+                        match add_day_off(site_id, first_day, last_day, text).await {
+                            Ok(_) => on_saved.call(()),
+                            Err(e) => report_error(&e, message),
+                        }
+                        busy.set(false);
+                    });
+                },
+                ErrorNotice { message }
+                div { class: "st-inline",
+                    Field {
+                        control_id: "days-off-from",
+                        label: fl!(LANGUAGE_LOADER, "days-off-from"),
+                        error: dates_problem.then(|| fl!(LANGUAGE_LOADER, "days-off-err-dates")),
+                        input {
+                            id: "days-off-from",
+                            autofocus: true,
+                            class: "st-input",
+                            r#type: "date",
+                            value: "{first}",
+                            aria_invalid: dates_problem,
+                            aria_describedby: dates_problem.then(|| error_id("days-off-from")),
+                            oninput: move |e| first.set(e.value()),
+                        }
+                    }
+                    Field {
+                        control_id: "days-off-to",
+                        label: fl!(LANGUAGE_LOADER, "days-off-to"),
+                        input {
+                            id: "days-off-to",
+                            class: "st-input",
+                            r#type: "date",
+                            value: "{last}",
+                            aria_invalid: dates_problem,
+                            oninput: move |e| last.set(e.value()),
+                        }
+                    }
+                }
+                Field {
+                    control_id: "days-off-label",
+                    label: fl!(LANGUAGE_LOADER, "days-off-label"),
+                    error: label_problem.then(|| fl!(LANGUAGE_LOADER, "days-off-err-label")),
+                    input {
+                        id: "days-off-label",
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        placeholder: fl!(LANGUAGE_LOADER, "days-off-label-placeholder"),
+                        value: "{label}",
+                        aria_invalid: label_problem,
+                        aria_describedby: label_problem.then(|| error_id("days-off-label")),
+                        oninput: move |e| label.set(e.value()),
+                    }
+                }
+                Field {
+                    control_id: "days-off-scope",
+                    label: fl!(LANGUAGE_LOADER, "days-off-scope"),
+                    select {
+                        id: "days-off-scope",
+                        class: "st-input",
+                        onchange: move |e| scope.set(e.value()),
+                        option {
+                            value: "",
+                            selected: scope().is_empty(),
+                            {fl!(LANGUAGE_LOADER, "days-off-scope-all")}
+                        }
+                        for (id, name) in sites.iter() {
+                            option {
+                                key: "{id}",
+                                value: "{id}",
+                                selected: scope() == id.to_string(),
+                                "{name}"
+                            }
+                        }
+                    }
                 }
             }
         }
