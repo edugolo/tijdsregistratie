@@ -1046,3 +1046,11 @@ steering-managed-empty = Er zijn nog geen sturingsgroepen om uit te kiezen.
 steering-managed-group = Verantwoordelijke van { $group }
 steering-managed-remove = { $name } is dan geen verantwoordelijke meer van { $group }. Zeker?
 steering-managed-err-inactive = Deze sturingsgroep is uitgeschakeld en kan niet meer gekozen worden.
+
+# Nieuwe versie en "Over"
+version-new = Er is een nieuwe versie. Herlaad om ze te gebruiken.
+version-reload = Herladen
+settings-about = Over
+about-version = Versie
+about-changelog = Wijzigingen (changelog)
+about-source = Broncode

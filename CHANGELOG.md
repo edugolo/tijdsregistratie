@@ -7,6 +7,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- A message at the bottom of the screen when a newer version is running on the server, with a
+  button to reload.
+- Instellingen > Over shows the version and links to the changelog and the source code.
+
 ## [0.3.3] - 2026-12-09
 
 ### Fixed

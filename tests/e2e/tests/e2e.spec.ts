@@ -1862,6 +1862,34 @@ test('7v2. a typed settings form asks before another settings section opens', as
   await expect(name).toHaveCount(0);
 });
 
+test('7v3. a newer server version shows one toast with Herladen, and Instellingen > Over shows the version', async () => {
+  const { page } = admin;
+  await page.goto('/beheer/instellingen');
+  await page.getByRole('button', { name: 'Over', exact: true }).click();
+  await expect(page.getByText('Versie', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Wijzigingen (changelog)' })).toHaveAttribute('href', /CHANGELOG\.md$/);
+  await expect(page.getByRole('link', { name: 'Broncode' })).toHaveAttribute('href', /^https:\/\//);
+
+  const toast = page.getByRole('status').filter({ hasText: 'Er is een nieuwe versie.' });
+  await expect(toast).toHaveCount(0);
+
+  // The server answers with another version: coming back to the app shows the toast, once.
+  await page.route('**/api/version', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: '"99.0.0"' }),
+  );
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(toast).toHaveCount(1);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(toast).toHaveCount(1);
+  await expect(toast.getByRole('button', { name: 'Herladen', exact: true })).toBeVisible();
+
+  // Herladen reloads the page; with the real version again there is no toast.
+  await page.unroute('**/api/version');
+  await toast.getByRole('button', { name: 'Herladen', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Instellingen', exact: true })).toBeVisible();
+  await expect(toast).toHaveCount(0);
+});
+
 test('7w. admin sets up steering groups and links Fatima: a confirmation each time, the API shows the codes', async ({
   request,
 }) => {

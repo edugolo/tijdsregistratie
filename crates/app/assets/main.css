@@ -197,3 +197,17 @@ html, body { margin: 0; background: var(--md-surface); color: var(--md-on-surfac
 .impersonation-banner button { min-height: 48px; padding: 0 16px; border: 2px solid currentColor; border-radius: var(--radius); background: transparent; color: inherit; font: inherit; font-weight: 700; cursor: pointer; }
 .impersonation-banner button:disabled { opacity: 0.6; cursor: progress; }
 .view-only-note { color: var(--md-on-surface-variant); font-size: 0.875rem; }
+
+/* Version toast: a persistent snackbar on the inverse surface (DESIGN.md section 4). */
+.version-toast {
+  position: fixed; inset-inline: 16px; bottom: 16px; margin-inline: auto; width: fit-content; max-width: calc(100% - 32px);
+  z-index: 50; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 12px 20px;
+  border-radius: 12px; background: var(--md-inverse-surface); color: var(--md-inverse-on-surface);
+  box-shadow: var(--shadow); font-size: 14px;
+}
+.version-toast p { margin: 0; }
+.version-toast button {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 8px; border: 0; background: transparent;
+  color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer;
+}
+.version-toast button:focus-visible { outline: 3px solid currentColor; outline-offset: 2px; border-radius: 8px; }

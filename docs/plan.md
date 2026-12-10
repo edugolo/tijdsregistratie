@@ -1112,7 +1112,7 @@ clocks, notes or changes anything as someone else.
   touched. A new server function is refused while looking along until it is added to the list;
   a test checks that every listed name is a declared server function and that known mutations
   stay refused.
-- **Allowlist** (reads, plus ending and signing out): `/api/health`, `/api/auth/me`,
+- **Allowlist** (reads, plus ending and signing out): `/api/health`, `/api/version`, `/api/auth/me`,
   `/api/auth/logout`, `/api/impersonation/end`, `/api/impersonation/status`, `/api/branding`,
   `/api/setup/required`, `/api/geocode/enabled`, `/api/clock/today`, `/api/hours/my`,
   `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,

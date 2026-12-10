@@ -2,6 +2,7 @@
 name = "app"
 description = "Dioxus fullstack time registration app"
 version.workspace = true
+repository.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

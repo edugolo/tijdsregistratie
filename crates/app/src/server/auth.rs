@@ -174,10 +174,11 @@ pub mod http {
     const SETUP_PREFIX: &str = "/api/setup/";
     const SETUP_PER_MINUTE: u32 = 10;
     /// Public reads every page load makes: generous, a school shares one address.
-    const PUBLIC_READS: [&str; 3] = [
+    const PUBLIC_READS: [&str; 4] = [
         "/api/setup/required",
         "/api/branding",
         "/api/geocode/enabled",
+        "/api/version",
     ];
     const PUBLIC_PER_MINUTE: u32 = 120;
     /// Address search: every call may cost an upstream request, which is also limited globally.
