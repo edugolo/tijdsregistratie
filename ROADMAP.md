@@ -42,38 +42,44 @@ audited.
   (week A and week B, school weeks versus holidays); whether HR may set everything; whether a
   higher level can lock a setting so it cannot be overridden below.
 
-### v0.4.0
+### v0.5.0
 
-Everything below goes into v0.4.0. Codes and labels of a payroll provider are configuration of the
-organisation (TOML import, editable in the UI, exportable), never code or shipped defaults.
+Planned for v0.5.0 (the v0.4.0 scope was cut on 2026-12-10: what was built shipped, the rest moved
+here). Codes and labels of a payroll provider are configuration of the organisation (TOML import,
+editable in the UI, exportable), never code or shipped defaults.
 
+- **Settings UI for the catalogues** (absence kinds, activities, staff kinds) with TOML import and
+  export from the screen; the organisation, overtime and export settings in the TOML file.
 - **Shareable views:** every filter and view state in the URL (see `AGENTS.md`, "URL state").
-- **Edit panels become modals** on every staff screen; a searchable site filter that scales to many
-  sites; break per weekday as a select (inherit, no break, fixed steps, keeps an odd value).
-- **New version notice** (on focus and a poll about once a minute, with a reload action) and an
-  "About" entry in the settings with the running version.
+- **A searchable site filter** that scales to many sites; break per weekday as a select (inherit,
+  no break, fixed steps, keeps an odd value).
 - **Today:** the summary tiles open their list; a "has worked" tile (started and stopped today).
-- **Start at any site of the organisation**, whatever the person's steering group; the site is shown
-  on Today and Hours and marked when it is not the person's default site.
-- **Rights:** admins set the organisation, sites and steering groups; a manager manages the people of
-  their own sites and steering groups and approves personal agreements.
 - **Hours, first page:** start and stop (not the break), worked marked when it differs from the
-  contract (contract in brackets), overtime, site and the reason for a deviation.
+  contract (contract in brackets), overtime, site and the reason for a deviation; real tabs.
 - **Calendar per person:** a month view with the schedule, absences and overtime, editable ahead.
-- **Absence kinds** (sick leave, holiday, public holiday and replacement day, work accident, short
-  leave, ...) as a configurable catalogue with a payroll code per kind; chosen per day instead of
-  entering hours. Public holidays may be left to the payroll provider (configurable per kind).
-- **Overtime banking:** overtime builds a balance per person and can be taken later (for example in
-  school holidays); accrual and taking are configurable kinds with their own export codes.
+- **Absence kinds** chosen per day instead of entering hours, with a payroll code per kind; public
+  holidays may be left to the payroll provider (configurable per kind).
+- **Personal agreements:** a schedule that differs for a period, approved by the manager.
+- **Overtime banking:** overtime builds a balance per person and can be taken later; accrual and
+  taking are configurable kinds with their own export codes; off, automatic or approved.
 - **Planned overtime and planned exceptions** entered ahead by managers: no early or late signal,
   and the hours stay apart from the balance.
 - **Activities / cost centres** (for example supervision and cleaning) to split a person's hours.
-- **Validation** redesigned (per person or per steering group; an interim validation by a
-  stand-in manager) and an export choice between schedule and worked hours.
-- **Follow-up fix:** contract days before a person existed no longer count as missing hours.
+- **Validation per person**, shown and done per steering group, with an interim validation by a
+  stand-in manager; never one's own hours (a manager who also works is validated by HR or another
+  manager). An export with unvalidated people is blocked by default (`export_unvalidated = "warn"`
+  as an organisation setting).
+- **Export choice** between the schedule and the worked hours.
+- **Managers who clock their own time:** a person with a site, employee or manager, can start and
+  stop; today the people screen swaps the employee role for the manager role, which leaves a
+  manager without a site to clock at.
+- **Web Push for new messages** ("Je hebt een nieuw bericht van ..."), without the message text.
+- **Person modal** as one form with tabs and a save button (mockup 01), if the organisation wants it.
 
-Still open with the organisation (questionnaire 3): automatic versus approved overtime and limits,
-the validation level, when to export the schedule, how activities are chosen, who enters absences,
+Still open with the organisation: automatic versus approved overtime and limits, who validates a
+person (the steering group's manager or the local manager), whether a site's manager sees the days
+of people of other groups who worked there, a change of steering group within a month, the
+validation rhythm, when to export the schedule, how activities are chosen, who enters absences,
 whether students and flexi-jobs clock in, e-mail notice content, and the settings that may differ
 per site or person.
 
