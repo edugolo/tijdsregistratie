@@ -1401,8 +1401,18 @@ mod tests {
             .await
             .unwrap()
             .id;
+        // The tests work on fixed dates in the past: people were created long before those.
+        backdate_person(pool, id).await;
         role::assign(pool, id, r, site, None).await.unwrap();
         id
+    }
+
+    async fn backdate_person(pool: &PgPool, id: Uuid) {
+        sqlx::query("UPDATE person SET created_at = '2026-01-01 00:00:00+00' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     async fn scope(pool: &PgPool, id: Uuid) -> StaffScope {
@@ -3021,6 +3031,7 @@ mod tests {
             .await
             .unwrap()
             .id;
+        backdate_person(&pool, nina).await;
         let mut conn = pool.acquire().await.unwrap();
         store::repo::contract::set_schedule(&mut conn, nina, &[456; 7])
             .await

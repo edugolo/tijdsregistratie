@@ -3761,9 +3761,14 @@ mod tests {
             .await
             .unwrap();
         let days = &out.people[0].days;
-        assert_eq!(days.len(), 20);
+        // The days before she existed have no contract minutes and no events: they are not
+        // listed at all, so none of them can carry a missing start.
+        assert_eq!(
+            days.iter().map(|d| d.date).collect::<Vec<_>>(),
+            vec![day(20), day(21)]
+        );
         for d in days {
-            assert_eq!(d.flags.missing_start, d.date >= day(20), "{}", d.date);
+            assert!(d.flags.missing_start, "{}", d.date);
         }
         // Vandaag (10 March, before she existed) shows no start signal either.
         let o = today_overview(&e, &s.admin, None, ts(13, 0)).await.unwrap();
