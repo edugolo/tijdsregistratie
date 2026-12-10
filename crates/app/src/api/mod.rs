@@ -2,6 +2,7 @@
 //! server and generates an HTTP call on the client. Bodies delegate to `crate::server`.
 
 pub mod auth;
+pub mod catalogues;
 pub mod clock;
 pub mod days_off;
 pub mod email;

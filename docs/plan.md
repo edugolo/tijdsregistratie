@@ -319,7 +319,29 @@ Encrypted columns marked 🔒.
   payroll number only on people they may manage (not admins, HR members or themselves), each
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
-  API (`GET /people`).
+  API (`GET /people`). Since v0.4.0 two flags: `clocks` (people of this type clock in and out) and
+  `accrues_overtime` (their extra hours count as overtime), both default true; set with the same
+  create and update functions and audited by field name.
+- `time_kind` — id, key (stable, `^[a-z0-9][a-z0-9_-]{0,39}$`, unique), label (1 to 60 chars), colour
+  (`#rrggbb`), category (`absence`, `overtime_take`, `overtime_accrue`, `planned_extra`), export_code
+  (optional, `^[A-Za-z0-9][A-Za-z0-9_.-]{0,19}$`, the organisation's code for its payroll or accounting
+  system; the code knows no provider), pay (`paid`, `leave`, `unpaid`) and entered_by (`manager`,
+  `employee`) (both only meaningful for `absence` and `overtime_take`; other categories store the
+  defaults), exported (false: the payroll provider fills it itself), sort_order, active, created_at,
+  updated_at. Plain configuration, no seed rows. At most one active `overtime_accrue` kind (partial
+  unique index): it codes the overtime part of worked minutes. A kind that is in use is deactivated,
+  never deleted (foreign keys), and its category cannot change (409 `in_use`).
+- `activity` — id, key (as for `time_kind`, unique), label, colour, cost_centre (optional, 1 to 50
+  chars), sort_order, active, created_at. Plain configuration, no seed rows.
+- `day_off.time_kind_id` (nullable, references `time_kind`): a day off may carry a kind. `site.key` and
+  `site_group.key` (nullable, unique, same shape as the kind key) are the stable keys for the
+  configuration import.
+- Catalogue server functions (`server::catalogues`): `list_time_kinds`/`list_activities` for all staff;
+  `create/update/set_active` for time kinds and activities for admins only (`can_manage_settings`),
+  audit actions `time_kind.created/.updated/.activated/.deactivated` and the same for `activity.*`, field
+  names only. A 409 names what clashed in `details`: `key`, `in_use` or `one_accrue`. Pure rules for
+  key, colour, export code, label and cost centre, and the enums `KindCategory`, `Pay` and `EnteredBy`,
+  are in `domain::catalogue`.
 - `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, the first a letter or digit, unique without regard to case), name (1 to
   100 chars on one line, unique without regard to case), active, created_at. Organisation
   configuration in plaintext, not personal data; separate from the cost centre of a site or a

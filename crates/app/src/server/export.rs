@@ -1743,9 +1743,10 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         validate_both(&pool, &k, &s).await;
-        let ct = hours::create_contract_type(&e, &s.admin, "contractueel", "Contractueel")
-            .await
-            .unwrap();
+        let ct =
+            hours::create_contract_type(&e, &s.admin, "contractueel", "Contractueel", true, true)
+                .await
+                .unwrap();
         hours::set_person_contract_type(&e, &s.hr, s.eva, Some(ct.id))
             .await
             .unwrap();

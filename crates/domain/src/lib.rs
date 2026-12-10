@@ -2,6 +2,7 @@
 //!
 //! This crate performs no IO, no database access and never reads the clock; callers pass time in.
 
+pub mod catalogue;
 pub mod correction;
 pub mod day;
 pub mod follow_up;
@@ -13,6 +14,10 @@ pub mod steering;
 pub mod text;
 pub mod zone;
 
+pub use catalogue::{
+    COST_CENTRE_MAX_CHARS, EXPORT_CODE_MAX_CHARS, EnteredBy, KEY_MAX_CHARS, KindCategory,
+    LABEL_MAX_CHARS, Pay, catalogue_key, catalogue_label, colour, cost_centre, export_code,
+};
 pub use correction::{
     Correction, CorrectionHistory, EffectiveEvent, StopDeviation, apply_corrections,
     contract_minutes_on, correction_history, deviation_minutes, margined_deviation,
