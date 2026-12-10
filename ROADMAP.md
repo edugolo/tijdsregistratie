@@ -48,9 +48,6 @@ Planned for v0.5.0 (the v0.4.0 scope was cut on 2026-12-10: what was built shipp
 here). Codes and labels of a payroll provider are configuration of the organisation (TOML import,
 editable in the UI, exportable), never code or shipped defaults.
 
-- **Built, waiting for v0.5.0:** a new version notice with a reload action and Instellingen › Over
-  (PR #48); the organisation as a TOML file with `admin import-config` / `export-config` (PR #53);
-  edit dialogs (modals) instead of side panels (PR #54).
 - **Settings UI for the catalogues** (absence kinds, activities, staff kinds) with TOML import and
   export from the screen; the organisation, overtime and export settings in the TOML file.
 - **Shareable views:** every filter and view state in the URL (see `AGENTS.md`, "URL state").

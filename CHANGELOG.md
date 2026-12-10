@@ -13,18 +13,35 @@ All notable changes to this project are documented in this file. The format is b
 
 - One migration runs at startup (catalogues of time kinds and activities, two flags on contract
   types); it is quick and adds no data.
+- New `admin` commands `import-config` and `export-config` read and write the organisation file
+  (TOML, example in `config/example/organisation.toml`). `seed-sites` keeps working and now uses
+  the same import.
+- Installed apps notice the new version by themselves and offer to reload.
 
 ### Added
 
+- A notice when a newer version is running on the server, with a "Herladen" button; it checks
+  when the app comes back to the foreground and about once a minute. Instellingen › Over shows the
+  running version with links to the changelog and the source code.
 - Employees can start and stop at any site of the organisation, whatever their steering group.
   Vandaag and Uren show the site, marked when it is not the person's default site.
 - A manager reaches the employees of the steering groups they are responsible for: the whole
   person when every link of that person lies in those groups, otherwise only the days worked in
   them. Never other managers, HR or admins, and never themselves.
+- The organisation as a TOML file: sites, site groups, steering groups, contract types, time kinds
+  and activities are imported (with a dry run and a report, matched on stable keys, never deleted)
+  and exported again for review and version control.
 - Catalogues of time kinds (absence, overtime taken or accrued, planned extra work) and activities,
   each with an optional payroll code, kept by admins; contract types get the flags "clocks" and
   "accrues overtime". The screens follow in 0.5.0; API: `GET /api/catalogues/time-kinds`,
   `GET /api/catalogues/activities` and the admin routes under `/api/admin/catalogues/`.
+
+### Changed
+
+- Editing happens in a dialog in the middle of the screen instead of a side panel: people, a day
+  in Uren, adding a person, reopening an exported period, sites, site groups, contract types,
+  steering groups, days off, export profiles and API keys. Escape and a click next to the dialog
+  ask first when something is unsaved; on a phone the dialog fills the screen.
 
 ### Fixed
 
