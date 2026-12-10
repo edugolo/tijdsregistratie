@@ -272,7 +272,7 @@ async fn people_carry_the_code_of_their_contract_type(pool: PgPool) {
     let f = fixture(&pool, "on").await;
     let app = router(&f, 100);
     let k = key(&pool, &[ApiScope::PeopleRead], None).await;
-    let ct = contract_type::create(&pool, "contractueel", "Contractueel")
+    let ct = contract_type::create(&pool, "contractueel", "Contractueel", true, true)
         .await
         .unwrap();
     person::set_contract_type_id(&pool, f.anna, Some(ct.id))

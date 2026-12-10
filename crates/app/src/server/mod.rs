@@ -2,6 +2,7 @@
 
 pub mod api_v1;
 pub mod auth;
+pub mod catalogues;
 pub mod clock;
 pub mod config;
 pub mod days_off;

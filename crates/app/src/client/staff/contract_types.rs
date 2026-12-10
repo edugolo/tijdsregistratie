@@ -56,6 +56,9 @@ struct Draft {
     id: Option<Uuid>,
     code: String,
     label: String,
+    /// Flags the form does not edit yet; they travel with the save unchanged.
+    clocks: bool,
+    accrues_overtime: bool,
 }
 
 impl Draft {
@@ -64,6 +67,8 @@ impl Draft {
             id: None,
             code: String::new(),
             label: String::new(),
+            clocks: true,
+            accrues_overtime: true,
         }
     }
 }
@@ -156,6 +161,8 @@ pub fn ContractTypesSection() -> Element {
                                                 id: Some(source.id),
                                                 code: source.code.clone(),
                                                 label: source.label.clone(),
+                                                clocks: source.clocks,
+                                                accrues_overtime: source.accrues_overtime,
                                             }));
                                         },
                                         {fl!(LANGUAGE_LOADER, "contract-type-edit")}
@@ -190,6 +197,7 @@ pub fn ContractTypesSection() -> Element {
 #[component]
 fn TypeForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
     let id = draft.id;
+    let (clocks, accrues_overtime) = (draft.clocks, draft.accrues_overtime);
     let mut code = use_signal(|| draft.code.clone());
     let mut label = use_signal(|| draft.label.clone());
     let saved_code = draft.code.clone();
@@ -235,8 +243,8 @@ fn TypeForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<()
                     let mut message = message;
                     message.set(None);
                     let saved = match id {
-                        None => create_contract_type(code, label).await.map(|_| ()),
-                        Some(id) => update_contract_type(id, code, label).await.map(|_| ()),
+                        None => create_contract_type(code, label, clocks, accrues_overtime).await.map(|_| ()),
+                        Some(id) => update_contract_type(id, code, label, clocks, accrues_overtime).await.map(|_| ()),
                     };
                     match saved {
                         Ok(()) => on_saved.call(()),

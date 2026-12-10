@@ -389,6 +389,10 @@ pub struct ContractTypeDto {
     /// Short plain code, unique without regard to case; the export and the API hand it out.
     pub code: String,
     pub label: String,
+    /// Whether people of this type clock in and out.
+    pub clocks: bool,
+    /// Whether their extra hours count as overtime.
+    pub accrues_overtime: bool,
     /// A deactivated type stays assigned to people but cannot be chosen any more.
     pub active: bool,
 }
@@ -410,27 +414,34 @@ pub async fn contract_types() -> Result<Vec<ContractTypeDto>, ServerFnError> {
 pub async fn create_contract_type(
     code: String,
     label: String,
+    clocks: bool,
+    accrues_overtime: bool,
 ) -> Result<ContractTypeDto, ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::create_contract_type(&env, &scope, &code, &label).await?)
+    Ok(logic::create_contract_type(&env, &scope, &code, &label, clocks, accrues_overtime).await?)
 }
 
-/// Admins only. Replaces the code and the label; 404 for an unknown type, 409 when the code is
+/// Admins only. Replaces the code, the label and the flags; 404 for an unknown type, 409 when the code is
 /// taken.
 #[post("/api/hours/contract-type/update")]
 pub async fn update_contract_type(
     id: Uuid,
     code: String,
     label: String,
+    clocks: bool,
+    accrues_overtime: bool,
 ) -> Result<ContractTypeDto, ServerFnError> {
     use crate::server::{app_state, auth, hours as logic, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(logic::update_contract_type(&env, &scope, id, &code, &label).await?)
+    Ok(
+        logic::update_contract_type(&env, &scope, id, &code, &label, clocks, accrues_overtime)
+            .await?,
+    )
 }
 
 /// Admins only. People keep a deactivated type; it only cannot be chosen any more.

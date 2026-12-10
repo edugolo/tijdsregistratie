@@ -476,6 +476,8 @@ mod tests {
             id,
             code: label.to_lowercase(),
             label: label.to_string(),
+            clocks: true,
+            accrues_overtime: true,
             active,
         }
     }

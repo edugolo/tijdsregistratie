@@ -1962,6 +1962,8 @@ impl From<ContractType> for ContractTypeDto {
             id: t.id,
             code: t.code,
             label: t.label,
+            clocks: t.clocks,
+            accrues_overtime: t.accrues_overtime,
             active: t.active,
         }
     }
@@ -1983,27 +1985,30 @@ pub async fn create_contract_type(
     scope: &StaffScope,
     code: &str,
     label: &str,
+    clocks: bool,
+    accrues_overtime: bool,
 ) -> Result<ContractTypeDto> {
     require_admin(scope)?;
     let code = validate_contract_type_code(code)?;
     let label = validate_contract_type_label(label)?;
     let mut tx = env.pool.begin().await?;
     // A taken code aborts the statement; the transaction is dropped (rolled back) then.
-    let made = stored(contract_type::create(&mut *tx, &code, &label).await)?;
+    let made =
+        stored(contract_type::create(&mut *tx, &code, &label, clocks, accrues_overtime).await)?;
     audit::record(
         &mut *tx,
         Some(scope.person_id),
         "contract_type.created",
         "contract_type",
         Some(made.id),
-        &["code", "label"],
+        &["code", "label", "clocks", "accrues_overtime"],
     )
     .await?;
     tx.commit().await?;
     Ok(made.into())
 }
 
-/// Admins only. Replaces the code and the label; only the fields that really change reach the
+/// Admins only. Replaces the code, the label and the flags; only the fields that really change reach the
 /// audit log, and an identical request writes nothing.
 pub async fn update_contract_type(
     env: &StaffEnv<'_>,
@@ -2011,6 +2016,8 @@ pub async fn update_contract_type(
     id: Uuid,
     code: &str,
     label: &str,
+    clocks: bool,
+    accrues_overtime: bool,
 ) -> Result<ContractTypeDto> {
     require_admin(scope)?;
     let code = validate_contract_type_code(code)?;
@@ -2026,10 +2033,17 @@ pub async fn update_contract_type(
     if current.label != label {
         changed.push("label");
     }
+    if current.clocks != clocks {
+        changed.push("clocks");
+    }
+    if current.accrues_overtime != accrues_overtime {
+        changed.push("accrues_overtime");
+    }
     if changed.is_empty() {
         return Ok(current.into());
     }
-    let updated = stored(contract_type::update(&mut *tx, id, &code, &label).await)?;
+    let updated =
+        stored(contract_type::update(&mut *tx, id, &code, &label, clocks, accrues_overtime).await)?;
     audit::record(
         &mut *tx,
         Some(scope.person_id),
@@ -4281,15 +4295,52 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn contract_type_flags_are_stored_and_audited(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let made = create_contract_type(&e, &s.admin, "volunteer", "Volunteer", false, false)
+            .await
+            .unwrap();
+        assert!(!made.clocks && !made.accrues_overtime);
+        // An identical request changes nothing; a flag change is audited by field name.
+        let same = update_contract_type(
+            &e,
+            &s.admin,
+            made.id,
+            "volunteer",
+            "Volunteer",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same, made);
+        let changed =
+            update_contract_type(&e, &s.admin, made.id, "volunteer", "Volunteer", true, false)
+                .await
+                .unwrap();
+        assert!(changed.clocks && !changed.accrues_overtime);
+        assert_eq!(list_contract_types(&e).await.unwrap(), vec![changed]);
+        let fields: Vec<String> = sqlx::query_scalar(
+            "SELECT unnest(changed_fields) FROM audit_log WHERE action = 'contract_type.updated'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fields, ["clocks"]);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn contract_types_are_admin_configuration(pool: PgPool) {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         // Only admins create, change, activate and deactivate types.
         for who in [&s.mgr_a, &s.hr] {
-            let r = create_contract_type(&e, who, "Contractueel", "Contractueel").await;
+            let r = create_contract_type(&e, who, "Contractueel", "Contractueel", true, true).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
-            let r = update_contract_type(&e, who, Uuid::new_v4(), "x", "y").await;
+            let r = update_contract_type(&e, who, Uuid::new_v4(), "x", "y", true, true).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
             let r = set_contract_type_active(&e, who, Uuid::new_v4(), false).await;
             assert_eq!(r.unwrap_err(), HoursError::Forbidden);
@@ -4305,24 +4356,31 @@ mod tests {
             "a\nb",
             &"1".repeat(21),
         ] {
-            let r = create_contract_type(&e, &s.admin, bad, "Naam").await;
+            let r = create_contract_type(&e, &s.admin, bad, "Naam", true, true).await;
             assert_eq!(r.unwrap_err(), HoursError::Invalid("code"), "{bad:?}");
         }
         for bad in ["", "  ", "a\tb", "a\nb", "a\r\nb", &"x".repeat(61)] {
-            let r = create_contract_type(&e, &s.admin, "ok", bad).await;
+            let r = create_contract_type(&e, &s.admin, "ok", bad, true, true).await;
             assert_eq!(r.unwrap_err(), HoursError::Invalid("label"), "{bad:?}");
         }
-        let made = create_contract_type(&e, &s.admin, " Contractueel-26 ", " Contractueel ")
-            .await
-            .unwrap();
+        let made = create_contract_type(
+            &e,
+            &s.admin,
+            " Contractueel-26 ",
+            " Contractueel ",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
         assert!((made.code.as_str(), made.label.as_str()) == ("Contractueel-26", "Contractueel"));
         assert!(made.active);
         // Taken, also in another case; nothing written.
         let audits = audit_count(&pool).await;
-        let r = create_contract_type(&e, &s.admin, "contractueel-26", "Tweede").await;
+        let r = create_contract_type(&e, &s.admin, "contractueel-26", "Tweede", true, true).await;
         assert_eq!(r.unwrap_err(), HoursError::Conflict("code"));
         assert_eq!(audit_count(&pool).await, audits);
-        let flexi = create_contract_type(&e, &s.admin, "Flexi_job", "Flexi-job")
+        let flexi = create_contract_type(&e, &s.admin, "Flexi_job", "Flexi-job", true, true)
             .await
             .unwrap();
         // Any staff member sees the list, sorted by label.
@@ -4331,21 +4389,37 @@ mod tests {
             vec![made.clone(), flexi.clone()]
         );
         // A change records only the fields that changed.
-        let renamed =
-            update_contract_type(&e, &s.admin, flexi.id, "Flexi_job", "Flexi-job student")
-                .await
-                .unwrap();
+        let renamed = update_contract_type(
+            &e,
+            &s.admin,
+            flexi.id,
+            "Flexi_job",
+            "Flexi-job student",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(renamed.label, "Flexi-job student");
         assert_eq!(last_fields(&pool, "contract_type.updated").await, ["label"]);
-        let recoded = update_contract_type(&e, &s.admin, flexi.id, "Flexi", "Flexi-job student")
-            .await
-            .unwrap();
+        let recoded = update_contract_type(
+            &e,
+            &s.admin,
+            flexi.id,
+            "Flexi",
+            "Flexi-job student",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(last_fields(&pool, "contract_type.updated").await, ["code"]);
-        let r = update_contract_type(&e, &s.admin, flexi.id, "CONTRACTUEEL-26", "x").await;
+        let r =
+            update_contract_type(&e, &s.admin, flexi.id, "CONTRACTUEEL-26", "x", true, true).await;
         assert_eq!(r.unwrap_err(), HoursError::Conflict("code"));
-        let r = update_contract_type(&e, &s.admin, Uuid::new_v4(), "x", "y").await;
+        let r = update_contract_type(&e, &s.admin, Uuid::new_v4(), "x", "y", true, true).await;
         assert_eq!(r.unwrap_err(), HoursError::NotFound);
-        let r = update_contract_type(&e, &s.admin, flexi.id, "x", "").await;
+        let r = update_contract_type(&e, &s.admin, flexi.id, "x", "", true, true).await;
         assert_eq!(r.unwrap_err(), HoursError::Invalid("label"));
         // Deactivated types stay in the list and come back.
         let off = set_contract_type_active(&e, &s.admin, made.id, false)
@@ -4384,7 +4458,7 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         let other_hr = mk_person(&pool, &k, "Henny Hr", Role::Hr, None).await;
-        let t = create_contract_type(&e, &s.admin, "Contractueel", "Contractueel")
+        let t = create_contract_type(&e, &s.admin, "Contractueel", "Contractueel", true, true)
             .await
             .unwrap();
         // Managers never set it.
