@@ -129,12 +129,18 @@ impl TypeChoice {
 }
 
 /// `can_schedule` alone (a manager on someone of their steering groups) shows and enables the
-/// weekdays and breaks only; the contract type and the payroll number need `can_manage`.
+/// weekdays and breaks only; the contract type and the payroll number show for `can_view_all` (admin and HR) and
+/// change with `can_manage`.
 /// `can_manage` is false for HR on a person they may not change: the whole block is shown, but
 /// off (the server refuses the change anyway). The minutes and the payroll number do not
 /// depend on the list of types: when that list fails to load, only the select shows the error.
 #[component]
-pub fn ContractSection(person_id: Uuid, can_manage: bool, can_schedule: bool) -> Element {
+pub fn ContractSection(
+    person_id: Uuid,
+    can_view_all: bool,
+    can_manage: bool,
+    can_schedule: bool,
+) -> Element {
     let loaded = use_loaded(move || person_contract(person_id));
     let types = use_loaded(contract_types);
     rsx! {
@@ -147,6 +153,7 @@ pub fn ContractSection(person_id: Uuid, can_manage: bool, can_schedule: bool) ->
                         contract,
                         types: types.get(),
                         types_failed: types.failed(),
+                        can_view_all,
                         can_manage,
                         can_schedule,
                     }
@@ -167,6 +174,7 @@ fn ContractForm(
     contract: ContractDto,
     types: Option<Vec<ContractTypeDto>>,
     types_failed: bool,
+    can_view_all: bool,
     can_manage: bool,
     can_schedule: bool,
 ) -> Element {
@@ -204,7 +212,7 @@ fn ContractForm(
     let total = parse_week(&texts.read()).map(|w| w.iter().sum::<u32>());
     rsx! {
         ErrorNotice { message }
-        if can_manage {
+        if can_view_all {
             div { class: "st-form",
                 match (types.as_deref(), types_failed) {
                     (Some(_), _) => rsx! {
@@ -368,7 +376,7 @@ fn ContractForm(
                 }
             }
         }
-        if can_manage {
+        if can_view_all {
             form {
                 class: "st-form",
                 novalidate: true,

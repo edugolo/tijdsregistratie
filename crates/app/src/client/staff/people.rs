@@ -766,6 +766,7 @@ fn PersonPanel(
                 ContractSection {
                     key: "{id}",
                     person_id: id,
+                    can_view_all,
                     can_manage: can_view_all && manageable,
                     can_schedule: person.can_schedule,
                 }

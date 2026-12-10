@@ -327,10 +327,10 @@ impl Reach {
 }
 
 /// Whether the scope reaches the day `date` of `person_id`, whose recorded and effective events
-/// are in `data`: through the person ([`check_person`]) or wholly their steering group now and on that day (R1g),
-/// else through an event that day at one of
-/// its sites, else through the steering group of the day. Anyone else, and an unknown person,
-/// gives the same `Forbidden` for a manager (admins and HR get `NotFound` for an unknown person).
+/// are in `data`: through the person ([`check_person`]) or wholly their steering group now and on
+/// that day (R1g), else through an event that day at one of its sites, else through the steering
+/// group of the day. Anyone else, and an unknown person, gives the same `Forbidden` for a manager
+/// (admins and HR get `NotFound` for an unknown person).
 async fn check_day(
     conn: &mut PgConnection,
     env: &StaffEnv<'_>,
