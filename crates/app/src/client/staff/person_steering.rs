@@ -121,7 +121,7 @@ fn confirm_text(data: &PersonSteeringDto, change: Change, from: NaiveDate) -> St
 pub fn SteeringSection(person_id: Uuid, can_edit: bool) -> Element {
     let loaded = use_loaded_quiet(move || person_steering_groups(person_id));
     rsx! {
-        section { class: "st-panel-section",
+        section { class: "st-modal-section",
             h3 { {fl!(LANGUAGE_LOADER, "steering-panel-title")} }
             match loaded.get() {
                 Some(data) => rsx! {

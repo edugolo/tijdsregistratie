@@ -11,6 +11,7 @@ use super::flow::{ErrorNotice, report_error};
 use super::icons::{Icon, IconKind};
 use super::layout::use_staff_context;
 use super::load::{Skeleton, use_loaded};
+use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
 use super::timing::{date_label, now_ms};
 use super::unsaved::{text_changed, use_unsaved};
@@ -99,6 +100,15 @@ pub fn IntegrationsSection() -> Element {
         if let Some(fresh) = created() {
             CreatedKey { fresh, on_done: move |_| created.set(None) }
         }
+        div { class: "st-inline",
+            button {
+                class: "st-btn",
+                r#type: "button",
+                onclick: move |_| creating.set(true),
+                Icon { kind: IconKind::Plus }
+                {fl!(LANGUAGE_LOADER, "integrations-create")}
+            }
+        }
         if creating() {
             KeyForm {
                 sites: ctx.sites.clone(),
@@ -108,16 +118,6 @@ pub fn IntegrationsSection() -> Element {
                     keys.reload();
                 },
                 on_cancel: move |_| creating.set(false),
-            }
-        } else {
-            div { class: "st-inline",
-                button {
-                    class: "st-btn",
-                    r#type: "button",
-                    onclick: move |_| creating.set(true),
-                    Icon { kind: IconKind::Plus }
-                    {fl!(LANGUAGE_LOADER, "integrations-create")}
-                }
             }
         }
         h3 { {fl!(LANGUAGE_LOADER, "integrations-keys")} }
@@ -257,8 +257,18 @@ fn CreatedKey(fresh: CreatedKeyDto, on_done: EventHandler<()>) -> Element {
     let mut copied = use_signal(|| false);
     let secret = fresh.key.clone();
     rsx! {
-        div { class: "st-card st-form st-created", role: "group", aria_label: fl!(LANGUAGE_LOADER, "integrations-created-title"),
-            h3 { {fl!(LANGUAGE_LOADER, "integrations-created-title")} }
+        Modal {
+            title: fl!(LANGUAGE_LOADER, "integrations-created-title"),
+            size: ModalSize::Small,
+            // No `on_close`: only "Klaar" closes it, the key cannot be shown again.
+            footer: rsx! {
+                button {
+                    class: "st-btn",
+                    r#type: "button",
+                    onclick: move |_| on_done.call(()),
+                    {fl!(LANGUAGE_LOADER, "integrations-done")}
+                }
+            },
             div { class: "st-notice st-notice-warn", role: "alert",
                 Icon { kind: IconKind::Alert, size: 20 }
                 p { {fl!(LANGUAGE_LOADER, "integrations-created-warning")} }
@@ -293,12 +303,6 @@ fn CreatedKey(fresh: CreatedKeyDto, on_done: EventHandler<()>) -> Element {
                         {fl!(LANGUAGE_LOADER, "integrations-copy")}
                     }
                 }
-                button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_done.call(()),
-                    {fl!(LANGUAGE_LOADER, "integrations-done")}
-                }
             }
         }
     }
@@ -327,146 +331,152 @@ fn KeyForm(
         Some(KeyFormError::NameEmpty | KeyFormError::NameTooLong)
     );
     let scopes_problem = problem() == Some(KeyFormError::NoScopes);
+    let title = fl!(LANGUAGE_LOADER, "integrations-create-title");
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            aria_label: fl!(LANGUAGE_LOADER, "integrations-create-title"),
-            onsubmit: move |e| {
-                e.prevent_default();
-                let checked = scopes.read().clone();
-                let trimmed = match check_key_form(&name.read(), &checked) {
-                    Ok(trimmed) => trimmed,
-                    Err(found) => {
-                        problem.set(Some(found));
-                        return;
-                    }
-                };
-                problem.set(None);
-                busy.set(true);
-                let picked = chosen_sites.read().clone();
-                let site_ids = (!picked.is_empty()).then_some(picked);
-                let days = expiry().days();
-                spawn(async move {
-                    let mut message = message;
-                    message.set(None);
-                    match create_api_key(trimmed, checked, site_ids, days).await {
-                        Ok(created) => on_created.call(created),
-                        Err(e) => report_error(&e, message),
-                    }
-                    busy.set(false);
-                });
-            },
-            h3 { {fl!(LANGUAGE_LOADER, "integrations-create-title")} }
-            ErrorNotice { message }
-            Field {
-                control_id: "api-key-name",
-                label: fl!(LANGUAGE_LOADER, "integrations-name"),
-                error: name_problem.then(|| fl!(LANGUAGE_LOADER, "integrations-err-name")),
-                input {
-                    id: "api-key-name",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    value: "{name}",
-                    aria_invalid: name_problem,
-                    aria_describedby: name_problem.then(|| error_id("api-key-name")),
-                    oninput: move |e| name.set(e.value()),
-                }
-            }
-            fieldset { class: "st-fieldset",
-                legend { {fl!(LANGUAGE_LOADER, "integrations-scopes")} }
-                for scope in SCOPES {
-                    label { key: "{scope}", class: "st-check",
-                        input {
-                            r#type: "checkbox",
-                            checked: scopes.read().iter().any(|s| s == scope),
-                            onchange: move |e| {
-                                let mut next: Vec<String> = scopes
-                                    .read()
-                                    .iter()
-                                    .filter(|s| s.as_str() != scope)
-                                    .cloned()
-                                    .collect();
-                                if e.checked() {
-                                    next.push(scope.to_string());
-                                }
-                                scopes.set(next);
-                            },
-                        }
-                        span { class: "st-check-text",
-                            strong { {scope_label(scope)} }
-                            span { class: "st-sub", {scope_help(scope)} }
-                        }
-                    }
-                }
-                if scopes.read().iter().any(|s| s == "people:write") {
-                    div { class: "st-notice st-notice-warn", role: "status",
-                        Icon { kind: IconKind::Alert, size: 20 }
-                        p { {fl!(LANGUAGE_LOADER, "integrations-people-write-warning")} }
-                    }
-                }
-                if scopes_problem {
-                    span { class: "st-error", role: "alert",
-                        Icon { kind: IconKind::Alert, size: 14 }
-                        {fl!(LANGUAGE_LOADER, "integrations-err-scopes")}
-                    }
-                }
-            }
-            div { class: "st-form",
-                h3 { {fl!(LANGUAGE_LOADER, "integrations-sites")} }
-                p { class: "st-sub", {fl!(LANGUAGE_LOADER, "integrations-sites-help")} }
-                div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "integrations-sites"),
-                    for option in sites.iter() {
-                        {
-                            let id = option.id;
-                            let active = chosen_sites.read().contains(&id);
-                            rsx! {
-                                button {
-                                    key: "{id}",
-                                    class: if active { "st-filter st-filter-active" } else { "st-filter" },
-                                    r#type: "button",
-                                    aria_pressed: "{active}",
-                                    onclick: move |_| {
-                                        let on = !chosen_sites.read().contains(&id);
-                                        let next = super::map::toggle_site(&chosen_sites.read(), id, on);
-                                        chosen_sites.set(next);
-                                    },
-                                    if active {
-                                        Icon { kind: IconKind::Check, size: 14 }
-                                    }
-                                    "{option.name}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "st-form",
-                h3 { {fl!(LANGUAGE_LOADER, "integrations-expiry")} }
-                div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "integrations-expiry"),
-                    for option in Expiry::ALL {
-                        button {
-                            key: "{option:?}",
-                            class: if expiry() == option { "st-filter st-filter-active" } else { "st-filter" },
-                            r#type: "button",
-                            aria_pressed: "{expiry() == option}",
-                            onclick: move |_| expiry.set(option),
-                            if expiry() == option {
-                                Icon { kind: IconKind::Check, size: 14 }
-                            }
-                            {expiry_label(option)}
-                        }
-                    }
-                }
-            }
-            div { class: "st-inline",
-                button { class: "st-btn", r#type: "submit", disabled: busy(), {fl!(LANGUAGE_LOADER, "integrations-create")} }
+        Modal {
+            title,
+            size: ModalSize::Medium,
+            on_close: on_cancel,
+            footer: rsx! {
                 button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "integrations-cancel")}
+                    class: "st-btn",
+                    r#type: "submit",
+                    form: "api-key-form",
+                    disabled: busy(),
+                    {fl!(LANGUAGE_LOADER, "integrations-create")}
+                }
+            },
+            form {
+                id: "api-key-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let checked = scopes.read().clone();
+                    let trimmed = match check_key_form(&name.read(), &checked) {
+                        Ok(trimmed) => trimmed,
+                        Err(found) => {
+                            problem.set(Some(found));
+                            return;
+                        }
+                    };
+                    problem.set(None);
+                    busy.set(true);
+                    let picked = chosen_sites.read().clone();
+                    let site_ids = (!picked.is_empty()).then_some(picked);
+                    let days = expiry().days();
+                    spawn(async move {
+                        let mut message = message;
+                        message.set(None);
+                        match create_api_key(trimmed, checked, site_ids, days).await {
+                            Ok(created) => on_created.call(created),
+                            Err(e) => report_error(&e, message),
+                        }
+                        busy.set(false);
+                    });
+                },
+                ErrorNotice { message }
+                Field {
+                    control_id: "api-key-name",
+                    label: fl!(LANGUAGE_LOADER, "integrations-name"),
+                    error: name_problem.then(|| fl!(LANGUAGE_LOADER, "integrations-err-name")),
+                    input {
+                        id: "api-key-name",
+                        autofocus: true,
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        value: "{name}",
+                        aria_invalid: name_problem,
+                        aria_describedby: name_problem.then(|| error_id("api-key-name")),
+                        oninput: move |e| name.set(e.value()),
+                    }
+                }
+                fieldset { class: "st-fieldset",
+                    legend { {fl!(LANGUAGE_LOADER, "integrations-scopes")} }
+                    for scope in SCOPES {
+                        label { key: "{scope}", class: "st-check",
+                            input {
+                                r#type: "checkbox",
+                                checked: scopes.read().iter().any(|s| s == scope),
+                                onchange: move |e| {
+                                    let mut next: Vec<String> = scopes
+                                        .read()
+                                        .iter()
+                                        .filter(|s| s.as_str() != scope)
+                                        .cloned()
+                                        .collect();
+                                    if e.checked() {
+                                        next.push(scope.to_string());
+                                    }
+                                    scopes.set(next);
+                                },
+                            }
+                            span { class: "st-check-text",
+                                strong { {scope_label(scope)} }
+                                span { class: "st-sub", {scope_help(scope)} }
+                            }
+                        }
+                    }
+                    if scopes.read().iter().any(|s| s == "people:write") {
+                        div { class: "st-notice st-notice-warn", role: "status",
+                            Icon { kind: IconKind::Alert, size: 20 }
+                            p { {fl!(LANGUAGE_LOADER, "integrations-people-write-warning")} }
+                        }
+                    }
+                    if scopes_problem {
+                        span { class: "st-error", role: "alert",
+                            Icon { kind: IconKind::Alert, size: 14 }
+                            {fl!(LANGUAGE_LOADER, "integrations-err-scopes")}
+                        }
+                    }
+                }
+                div { class: "st-form",
+                    h3 { {fl!(LANGUAGE_LOADER, "integrations-sites")} }
+                    p { class: "st-sub", {fl!(LANGUAGE_LOADER, "integrations-sites-help")} }
+                    div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "integrations-sites"),
+                        for option in sites.iter() {
+                            {
+                                let id = option.id;
+                                let active = chosen_sites.read().contains(&id);
+                                rsx! {
+                                    button {
+                                        key: "{id}",
+                                        class: if active { "st-filter st-filter-active" } else { "st-filter" },
+                                        r#type: "button",
+                                        aria_pressed: "{active}",
+                                        onclick: move |_| {
+                                            let on = !chosen_sites.read().contains(&id);
+                                            let next = super::map::toggle_site(&chosen_sites.read(), id, on);
+                                            chosen_sites.set(next);
+                                        },
+                                        if active {
+                                            Icon { kind: IconKind::Check, size: 14 }
+                                        }
+                                        "{option.name}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "st-form",
+                    h3 { {fl!(LANGUAGE_LOADER, "integrations-expiry")} }
+                    div { class: "st-chips", role: "group", aria_label: fl!(LANGUAGE_LOADER, "integrations-expiry"),
+                        for option in Expiry::ALL {
+                            button {
+                                key: "{option:?}",
+                                class: if expiry() == option { "st-filter st-filter-active" } else { "st-filter" },
+                                r#type: "button",
+                                aria_pressed: "{expiry() == option}",
+                                onclick: move |_| expiry.set(option),
+                                if expiry() == option {
+                                    Icon { kind: IconKind::Check, size: 14 }
+                                }
+                                {expiry_label(option)}
+                            }
+                        }
+                    }
                 }
             }
         }

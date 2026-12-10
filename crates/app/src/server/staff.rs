@@ -305,8 +305,9 @@ fn check_site(scope: &StaffScope, site_id: Uuid) -> Result<()> {
 /// Pure part of the person check. Admins act on anyone. HR acts on anyone who holds neither the
 /// admin nor the HR role (only admins touch those). Managers only on a plain employee (no
 /// manager, HR or admin role) whose employee sites are ALL managed by the scope; people who also
-/// work at another site are admin and HR only.
-fn may_manage(scope: &StaffScope, roles: &[role::RoleAssignment]) -> bool {
+/// work at another site are admin and HR only. Identity actions (devices, enrollment, activation,
+/// deletion, sites, payroll number, roles) use this rule and never a steering group.
+fn may_manage_identity(scope: &StaffScope, roles: &[role::RoleAssignment]) -> bool {
     match scope.kind {
         ScopeKind::Admin => true,
         ScopeKind::Hr => !roles
@@ -320,6 +321,39 @@ fn may_manage(scope: &StaffScope, roles: &[role::RoleAssignment]) -> bool {
             role::scope_covers_all_sites(scope, &sites)
         }
     }
+}
+
+/// The contract schedule and breaks: admin and HR as [`may_manage_identity`]; a manager only on a
+/// plain employee whose steering group is one of the scope's (`by_group`, R1g, see
+/// [`reached_by_group`]).
+fn may_manage_schedule(scope: &StaffScope, roles: &[role::RoleAssignment], by_group: bool) -> bool {
+    match scope.kind {
+        ScopeKind::Manager => {
+            by_group && !roles.is_empty() && roles.iter().all(|r| r.role == Role::Employee)
+        }
+        ScopeKind::Admin | ScopeKind::Hr => may_manage_identity(scope, roles),
+    }
+}
+
+/// R1g for the schedule: whether a manager reaches the person through a steering group
+/// that is one of the scope's today (see [`hours::wholly_in_groups`]). `db` reads the links, so a
+/// mutation passes its transaction.
+async fn reached_by_group<'e>(
+    env: &StaffEnv<'_>,
+    db: impl PgExecutor<'e>,
+    scope: &StaffScope,
+    person_id: Uuid,
+    roles: &[role::RoleAssignment],
+) -> Result<bool> {
+    if scope.steering_group_ids.is_empty() {
+        return Ok(false);
+    }
+    let today = hours::local_today(env, Utc::now())
+        .await
+        .map_err(|_| StaffError::Internal)?;
+    hours::wholly_in_groups(db, scope, person_id, roles, today)
+        .await
+        .map_err(|_| StaffError::Internal)
 }
 
 /// The step-up state of the current request's session for `person_id`.
@@ -342,18 +376,81 @@ pub(super) fn require_reauth(reauth: Reauth) -> Result<()> {
         .ok_or(StaffError::ReauthRequired)
 }
 
-/// Person scope, see [`may_manage`]. Unknown people are `NotFound` for admins and HR (who see
-/// everyone) and look the same as out-of-scope ones for managers.
-async fn check_person(env: &StaffEnv<'_>, scope: &StaffScope, person_id: Uuid) -> Result<()> {
+/// What a person check asks for: an identity action or the contract schedule.
+#[derive(Clone, Copy)]
+pub(super) enum Right {
+    Identity,
+    Schedule,
+}
+
+/// The person check, also again inside a mutation's transaction after its lock, on freshly read
+/// roles: an early [`check_person`] may be stale by then. Returns the roles the person has when
+/// the scope has `right` on them (see [`may_manage_identity`] and
+/// [`may_manage_schedule`]). Unknown people are `NotFound` for admins and HR (who see everyone)
+/// and look the same as out-of-scope ones for managers. For the schedule a manager's groups are
+/// read again, so a mutation passes its transaction: the scope may be stale.
+pub(super) async fn roles_for_change(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    conn: &mut PgConnection,
+    person_id: Uuid,
+    right: Right,
+) -> Result<Vec<role::RoleAssignment>> {
     if scope.can_view_all_sites() {
-        person::get_person(env.pool, env.keys, person_id)
+        person::get_person(&mut *conn, env.keys, person_id)
             .await?
             .ok_or(StaffError::NotFound)?;
     }
-    let roles = role::roles_of(env.pool, person_id).await?;
-    may_manage(scope, &roles)
-        .then_some(())
-        .ok_or(StaffError::Forbidden)
+    let roles = role::roles_of(&mut *conn, person_id).await?;
+    let allowed = match right {
+        Right::Identity => may_manage_identity(scope, &roles),
+        Right::Schedule => {
+            let scope = current_groups(&mut *conn, scope).await?;
+            let by_group = reached_by_group(env, &mut *conn, &scope, person_id, &roles).await?;
+            may_manage_schedule(&scope, &roles, by_group)
+        }
+    };
+    allowed.then_some(roles).ok_or(StaffError::Forbidden)
+}
+
+/// The scope with the steering groups its manager has now, not those of the request's start.
+pub(super) async fn current_groups(
+    conn: &mut PgConnection,
+    scope: &StaffScope,
+) -> Result<StaffScope> {
+    let mut fresh = scope.clone();
+    if scope.kind == ScopeKind::Manager {
+        fresh.steering_group_ids = steering_group::managed_by(&mut *conn, scope.person_id).await?;
+    }
+    Ok(fresh)
+}
+
+/// Person scope for identity actions, see [`roles_for_change`].
+async fn check_person(env: &StaffEnv<'_>, scope: &StaffScope, person_id: Uuid) -> Result<()> {
+    let mut conn = env
+        .pool
+        .acquire()
+        .await
+        .map_err(store::repo::RepoError::from)?;
+    roles_for_change(env, scope, &mut conn, person_id, Right::Identity)
+        .await
+        .map(|_| ())
+}
+
+/// Person scope for the contract schedule, see [`roles_for_change`].
+pub(super) async fn check_person_schedule(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    person_id: Uuid,
+) -> Result<()> {
+    let mut conn = env
+        .pool
+        .acquire()
+        .await
+        .map_err(store::repo::RepoError::from)?;
+    roles_for_change(env, scope, &mut conn, person_id, Right::Schedule)
+        .await
+        .map(|_| ())
 }
 
 /// [`check_person`], except that staff may always look at and manage their own devices.
@@ -366,26 +463,6 @@ async fn check_person_or_self(
         return Ok(());
     }
     check_person(env, scope, person_id).await
-}
-
-/// The person check again, inside the mutation's transaction and after its lock, on freshly read
-/// roles: the early [`check_person`] may be stale by then. Returns those roles; the writes must
-/// be based on them.
-pub(super) async fn roles_for_change(
-    env: &StaffEnv<'_>,
-    scope: &StaffScope,
-    conn: &mut PgConnection,
-    person_id: Uuid,
-) -> Result<Vec<role::RoleAssignment>> {
-    if scope.can_view_all_sites() {
-        person::get_person(&mut *conn, env.keys, person_id)
-            .await?
-            .ok_or(StaffError::NotFound)?;
-    }
-    let roles = role::roles_of(&mut *conn, person_id).await?;
-    may_manage(scope, &roles)
-        .then_some(roles)
-        .ok_or(StaffError::Forbidden)
 }
 
 /// An existing, active site, read inside the transaction with a share lock so it cannot be
@@ -782,6 +859,33 @@ async fn sites_in_scope(
     })
 }
 
+/// The active people a "Vandaag" request covers: the employees of the sites in scope and, for a
+/// manager without a site filter, the people wholly in their steering groups today (R1g). The
+/// overview and the badge both count these.
+async fn today_ids(
+    env: &StaffEnv<'_>,
+    scope: &StaffScope,
+    site_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+    let site_ids = sites_in_scope(env, scope, site_id).await?;
+    let mut ids = person::ids_for_sites(env.pool, &site_ids).await?;
+    if site_id.is_none() && !scope.can_view_all_sites() {
+        let today = hours::local_today(env, now)
+            .await
+            .map_err(|_| StaffError::Internal)?;
+        let by_group = hours::group_reach_ids(env, scope, hours::GroupReach::Whole(today))
+            .await
+            .map_err(|_| StaffError::Internal)?;
+        for id in person::active_ids_among(env.pool, &by_group).await? {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// The "Vandaag" overview for one site, or for all sites in scope when `site_id` is `None`.
 /// Counts cover active employees: working (started in the zone), not started, started outside
 /// the zone, and not stopped (a start that is still open). People who already stopped are in
@@ -793,8 +897,8 @@ pub async fn today_overview(
     site_id: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
-    let site_ids = sites_in_scope(env, scope, site_id).await?;
-    today_overview_of(env, &site_ids, now).await
+    let ids = today_ids(env, scope, site_id, now).await?;
+    today_overview_of(env, &ids, now).await
 }
 
 /// [`today_overview`] for the sites of a group, limited to the caller's scope (see
@@ -806,22 +910,26 @@ pub async fn today_overview_group(
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
     let site_ids = site_groups::sites_in_scope(env, scope, group_id).await?;
-    today_overview_of(env, &site_ids, now).await
+    let ids = person::ids_for_sites(env.pool, &site_ids).await?;
+    today_overview_of(env, &ids, now).await
 }
 
-/// The overview of `site_ids`, which the caller has already checked against the scope.
+/// The overview of the active people `ids`, which the caller has already checked against the
+/// scope.
 async fn today_overview_of(
     env: &StaffEnv<'_>,
-    site_ids: &[Uuid],
+    ids: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<TodayOverviewDto> {
-    let people: Vec<person::Person> = person::list_people_for_sites(env.pool, env.keys, site_ids)
-        .await?
-        .into_iter()
-        .filter(|p| p.active)
-        .collect();
+    let people = person::list_people_by_ids(env.pool, env.keys, ids).await?;
     let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
     let statuses = day_statuses(env, &ids, now).await?;
+    let sites: HashMap<Uuid, Site> = site::list_sites(env.pool, env.keys, false)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let own_sites = hours::employee_sites_of(env.pool, &ids).await?;
     // Every person here is in scope, so their notes may be shown.
     let flagged: Vec<Uuid> = statuses.iter().filter_map(|s| s.flagged).collect();
     let mut notes = clock_note::notes_for_events(env.pool, env.keys, &flagged).await?;
@@ -829,12 +937,17 @@ async fn today_overview_of(
     let mut attention = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (p, status) in people.iter().zip(statuses) {
         overview.signals += u32::from(is_signal(&status.today));
+        let own = own_sites.get(&p.id).map_or(&[][..], Vec::as_slice);
+        let placement = hours::site_placement(status.day_site, own, &sites);
         let row = TodayRowDto {
             id: p.id,
             name: p.display_name.clone(),
             today: status.today.clone(),
             note: status.flagged.and_then(|id| notes.remove(&id)),
             stop_deviation: status.stop,
+            site_name: placement.site_name,
+            other_site: placement.other_site,
+            default_site_name: placement.default_site_name,
         };
         match status.today {
             TodayStatusDto::Started(_) => {
@@ -873,8 +986,7 @@ pub async fn today_signal_count(
     scope: &StaffScope,
     now: DateTime<Utc>,
 ) -> Result<u32> {
-    let site_ids = sites_in_scope(env, scope, None).await?;
-    let ids = person::ids_for_sites(env.pool, &site_ids).await?;
+    let ids = today_ids(env, scope, None, now).await?;
     let count = day_statuses(env, &ids, now)
         .await?
         .iter()
@@ -989,7 +1101,7 @@ pub async fn delete_person(
     }
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    roles_for_change(env, scope, &mut tx, person_id).await?;
+    roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     keep_one_working_admin(&mut tx, person_id).await?;
     match person::delete_without_history(&mut tx, person_id).await? {
         person::DeleteOutcome::Deleted => {}
@@ -1010,7 +1122,7 @@ pub async fn revoke_devices(
     require_reauth(reauth)?;
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    roles_for_change(env, scope, &mut tx, person_id).await?;
+    roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     keep_one_working_admin(&mut tx, person_id).await?;
     audit(
         &mut *tx,
@@ -1154,7 +1266,7 @@ async fn revoke_device_gap(
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
     if person_id != scope.person_id {
-        roles_for_change(env, scope, &mut tx, person_id).await?;
+        roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     }
     if passkey::count_active_except(&mut *tx, person_id, passkey_id).await? == 0 {
         keep_one_working_admin(&mut tx, person_id).await?;
@@ -1382,13 +1494,31 @@ pub async fn people(
         return Err(StaffError::Forbidden);
     }
     let by_group: Option<HashSet<Uuid>> = match group_filter {
-        Some(id) => Some(people_in_groups_today(env, &[id], now).await?),
+        Some(id) => Some(people_in_groups_today(env, scope, &[id], now).await?),
         None => None,
     };
-    let by_scope_group: HashSet<Uuid> = if scope.can_view_all_sites() {
-        HashSet::new()
+    // Who is listed (read only) through a group today, and who is wholly in a group today.
+    let (by_scope_group, in_group_today, whole_today): (
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+    ) = if scope.can_view_all_sites() {
+        (HashSet::new(), HashSet::new(), HashSet::new())
     } else {
-        people_in_groups_today(env, &scope.steering_group_ids, now).await?
+        let today = hours::local_today(env, now)
+            .await
+            .map_err(|_| StaffError::Internal)?;
+        let ids = |how| async move {
+            hours::group_reach_ids(env, scope, how)
+                .await
+                .map(|ids| ids.into_iter().collect::<HashSet<Uuid>>())
+                .map_err(|_| StaffError::Internal)
+        };
+        (
+            people_in_groups_today(env, scope, &scope.steering_group_ids, now).await?,
+            ids(hours::GroupReach::Days(today, today)).await?,
+            ids(hours::GroupReach::Whole(today)).await?,
+        )
     };
     let names = site_names(env).await?;
     let mut rows = Vec::new();
@@ -1396,7 +1526,11 @@ pub async fn people(
         let roles = role::roles_of(env.pool, p.id).await?;
         let at = |site: Uuid| roles.iter().any(|r| r.site_id == Some(site));
         let by_site = scope.site_ids.iter().any(|s| at(*s));
-        if !scope.can_view_all_sites() && !by_site && !by_scope_group.contains(&p.id) {
+        if !scope.can_view_all_sites()
+            && !by_site
+            && !in_group_today.contains(&p.id)
+            && !by_scope_group.contains(&p.id)
+        {
             continue;
         }
         if site_filter.is_some_and(|id| !at(id)) {
@@ -1410,7 +1544,8 @@ pub async fn people(
             name: p.display_name.clone(),
             active: p.active,
             device_linked: passkey::count_active(env.pool, p.id).await? > 0,
-            can_manage: may_manage(scope, &roles),
+            can_manage: may_manage_identity(scope, &roles),
+            can_schedule: may_manage_schedule(scope, &roles, whole_today.contains(&p.id)),
             site_reach: scope.can_view_all_sites() || by_site,
             roles: roles
                 .iter()
@@ -1428,29 +1563,34 @@ pub async fn people(
 /// The people whose steering group today is one of `groups`, among those ever linked to one.
 async fn people_in_groups_today(
     env: &StaffEnv<'_>,
+    scope: &StaffScope,
     groups: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<HashSet<Uuid>> {
     let tz = settings::get_settings(env.pool).await?.timezone;
-    let ids = steering_group::people_ever_in(env.pool, groups).await?;
+    let ids = hours::group_members(env, scope, groups)
+        .await
+        .map_err(|_| StaffError::Internal)?;
     hours::people_in_groups_on(env, tz, &ids, groups, hours::local_date(tz, now), now)
         .await
         .map_err(|_| StaffError::Internal)
 }
 
 /// Sets the single role of a person. Admins may set any role; HR only employee or manager, and
-/// never on someone who holds the admin or HR role (see [`may_manage`]); managers never change
+/// never on someone who holds the admin or HR role (see [`may_manage_identity`]); managers never change
 /// roles. The sites of the person stay: switching to employee or manager turns every site role
 /// into that role (and drops admin and HR), admin and HR only add the organisation-wide role
 /// (one replaces the other). Employee and manager need at least one site, so nobody is left without a
-/// role. Everything is checked again inside the transaction, under the admin-change lock.
+/// role: someone who holds no site yet (admin or HR) gets `site_ids`, and for anyone else the given
+/// sites are added (empty keeps the current sites); each must exist and be active. Everything is checked again inside the transaction, under the admin-change lock.
 pub async fn set_person_role(
     env: &StaffEnv<'_>,
     scope: &StaffScope,
     person_id: Uuid,
     new: RoleDto,
+    site_ids: Vec<Uuid>,
 ) -> Result<()> {
-    set_person_role_gap(env, scope, person_id, new, std::future::ready(())).await
+    set_person_role_gap(env, scope, person_id, new, site_ids, std::future::ready(())).await
 }
 
 /// [`set_person_role`] with a seam between the early checks and the transaction, so tests can
@@ -1460,10 +1600,17 @@ async fn set_person_role_gap(
     scope: &StaffScope,
     person_id: Uuid,
     new: RoleDto,
+    site_ids: Vec<Uuid>,
     gap: impl Future<Output = ()>,
 ) -> Result<()> {
     if !scope.can_view_all_sites() || !scope.can_grant_role(role_of_dto(new)) {
         return Err(StaffError::Forbidden);
+    }
+    let mut added = site_ids;
+    added.sort();
+    added.dedup();
+    for id in &added {
+        check_site(scope, *id)?;
     }
     check_person(env, scope, person_id).await?;
     if new != RoleDto::Admin && person_id == scope.person_id {
@@ -1472,14 +1619,18 @@ async fn set_person_role_gap(
     gap.await;
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let current = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let current = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     let mut sites: Vec<Uuid> = current.iter().filter_map(|r| r.site_id).collect();
     sites.sort();
     sites.dedup();
-    if matches!(new, RoleDto::Employee | RoleDto::Manager) && sites.is_empty() {
+    if matches!(new, RoleDto::Employee | RoleDto::Manager) && sites.is_empty() && added.is_empty() {
         return Err(StaffError::Invalid("site"));
     }
+    added.retain(|id| !sites.contains(id));
     let by = Some(scope.person_id);
+    for id in &added {
+        active_site_for_share(env, &mut tx, *id).await?;
+    }
     match new {
         RoleDto::Admin => {
             role::assign(&mut *tx, person_id, Role::Admin, None, by).await?;
@@ -1503,10 +1654,16 @@ async fn set_person_role_gap(
             for site in &sites {
                 role::swap_role_at_site(&mut tx, person_id, *site, drop, keep, by).await?;
             }
+            for site in &added {
+                role::assign(&mut *tx, person_id, keep, Some(*site), by).await?;
+            }
         }
     }
     let detail = format!("role:{}", role_of_dto(new).as_str());
     let mut fields = vec!["role".to_string(), detail];
+    if matches!(new, RoleDto::Employee | RoleDto::Manager) {
+        fields.extend(added.iter().map(|id| format!("added:{id}")));
+    }
     fields.extend(clear_managed_groups_if_no_manager(&mut tx, person_id, by).await?);
     let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
     audit(
@@ -1564,7 +1721,7 @@ pub async fn managed_steering_groups(
 
 /// Makes `group_ids` the steering groups a manager is responsible for: they see and check the days
 /// of those groups on every site (never identity, contract or messages). Admins and HR, on people
-/// they may manage (see [`may_manage`]), who hold the manager role (`Invalid("role")` otherwise);
+/// they may manage (see [`may_manage_identity`]), who hold the manager role (`Invalid("role")` otherwise);
 /// a group that is new for the person must exist and be active (`Conflict("inactive")`), one the
 /// person already has may stay. Everything is checked inside the transaction, under the
 /// admin-change lock; the audit row (only written for a change) holds `added:<id>` and
@@ -1580,7 +1737,7 @@ pub async fn set_managed_steering_groups(
     }
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let roles = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let roles = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     if !roles.iter().any(|r| r.role == Role::Manager) {
         return Err(StaffError::Invalid("role"));
     }
@@ -1651,7 +1808,7 @@ async fn set_person_sites_gap(
     gap.await;
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let current = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let current = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     let holds = |site: Uuid| {
         current
             .iter()
@@ -3270,7 +3427,7 @@ mod tests {
             StaffError::Forbidden
         );
         assert_eq!(
-            set_person_role(&e, m, s.emp_a, RoleDto::Admin)
+            set_person_role(&e, m, s.emp_a, RoleDto::Admin, Vec::new())
                 .await
                 .unwrap_err(),
             StaffError::Forbidden
@@ -3761,9 +3918,14 @@ mod tests {
             .await
             .unwrap();
         let days = &out.people[0].days;
-        assert_eq!(days.len(), 20);
+        // The days before she existed have no contract minutes and no events: they are not
+        // listed at all, so none of them can carry a missing start.
+        assert_eq!(
+            days.iter().map(|d| d.date).collect::<Vec<_>>(),
+            vec![day(20), day(21)]
+        );
         for d in days {
-            assert_eq!(d.flags.missing_start, d.date >= day(20), "{}", d.date);
+            assert!(d.flags.missing_start, "{}", d.date);
         }
         // Vandaag (10 March, before she existed) shows no start signal either.
         let o = today_overview(&e, &s.admin, None, ts(13, 0)).await.unwrap();
@@ -3910,19 +4072,19 @@ mod tests {
             role: r,
             site_id: Some(s.site_b),
         };
-        set_person_role(&e, &s.admin, p, RoleDto::Manager)
+        set_person_role(&e, &s.admin, p, RoleDto::Manager, Vec::new())
             .await
             .unwrap();
         assert_eq!(roles().await, vec![at_b(Role::Manager)]);
-        set_person_role(&e, &s.admin, p, RoleDto::Employee)
+        set_person_role(&e, &s.admin, p, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         assert_eq!(roles().await, vec![at_b(Role::Employee)]);
-        set_person_role(&e, &s.admin, p, RoleDto::Admin)
+        set_person_role(&e, &s.admin, p, RoleDto::Admin, Vec::new())
             .await
             .unwrap();
         assert!(role::is_admin(&pool, p).await.unwrap());
-        set_person_role(&e, &s.admin, p, RoleDto::Employee)
+        set_person_role(&e, &s.admin, p, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         assert!(!role::is_admin(&pool, p).await.unwrap());
@@ -3930,11 +4092,11 @@ mod tests {
         // A manager needs a school; unknown people are not found.
         let nobody = mk_person(&pool, &k, "Zonder School").await;
         assert!(matches!(
-            set_person_role(&e, &s.admin, nobody, RoleDto::Manager).await,
+            set_person_role(&e, &s.admin, nobody, RoleDto::Manager, Vec::new()).await,
             Err(StaffError::Invalid(_))
         ));
         assert_eq!(
-            set_person_role(&e, &s.admin, Uuid::new_v4(), RoleDto::Admin).await,
+            set_person_role(&e, &s.admin, Uuid::new_v4(), RoleDto::Admin, Vec::new()).await,
             Err(StaffError::NotFound)
         );
         assert_eq!(
@@ -3954,19 +4116,82 @@ mod tests {
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
         assert!(matches!(
-            set_person_role(&e, &s.admin, s.admin.person_id, RoleDto::Employee).await,
+            set_person_role(
+                &e,
+                &s.admin,
+                s.admin.person_id,
+                RoleDto::Employee,
+                Vec::new()
+            )
+            .await,
             Err(StaffError::Invalid(_))
         ));
         assert!(role::is_admin(&pool, s.admin.person_id).await.unwrap());
         // Another admin can be demoted by this admin.
-        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Admin)
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Admin, Vec::new())
             .await
             .unwrap();
-        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Employee)
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         assert!(!role::is_admin(&pool, s.emp_a).await.unwrap());
     }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_organisation_role_becomes_employee_with_the_given_site(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        let hr = mk_person(&pool, &k, "Hanne Personeel").await;
+        role::assign(&pool, hr, Role::Hr, None, None).await.unwrap();
+        // Without a site there is nothing to be employee at.
+        assert_eq!(
+            set_person_role(&e, &s.admin, hr, RoleDto::Employee, Vec::new()).await,
+            Err(StaffError::Invalid("site"))
+        );
+        // An inactive or unknown site is refused and nothing changes.
+        set_site_active(&e, &s.admin, s.site_b, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            set_person_role(&e, &s.admin, hr, RoleDto::Employee, vec![s.site_b]).await,
+            Err(StaffError::Invalid("site"))
+        );
+        assert_eq!(
+            set_person_role(&e, &s.admin, hr, RoleDto::Manager, vec![Uuid::new_v4()]).await,
+            Err(StaffError::NotFound)
+        );
+        let held = role::RoleAssignment {
+            role: Role::Hr,
+            site_id: None,
+        };
+        assert_eq!(role::roles_of(&pool, hr).await.unwrap(), vec![held]);
+        let before = audit_actions(&pool).await;
+        set_person_role(&e, &s.admin, hr, RoleDto::Employee, vec![s.site_a])
+            .await
+            .unwrap();
+        assert_eq!(
+            role::roles_of(&pool, hr).await.unwrap(),
+            vec![role::RoleAssignment {
+                role: Role::Employee,
+                site_id: Some(s.site_a),
+            }]
+        );
+        let after = audit_actions(&pool).await;
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after.last().map(String::as_str), Some("role.changed"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_site_outside_the_reach_of_the_caller_is_refused_for_a_role_change(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        assert_eq!(
+            set_person_role(&e, &s.mgr_a, s.emp_a, RoleDto::Manager, vec![s.site_b]).await,
+            Err(StaffError::Forbidden)
+        );
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn sites_of_a_person_are_replaced_within_scope(pool: PgPool) {
         let k = keys();
@@ -4215,7 +4440,7 @@ mod tests {
             .unwrap();
         // `keyless` is an admin but cannot sign in, so `working` is the only usable admin.
         assert!(matches!(
-            set_person_role(&e, &a.keyless, target, RoleDto::Employee).await,
+            set_person_role(&e, &a.keyless, target, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Invalid(_))
         ));
         assert!(matches!(
@@ -4269,7 +4494,14 @@ mod tests {
             Err(StaffError::Invalid(_))
         ));
         assert!(matches!(
-            set_person_role(&e, &a.keyless, a.working.person_id, RoleDto::Employee).await,
+            set_person_role(
+                &e,
+                &a.keyless,
+                a.working.person_id,
+                RoleDto::Employee,
+                Vec::new()
+            )
+            .await,
             Ok(())
         ));
     }
@@ -4329,7 +4561,7 @@ mod tests {
 
         fail_audit_of(&pool, "role.changed").await;
         assert_eq!(
-            set_person_role(&e, &s.admin, other_admin, RoleDto::Employee).await,
+            set_person_role(&e, &s.admin, other_admin, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Internal)
         );
         assert!(role::is_admin(&pool, other_admin).await.unwrap());
@@ -4649,10 +4881,16 @@ mod tests {
             Act::AddManager => add(RoleDto::Manager, Some(site_a)).await.map(drop),
             Act::AddHr => add(RoleDto::Hr, None).await.map(drop),
             Act::AddAdmin => add(RoleDto::Admin, None).await.map(drop),
-            Act::SetRoleEmployee => set_person_role(e, scope, target, RoleDto::Employee).await,
-            Act::SetRoleManager => set_person_role(e, scope, target, RoleDto::Manager).await,
-            Act::SetRoleHr => set_person_role(e, scope, target, RoleDto::Hr).await,
-            Act::SetRoleAdmin => set_person_role(e, scope, target, RoleDto::Admin).await,
+            Act::SetRoleEmployee => {
+                set_person_role(e, scope, target, RoleDto::Employee, Vec::new()).await
+            }
+            Act::SetRoleManager => {
+                set_person_role(e, scope, target, RoleDto::Manager, Vec::new()).await
+            }
+            Act::SetRoleHr => set_person_role(e, scope, target, RoleDto::Hr, Vec::new()).await,
+            Act::SetRoleAdmin => {
+                set_person_role(e, scope, target, RoleDto::Admin, Vec::new()).await
+            }
             Act::SetSitesOwn => set_person_sites(e, scope, target, vec![site_a]).await,
             Act::SetSitesBoth => set_person_sites(e, scope, target, vec![site_a, w.s.site_b]).await,
             Act::Deactivate => set_person_active(e, scope, target, false).await,
@@ -4785,7 +5023,7 @@ mod tests {
         let k = keys();
         let w = world(&pool, &k).await;
         let e = env(&pool, &k);
-        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Manager)
+        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Manager, Vec::new())
             .await
             .unwrap();
         assert_eq!(
@@ -4795,7 +5033,7 @@ mod tests {
                 site_id: Some(w.s.site_b)
             }]
         );
-        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Employee)
+        set_person_role(&e, &w.hr, w.s.emp_b, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         set_person_sites(&e, &w.hr, w.s.emp_b, vec![w.s.site_a])
@@ -4831,26 +5069,26 @@ mod tests {
             add_person_with_role(&e, &w.s.admin, "X", RoleDto::Hr, Some(w.s.site_a)).await,
             Err(StaffError::Invalid(_))
         ));
-        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Hr)
+        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Hr, Vec::new())
             .await
             .unwrap();
         let roles = role::roles_of(&pool, w.s.emp_a).await.unwrap();
         assert!(roles.iter().any(|r| r.role == Role::Hr));
         // Admin replaces HR (admin outranks it), then back to a plain employee.
-        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Admin)
+        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Admin, Vec::new())
             .await
             .unwrap();
         let roles = role::roles_of(&pool, w.s.emp_a).await.unwrap();
         assert!(roles.iter().all(|r| r.role != Role::Hr));
         assert!(role::is_admin(&pool, w.s.emp_a).await.unwrap());
-        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Employee)
+        set_person_role(&e, &w.s.admin, w.s.emp_a, RoleDto::Employee, Vec::new())
             .await
             .unwrap();
         let roles = role::roles_of(&pool, w.s.emp_a).await.unwrap();
         assert!(roles.iter().all(|r| r.role == Role::Employee));
         // An admin cannot demote themselves to HR.
         assert_eq!(
-            set_person_role(&e, &w.s.admin, w.s.admin.person_id, RoleDto::Hr).await,
+            set_person_role(&e, &w.s.admin, w.s.admin.person_id, RoleDto::Hr, Vec::new()).await,
             Err(StaffError::Invalid("self"))
         );
     }
@@ -4873,7 +5111,7 @@ mod tests {
             Err(StaffError::Invalid(_))
         ));
         assert!(matches!(
-            set_person_role(&e, &a.keyless, a.working.person_id, RoleDto::Hr).await,
+            set_person_role(&e, &a.keyless, a.working.person_id, RoleDto::Hr, Vec::new()).await,
             Err(StaffError::Invalid(_))
         ));
         assert!(role::is_admin(&pool, a.working.person_id).await.unwrap());
@@ -4902,7 +5140,7 @@ mod tests {
                     .unwrap();
             };
             assert_eq!(
-                set_person_role_gap(&e, &w.hr, target, new, promote).await,
+                set_person_role_gap(&e, &w.hr, target, new, Vec::new(), promote).await,
                 Err(StaffError::Forbidden)
             );
             assert!(role::is_admin(&pool, target).await.unwrap());
@@ -4969,14 +5207,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            set_person_role(&e, &s.admin, ex_admin, RoleDto::Employee).await,
+            set_person_role(&e, &s.admin, ex_admin, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Invalid("site"))
         );
         assert!(role::is_admin(&pool, ex_admin).await.unwrap());
         // Neither can someone without any role.
         let nobody = mk_person(&pool, &k, "Zonder Rol").await;
         assert_eq!(
-            set_person_role(&e, &s.admin, nobody, RoleDto::Employee).await,
+            set_person_role(&e, &s.admin, nobody, RoleDto::Employee, Vec::new()).await,
             Err(StaffError::Invalid("site"))
         );
         // Emptying the schools of someone whose only roles are school roles is refused.
@@ -5011,7 +5249,7 @@ mod tests {
         let k = keys();
         let s = seed(&pool, &k).await;
         let e = env(&pool, &k);
-        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Manager)
+        set_person_role(&e, &s.admin, s.emp_a, RoleDto::Manager, Vec::new())
             .await
             .unwrap();
         assert_eq!(

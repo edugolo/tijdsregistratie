@@ -21,26 +21,39 @@ pub struct ContractType {
     pub id: Uuid,
     pub code: String,
     pub label: String,
+    /// Whether people of this type clock in and out.
+    pub clocks: bool,
+    /// Whether their extra hours count as overtime.
+    pub accrues_overtime: bool,
     pub active: bool,
     pub created_at: DateTime<Utc>,
 }
 
 macro_rules! columns {
     () => {
-        "id, code, label, active, created_at"
+        "id, code, label, clocks, accrues_overtime, active, created_at"
     };
 }
 
 /// The code is stored as given. `Taken("code")` when another type has it (compared without
 /// regard to case).
-pub async fn create<'e>(db: impl PgExecutor<'e>, code: &str, label: &str) -> Result<ContractType> {
+pub async fn create<'e>(
+    db: impl PgExecutor<'e>,
+    code: &str,
+    label: &str,
+    clocks: bool,
+    accrues_overtime: bool,
+) -> Result<ContractType> {
     let row = sqlx::query_as(concat!(
-        "INSERT INTO contract_type (code, label) VALUES ($1, $2) RETURNING ",
+        "INSERT INTO contract_type (code, label, clocks, accrues_overtime) \
+         VALUES ($1, $2, $3, $4) RETURNING ",
         columns!(),
         ""
     ))
     .bind(code)
     .bind(label)
+    .bind(clocks)
+    .bind(accrues_overtime)
     .fetch_one(db)
     .await;
     match row {
@@ -50,22 +63,27 @@ pub async fn create<'e>(db: impl PgExecutor<'e>, code: &str, label: &str) -> Res
     }
 }
 
-/// Replaces code and label. `NotFound` when the type does not exist, `Taken("code")` when another
+/// Replaces code, label and flags. `NotFound` when the type does not exist, `Taken("code")` when another
 /// type has that code.
 pub async fn update<'e>(
     db: impl PgExecutor<'e>,
     id: Uuid,
     code: &str,
     label: &str,
+    clocks: bool,
+    accrues_overtime: bool,
 ) -> Result<ContractType> {
     let row = sqlx::query_as(concat!(
-        "UPDATE contract_type SET code = $2, label = $3 WHERE id = $1 RETURNING ",
+        "UPDATE contract_type SET code = $2, label = $3, clocks = $4, accrues_overtime = $5 \
+         WHERE id = $1 RETURNING ",
         columns!(),
         ""
     ))
     .bind(id)
     .bind(code)
     .bind(label)
+    .bind(clocks)
+    .bind(accrues_overtime)
     .fetch_optional(db)
     .await;
     match row {
@@ -163,26 +181,43 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn code_is_unique_without_regard_to_case(pool: PgPool) {
-        let a = create(&pool, "Contractueel", "Contractueel").await.unwrap();
+        let a = create(&pool, "Contractueel", "Contractueel", true, true)
+            .await
+            .unwrap();
         assert!(a.active);
-        let err = create(&pool, "contractueel", "Tweede").await.unwrap_err();
+        let err = create(&pool, "contractueel", "Tweede", true, true)
+            .await
+            .unwrap_err();
         assert!(matches!(err, RepoError::Taken("code")), "{err:?}");
-        let b = create(&pool, "Flexi_job", "Flexi-job").await.unwrap();
+        let b = create(&pool, "Flexi_job", "Flexi-job", true, true)
+            .await
+            .unwrap();
         assert_eq!(
             list(&pool, false).await.unwrap(),
             vec![a.clone(), b.clone()]
         );
 
-        let changed = update(&pool, a.id, "Contractueel", "Contractueel statutair")
-            .await
-            .unwrap();
+        let changed = update(
+            &pool,
+            a.id,
+            "Contractueel",
+            "Contractueel statutair",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (changed.code.as_str(), changed.label.as_str()),
             ("Contractueel", "Contractueel statutair")
         );
-        let err = update(&pool, a.id, "FLEXI_JOB", "x").await.unwrap_err();
+        let err = update(&pool, a.id, "FLEXI_JOB", "x", true, true)
+            .await
+            .unwrap_err();
         assert!(matches!(err, RepoError::Taken("code")), "{err:?}");
-        let err = update(&pool, Uuid::new_v4(), "x", "y").await.unwrap_err();
+        let err = update(&pool, Uuid::new_v4(), "x", "y", true, true)
+            .await
+            .unwrap_err();
         assert!(matches!(err, RepoError::NotFound), "{err:?}");
         assert_eq!(get(&pool, b.id).await.unwrap(), Some(b.clone()));
         assert!(get(&pool, Uuid::new_v4()).await.unwrap().is_none());
@@ -194,6 +229,31 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn flags_default_to_on_and_are_replaced_by_update(pool: PgPool) {
+        let kept = create(&pool, "student", "Student", true, true)
+            .await
+            .unwrap();
+        assert!(kept.clocks && kept.accrues_overtime);
+        let plain = create(&pool, "volunteer", "Volunteer", false, false)
+            .await
+            .unwrap();
+        assert!(!plain.clocks && !plain.accrues_overtime);
+        let changed = update(&pool, kept.id, "student", "Student", true, false)
+            .await
+            .unwrap();
+        assert!(changed.clocks && !changed.accrues_overtime);
+        assert_eq!(get(&pool, kept.id).await.unwrap(), Some(changed));
+        let defaults: (bool, bool) = sqlx::query_as(
+            "INSERT INTO contract_type (code, label) VALUES ('x', 'X') \
+             RETURNING clocks, accrues_overtime",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(defaults, (true, true));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn deactivating_a_type_keeps_the_assignments(pool: PgPool) {
         let k = (
             DataKeys::parse(&generate_key_line(1)).unwrap(),
@@ -202,7 +262,9 @@ mod tests {
         let p = person::create_person(&pool, &k.0, &k.1, "Jan Peeters", None)
             .await
             .unwrap();
-        let t = create(&pool, "student", "Student").await.unwrap();
+        let t = create(&pool, "student", "Student", true, true)
+            .await
+            .unwrap();
         assert!(
             person::contract_type_ids(&pool, &[p.id])
                 .await
@@ -247,7 +309,9 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_share_lock_keeps_a_type_as_it_is_until_the_transaction_ends(pool: PgPool) {
-        let t = create(&pool, "student", "Student").await.unwrap();
+        let t = create(&pool, "student", "Student", true, true)
+            .await
+            .unwrap();
         // An assignment reads the type under a share lock, in its own transaction.
         let mut assign = pool.begin().await.unwrap();
         assert_eq!(

@@ -179,6 +179,25 @@ pub fn on_visible(on_visible: impl Fn() + 'static) {
     handler.forget();
 }
 
+/// Calls `on_focus` whenever the window gets the focus. Same rules as [`on_visible`].
+pub fn on_focus(on_focus: impl Fn() + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let on_change = Runtime::wrap_closure(move |_: web_sys::Event| on_focus());
+    let handler = Closure::<dyn FnMut(web_sys::Event)>::new(on_change);
+    let _ = window.add_event_listener_with_callback("focus", handler.as_ref().unchecked_ref());
+    // Lives for the whole page.
+    handler.forget();
+}
+
+/// Reloads the page; the browser asks first while something is unsaved (`beforeunload`).
+pub fn reload() {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
+
 thread_local! {
     /// The deferred `beforeinstallprompt` event, once captured.
     static INSTALL_EVENT: RefCell<Option<JsValue>> = const { RefCell::new(None) };

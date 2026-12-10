@@ -2,6 +2,7 @@
 
 pub mod api_v1;
 pub mod auth;
+pub mod catalogues;
 pub mod clock;
 pub mod config;
 pub mod days_off;
@@ -15,6 +16,7 @@ pub mod impersonation;
 pub mod location_purge;
 pub mod mail;
 pub mod messages;
+pub mod org_config;
 pub mod passkey;
 pub mod push;
 pub mod session;

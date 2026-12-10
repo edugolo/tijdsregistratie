@@ -319,7 +319,41 @@ Encrypted columns marked 🔒.
   payroll number only on people they may manage (not admins, HR members or themselves), each
   change under the admin-change lock. Deactivating a type keeps every assignment; only active
   types can be assigned. The code is exported (`contract_type` export field) and returned by the
-  API (`GET /people`).
+  API (`GET /people`). Since v0.4.0 two flags: `clocks` (people of this type clock in and out) and
+  `accrues_overtime` (their extra hours count as overtime), both default true; set with the same
+  create and update functions and audited by field name.
+- `time_kind` — id, key (stable, `^[a-z0-9][a-z0-9_-]{0,39}$`, unique), label (1 to 60 chars), colour
+  (`#rrggbb`), category (`absence`, `overtime_take`, `overtime_accrue`, `planned_extra`), export_code
+  (optional, `^[A-Za-z0-9][A-Za-z0-9_.-]{0,19}$`, the organisation's code for its payroll or accounting
+  system; the code knows no provider), pay (`paid`, `leave`, `unpaid`) and entered_by (`manager`,
+  `employee`) (both only meaningful for `absence` and `overtime_take`; other categories store the
+  defaults), exported (false: the payroll provider fills it itself), sort_order, active, created_at,
+  updated_at. Plain configuration, no seed rows. At most one active `overtime_accrue` kind (partial
+  unique index): it codes the overtime part of worked minutes. A kind that is in use is deactivated,
+  never deleted (foreign keys), and its category cannot change (409 `in_use`).
+- `activity` — id, key (as for `time_kind`, unique), label, colour, cost_centre (optional, 1 to 50
+  chars), sort_order, active, created_at. Plain configuration, no seed rows.
+- `day_off.time_kind_id` (nullable, references `time_kind`): a day off may carry a kind. `site.key` and
+  `site_group.key` (nullable, unique, same shape as the kind key) are the stable keys for the
+  configuration import.
+- Catalogue server functions (`server::catalogues`): `list_time_kinds`/`list_activities` for all staff;
+  `create/update/set_active` for time kinds and activities for admins only (`can_manage_settings`),
+  audit actions `time_kind.created/.updated/.activated/.deactivated` and the same for `activity.*`, field
+  names only. A 409 names what clashed in `details`: `key`, `in_use` or `one_accrue`. Pure rules for
+  key, colour, export code, label and cost centre, and the enums `KindCategory`, `Pay` and `EnteredBy`,
+  are in `domain::catalogue`.
+- Organisation file (TOML, import and export; the database stays live): crate `crates/orgconfig` (serde
+  and toml, no IO) parses and validates a file, reporting every problem together, and writes it with
+  fixed section order and entries sorted by key. `store::repo::org_config` has `snapshot` (current state,
+  keys derived from the name for rows without one) and `apply` (idempotent, one transaction or savepoint,
+  `dry_run` rolls back, never deletes, `deactivate_missing` optional, absent sections untouched, audit
+  rows with field `source:toml` plus one `org_config.imported` row). Sections: `site_group`, `site`,
+  `steering_group`, `contract_type`, `time_kind`, `activity`; matching on `key` (sites and groups with a
+  one-time fallback on the name for a row without a key), on `code` without regard to case (steering
+  groups, contract types) or on `key`. People, roles, schedules and agreements never go into the file.
+  The `[organisation]`, `[overtime]` and `[export]` tables of the design follow with the settings they
+  describe. CLI: `admin import-config`, `admin export-config`; `seed-sites` wraps `apply`. Server
+  functions `import_org_config(toml, dry_run)` and `export_org_config(sections)`, admin only, 256 KiB.
 - `steering_group` — id, code (1 to 20 chars `A-Za-z0-9-`, the first a letter or digit, unique without regard to case), name (1 to
   100 chars on one line, unique without regard to case), active, created_at. Organisation
   configuration in plaintext, not personal data; separate from the cost centre of a site or a
@@ -355,9 +389,10 @@ crates/push/          Web Push: VAPID key, subscription validation, delivery (no
 crates/app/           Dioxus fullstack app (features: web, server)
   src/client/         screens, components, PWA glue, geolocation, WebAuthn glue
   src/server/         server functions, passkey auth, sessions, roles, repository (sqlx), audit
-crates/admin/         CLI: bootstrap first admin, seed sites from TOML, purge coordinates, rotate key
+crates/orgconfig/     organisation file (TOML): parse, validate, write (no IO)
+crates/admin/         CLI: bootstrap first admin, import/export the organisation file, purge coordinates, rotate key
 migrations/           sqlx migrations
-config/example/       example settings and sites.toml
+config/example/       example settings, organisation.toml and sites.toml
 public/               manifest, icons, service worker
 tests/e2e/            browser tests (virtual WebAuthn authenticator, geolocation override)
 deploy/               Dockerfile, compose file, operator docs
@@ -1112,7 +1147,7 @@ clocks, notes or changes anything as someone else.
   touched. A new server function is refused while looking along until it is added to the list;
   a test checks that every listed name is a declared server function and that known mutations
   stay refused.
-- **Allowlist** (reads, plus ending and signing out): `/api/health`, `/api/auth/me`,
+- **Allowlist** (reads, plus ending and signing out): `/api/health`, `/api/version`, `/api/auth/me`,
   `/api/auth/logout`, `/api/impersonation/end`, `/api/impersonation/status`, `/api/branding`,
   `/api/setup/required`, `/api/geocode/enabled`, `/api/clock/today`, `/api/hours/my`,
   `/api/push/config`, `/api/push/status`, `/api/messages/inbox`, `/api/messages/sent`,

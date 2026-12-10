@@ -1,4 +1,4 @@
-//! Operator CLI: bootstrap the first admin, seed sites, purge coordinates and clock notes, rotate
+//! Operator CLI: bootstrap the first admin, import and export the organisation file, purge coordinates and clock notes, rotate
 //! the data key, generate keys.
 //!
 //! Errors never include key material or personal data.
@@ -14,8 +14,10 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use crypto::{BlindIndexKey, DataKeys};
+use orgconfig::Section;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use store::repo::org_config::{self, Options, Report};
 use store::repo::{location_purge, person, setup};
 use uuid::Uuid;
 
@@ -51,10 +53,30 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Create or update sites from a TOML file (matched by exact name)
+    /// Create or update sites from a sites file (the first time matched by exact name; later by
+    /// the key made from the name). Use `import-config` for the full organisation file
     SeedSites {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Import an organisation file (sites, steering groups, contract types, time kinds,
+    /// activities): idempotent, never deletes, sections that are absent stay as they are
+    ImportConfig {
+        #[arg(long)]
+        file: PathBuf,
+        /// Report what would change and write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Deactivate entries of the described sections that the file does not list
+        #[arg(long)]
+        deactivate_missing: bool,
+    },
+    /// Print the current state as an organisation file (to stdout)
+    ExportConfig {
+        /// Only these sections, comma separated: site_group, site, steering_group, contract_type,
+        /// time_kind, activity (default: all)
+        #[arg(long, value_delimiter = ',')]
+        section: Vec<Section>,
     },
     /// Purge stored coordinates, clock notes and message texts older than their retention period
     PurgeLocations {
@@ -86,6 +108,41 @@ async fn connect() -> Result<PgPool> {
         .await
         .context("cannot run migrations")?;
     Ok(pool)
+}
+
+fn read(file: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
+}
+
+/// Applies `config` in one transaction (nothing is written with `dry_run`).
+async fn import(config: &orgconfig::OrgConfig, options: Options) -> Result<Report> {
+    let keys = data_keys()?;
+    let pool = connect().await?;
+    let mut conn = pool.acquire().await?;
+    Ok(org_config::apply(&mut conn, &keys, config, None, options).await?)
+}
+
+fn print_report(report: &Report, dry_run: bool) {
+    if dry_run {
+        println!("Dry run: nothing was written.");
+    }
+    println!(
+        "{} created, {} updated, {} unchanged, {} deactivated",
+        report.created.len(),
+        report.updated.len(),
+        report.unchanged.len(),
+        report.deactivated.len()
+    );
+    for (label, items) in [
+        ("created", &report.created),
+        ("updated", &report.updated),
+        ("deactivated", &report.deactivated),
+        ("in the database but not in the file", &report.not_in_file),
+    ] {
+        for i in items {
+            println!("  {label}: {} {}", i.section, i.id);
+        }
+    }
 }
 
 /// A warning line when the key file at `path` is accessible by group or others.
@@ -153,16 +210,35 @@ async fn run(command: Command) -> Result<()> {
             println!("{}", bootstrap::render_qr(&url)?);
         }
         Command::SeedSites { file } => {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("cannot read {}", file.display()))?;
-            let inputs = sites::parse_sites(&text)?;
+            let config = sites::parse_sites(&read(&file)?)?;
+            let report = import(&config, Options::default()).await?;
+            print_report(&report, false);
+        }
+        Command::ImportConfig {
+            file,
+            dry_run,
+            deactivate_missing,
+        } => {
+            let config = orgconfig::parse(&read(&file)?).map_err(|problems| {
+                let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                anyhow::anyhow!("invalid organisation file:\n{}", lines.join("\n"))
+            })?;
+            let options = Options {
+                dry_run,
+                deactivate_missing,
+            };
+            print_report(&import(&config, options).await?, dry_run);
+        }
+        Command::ExportConfig { section } => {
+            let sections = if section.is_empty() {
+                Section::ALL.to_vec()
+            } else {
+                section
+            };
             let keys = data_keys()?;
             let pool = connect().await?;
-            let r = sites::seed(&pool, &keys, &inputs).await?;
-            println!(
-                "Sites: {} created, {} updated, {} unchanged",
-                r.created, r.updated, r.unchanged
-            );
+            let config = org_config::snapshot(&pool, &keys, &sections).await?;
+            print!("{}", orgconfig::to_toml(&config)?);
         }
         Command::PurgeLocations { before } => {
             let pool = connect().await?;

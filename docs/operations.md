@@ -46,14 +46,36 @@ Every command except `generate-key` applies pending database migrations first.
    `bootstrap-admin --force` again. The command refuses when an active admin already exists unless
    `--force` is given.
 
-4. **Seed the sites** from a TOML file (see `config/example/sites.toml`):
+4. **Import the organisation file** (see `config/example/organisation.toml`): sites and site
+   groups, steering groups, contract types, time kinds and activities.
 
    ```sh
-   admin seed-sites --file sites.toml
+   admin import-config --file organisation.toml --dry-run   # report only, writes nothing
+   admin import-config --file organisation.toml
+   admin export-config > organisation.toml                  # current state, for review or git
+   admin export-config --section site,time_kind > sites-and-kinds.toml
    ```
 
-   Sites are matched by exact name: existing ones are updated, new ones are created. Running it again
-   with the same file changes nothing. Addresses are stored encrypted.
+   The file is an import and an export; the database is the live source and admins may change it in
+   the app afterwards. An import is idempotent (a second run reports everything unchanged) and
+   reports every problem of a file at once. Matching:
+
+   - sites and site groups on `key`; when no row has that key, a row without a key and with the
+     same name is taken once and gets the key (the way to move from `seed-sites`);
+   - steering groups and contract types on `code`, without regard to case (the stored code stays);
+   - time kinds and activities on `key`.
+
+   Entries that the file does not list are never deleted: they are shown as "in the database but not
+   in the file". `--deactivate-missing` deactivates them (not site groups, which have no active flag).
+   A section that is absent from the file is left alone, so a file may hold only `[[time_kind]]`.
+   People, roles, schedules and agreements are never part of the file. Every change writes an audit
+   row with the field `source:toml`, plus one `org_config.imported` row per run. Addresses are stored
+   encrypted. Admins can also run the import and export from the app (server functions
+   `import_org_config` and `export_org_config`; files up to 256 KiB; a UI follows).
+
+   `admin seed-sites --file sites.toml` (see `config/example/sites.toml`) still works: it imports a
+   sites-only file, with a key made from each name. `export-config` gives sites without a key a key
+   made from their name the same way, so an export always imports back.
 
 ## Purging coordinates, clock notes and messages
 
@@ -509,8 +531,8 @@ docker compose -f deploy/compose.yaml --env-file .env run --rm app admin setup-c
 ```
 
 The container user must be able to read the key files (see `APP_UID` / `APP_GID` in
-`config/example/.env.example`; rootless Docker needs `0`/`0`). To seed sites, mount the file:
-`run --rm -v "$PWD/sites.toml:/tmp/sites.toml:ro" app admin seed-sites --file /tmp/sites.toml`.
+`config/example/.env.example`; rootless Docker needs `0`/`0`). To import the organisation file, mount it:
+`run --rm -v "$PWD/organisation.toml:/tmp/organisation.toml:ro" app admin import-config --file /tmp/organisation.toml`.
 
 ### Purge of coordinates
 

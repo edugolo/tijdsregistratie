@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::hours;
 use super::staff::{
-    Result, StaffEnv, StaffError, audit, begin, commit, require_admin, roles_for_change,
+    Result, Right, StaffEnv, StaffError, audit, begin, commit, require_admin, roles_for_change,
     validate_name,
 };
 use crate::api::staff::SteeringGroupOption;
@@ -372,7 +372,7 @@ pub async fn set_person_steering_group(
     }
     let mut tx = begin(env).await?;
     role::lock_admin_changes(&mut tx).await?;
-    let roles = roles_for_change(env, scope, &mut tx, person_id).await?;
+    let roles = roles_for_change(env, scope, &mut tx, person_id, Right::Identity).await?;
     let employee_sites: Vec<Uuid> = roles
         .iter()
         .filter(|r| r.role == Role::Employee)

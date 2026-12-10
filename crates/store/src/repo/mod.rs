@@ -1,5 +1,6 @@
 //! Repository: typed access to the database. Personal data is encrypted and decrypted here.
 
+pub mod activity;
 pub mod api_key;
 pub mod audit;
 pub mod clock_note;
@@ -14,6 +15,7 @@ pub mod export_profile;
 pub mod impersonation;
 pub mod location_purge;
 pub mod message;
+pub mod org_config;
 pub mod passkey;
 pub mod person;
 pub mod push;
@@ -26,6 +28,7 @@ pub mod steering_group;
 #[cfg(test)]
 mod tests;
 pub mod time_event;
+pub mod time_kind;
 pub mod validation;
 
 /// Repository errors. None of the variants carries personal data.

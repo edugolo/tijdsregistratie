@@ -31,6 +31,7 @@ use crate::api::impersonation::ImpersonationDto;
 /// exist yet.
 pub const VIEW_ONLY_ALLOWED: &[&str] = &[
     "/api/health",
+    "/api/version",
     "/api/auth/me",
     "/api/auth/logout",
     "/api/impersonation/end",
@@ -61,14 +62,24 @@ pub const VIEW_ONLY_ALLOWED: &[&str] = &[
     "/api/hours/contract-types",
     "/api/hours/contract/get",
     "/api/hours/period-status",
+    "/api/catalogues/time-kinds",
+    "/api/catalogues/activities",
 ];
 
 /// Every other server function: refused while looking along. Only so that the audit row names
 /// a known function; a test keeps this list and [`VIEW_ONLY_ALLOWED`] equal to the declared routes.
 pub const KNOWN_REFUSED: &[&str] = &[
+    "/api/admin/catalogues/activity",
+    "/api/admin/catalogues/activity/active",
+    "/api/admin/catalogues/activity/update",
+    "/api/admin/catalogues/time-kind",
+    "/api/admin/catalogues/time-kind/active",
+    "/api/admin/catalogues/time-kind/update",
     "/api/admin/email",
     "/api/admin/email/test",
     "/api/admin/location-purge",
+    "/api/admin/org-config/export",
+    "/api/admin/org-config/import",
     "/api/admin/organisation",
     "/api/admin/signals",
     "/api/admin/site-groups",
@@ -614,6 +625,7 @@ mod tests {
 
     const API_MODULES: (&[&str], &[&str]) = api_modules!(
         "auth",
+        "catalogues",
         "clock",
         "days_off",
         "email",
@@ -625,6 +637,7 @@ mod tests {
         "integrations",
         "messages",
         "my_hours",
+        "org_config",
         "push",
         "setup",
         "staff",

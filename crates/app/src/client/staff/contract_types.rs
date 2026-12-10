@@ -10,6 +10,7 @@ use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
 use super::load::{Loaded, Skeleton, use_loaded};
+use super::modal::{Modal, ModalSize};
 use super::unsaved::{text_changed, use_unsaved};
 use crate::api::hours::{
     ContractTypeDto, contract_types, create_contract_type, set_contract_type_active,
@@ -56,6 +57,9 @@ struct Draft {
     id: Option<Uuid>,
     code: String,
     label: String,
+    /// Flags the form does not edit yet; they travel with the save unchanged.
+    clocks: bool,
+    accrues_overtime: bool,
 }
 
 impl Draft {
@@ -64,6 +68,8 @@ impl Draft {
             id: None,
             code: String::new(),
             label: String::new(),
+            clocks: true,
+            accrues_overtime: true,
         }
     }
 }
@@ -99,6 +105,15 @@ pub fn ContractTypesSection() -> Element {
         h2 { {fl!(LANGUAGE_LOADER, "contract-type-title")} }
         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "contract-type-intro")} }
         ErrorNotice { message }
+        div { class: "st-inline",
+            button {
+                class: "st-btn",
+                r#type: "button",
+                onclick: move |_| editing.set(Some(Draft::new())),
+                Icon { kind: IconKind::Plus }
+                {fl!(LANGUAGE_LOADER, "contract-type-add")}
+            }
+        }
         if let Some(current) = editing() {
             TypeForm {
                 key: "{current.id:?}",
@@ -110,16 +125,6 @@ pub fn ContractTypesSection() -> Element {
                     });
                 },
                 on_cancel: move |_| editing.set(None),
-            }
-        } else {
-            div { class: "st-inline",
-                button {
-                    class: "st-btn",
-                    r#type: "button",
-                    onclick: move |_| editing.set(Some(Draft::new())),
-                    Icon { kind: IconKind::Plus }
-                    {fl!(LANGUAGE_LOADER, "contract-type-add")}
-                }
             }
         }
         if list.is_empty() {
@@ -156,6 +161,8 @@ pub fn ContractTypesSection() -> Element {
                                                 id: Some(source.id),
                                                 code: source.code.clone(),
                                                 label: source.label.clone(),
+                                                clocks: source.clocks,
+                                                accrues_overtime: source.accrues_overtime,
                                             }));
                                         },
                                         {fl!(LANGUAGE_LOADER, "contract-type-edit")}
@@ -190,6 +197,7 @@ pub fn ContractTypesSection() -> Element {
 #[component]
 fn TypeForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
     let id = draft.id;
+    let (clocks, accrues_overtime) = (draft.clocks, draft.accrues_overtime);
     let mut code = use_signal(|| draft.code.clone());
     let mut label = use_signal(|| draft.label.clone());
     let saved_code = draft.code.clone();
@@ -215,87 +223,87 @@ fn TypeForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<()
     let name_problem = problem() == Some(TypeFormError::Label);
     let code_invalid = code_error.is_some();
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            aria_label: "{title}",
-            onsubmit: move |e| {
-                e.prevent_default();
-                let (code, label) = match check_type_form(&code.read(), &label.read()) {
-                    Ok(checked) => checked,
-                    Err(found) => {
-                        problem.set(Some(found));
-                        return;
-                    }
-                };
-                problem.set(None);
-                taken.set(false);
-                busy.set(true);
-                spawn(async move {
-                    let mut message = message;
-                    message.set(None);
-                    let saved = match id {
-                        None => create_contract_type(code, label).await.map(|_| ()),
-                        Some(id) => update_contract_type(id, code, label).await.map(|_| ()),
-                    };
-                    match saved {
-                        Ok(()) => on_saved.call(()),
-                        // The code exists already, also when only the case differs.
-                        Err(e) if error_code(&e) == Some(409) => taken.set(true),
-                        Err(e) => report_error(&e, message),
-                    }
-                    busy.set(false);
-                });
-            },
-            h3 { "{title}" }
-            ErrorNotice { message }
-            Field {
-                control_id: "contract-type-code",
-                label: fl!(LANGUAGE_LOADER, "contract-type-code"),
-                error: code_error.clone(),
-                input {
-                    id: "contract-type-code",
-                    class: "st-input st-mono",
-                    r#type: "text",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    placeholder: fl!(LANGUAGE_LOADER, "contract-type-code-placeholder"),
-                    value: "{code}",
-                    aria_invalid: code_invalid,
-                    aria_describedby: code_error.is_some().then(|| error_id("contract-type-code")),
-                    oninput: move |e| {
-                        taken.set(false);
-                        code.set(e.value());
-                    },
-                }
-            }
-            Field {
-                control_id: "contract-type-name",
-                label: fl!(LANGUAGE_LOADER, "contract-type-name"),
-                error: name_problem.then(|| fl!(LANGUAGE_LOADER, "contract-type-err-name")),
-                input {
-                    id: "contract-type-name",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    value: "{label}",
-                    aria_invalid: name_problem,
-                    aria_describedby: name_problem.then(|| error_id("contract-type-name")),
-                    oninput: move |e| label.set(e.value()),
-                }
-            }
-            div { class: "st-inline",
+        Modal {
+            title,
+            size: ModalSize::Small,
+            on_close: on_cancel,
+            footer: rsx! {
                 button {
                     class: "st-btn",
                     r#type: "submit",
+                    form: "contract-type-form",
                     disabled: busy(),
                     {fl!(LANGUAGE_LOADER, "contract-type-save")}
                 }
-                button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "contract-type-cancel")}
+            },
+            form {
+                id: "contract-type-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let (code, label) = match check_type_form(&code.read(), &label.read()) {
+                        Ok(checked) => checked,
+                        Err(found) => {
+                            problem.set(Some(found));
+                            return;
+                        }
+                    };
+                    problem.set(None);
+                    taken.set(false);
+                    busy.set(true);
+                    spawn(async move {
+                        let mut message = message;
+                        message.set(None);
+                        let saved = match id {
+                            None => create_contract_type(code, label, clocks, accrues_overtime).await.map(|_| ()),
+                            Some(id) => update_contract_type(id, code, label, clocks, accrues_overtime).await.map(|_| ()),
+                        };
+                        match saved {
+                            Ok(()) => on_saved.call(()),
+                            // The code exists already, also when only the case differs.
+                            Err(e) if error_code(&e) == Some(409) => taken.set(true),
+                            Err(e) => report_error(&e, message),
+                        }
+                        busy.set(false);
+                    });
+                },
+                ErrorNotice { message }
+                Field {
+                    control_id: "contract-type-code",
+                    label: fl!(LANGUAGE_LOADER, "contract-type-code"),
+                    error: code_error.clone(),
+                    input {
+                        id: "contract-type-code",
+                        autofocus: true,
+                        class: "st-input st-mono",
+                        r#type: "text",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        placeholder: fl!(LANGUAGE_LOADER, "contract-type-code-placeholder"),
+                        value: "{code}",
+                        aria_invalid: code_invalid,
+                        aria_describedby: code_error.is_some().then(|| error_id("contract-type-code")),
+                        oninput: move |e| {
+                            taken.set(false);
+                            code.set(e.value());
+                        },
+                    }
+                }
+                Field {
+                    control_id: "contract-type-name",
+                    label: fl!(LANGUAGE_LOADER, "contract-type-name"),
+                    error: name_problem.then(|| fl!(LANGUAGE_LOADER, "contract-type-err-name")),
+                    input {
+                        id: "contract-type-name",
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        value: "{label}",
+                        aria_invalid: name_problem,
+                        aria_describedby: name_problem.then(|| error_id("contract-type-name")),
+                        oninput: move |e| label.set(e.value()),
+                    }
                 }
             }
         }

@@ -34,35 +34,61 @@ audited.
   per person), and the e-mail sender name per site.
 - **Rule for people on several sites:** the site of the day's first registration decides the
   site level, the same rule as for days off; group and person settings apply everywhere.
+- **Answered:** admins set the organisation, sites and steering groups; a manager sets the people
+  of their own sites and steering groups and approves personal agreements.
 - **Open questions:** the order between site, staff group and contract type when they disagree
   (proposal: organisation, contract type, site, staff group, person; the most specific wins);
   whether a person can be in more than one staff group and what then decides; schedules that rotate
-  (week A and week B, school weeks versus holidays); who may set what (proposal: admins set the
-  organisation, sites and groups, HR the group schedules, a manager the people of their own sites;
-  whether a personal agreement needs a second approval); whether a higher level can lock a setting
-  so it cannot be overridden below.
+  (week A and week B, school weeks versus holidays); whether HR may set everything; whether a
+  higher level can lock a setting so it cannot be overridden below.
 
-### Open questions for the organisation
+### v0.5.0
 
-- **Days off in the payroll export.** Today a day off (public holiday, collective closure, bridge
-  day) of a person on a contract schedule is exported with 0 worked and 0 contract minutes. Payroll
-  in Belgium, the Netherlands, France, Germany, Spain and Sweden usually expects the contract
-  minutes on such a day as a typed paid absence (with its own code), not as 0: a public holiday on
-  a normal working day is paid, and a collective closure is paid, taken from annual leave or
-  unpaid depending on the sector or collective agreement. In Belgium a public holiday on a day the
-  person does not work gives a replacement day. Proposal: keep the contract minutes as an absence
-  with a configurable code per kind of day off and a choice per kind (paid, taken from leave,
-  unpaid). This fits the absence types planned for the absence and leave module. To ask the payroll
-  provider: which absence codes the import accepts, whether it computes holidays and replacement
-  days itself, what "contract minutes" means to it, how collective closures and work on a public
-  holiday are handled, and whether staff paid by another body are left out of the export.
-- **Dimona (parked).** The employer declares the start and end of employment to the national
-  social security office, at the latest when work starts; it may mandate a social secretariat.
-  Flexi-jobs with an oral agreement are declared per day with a start and end hour, and a later
-  stop must be corrected within 8 hours. A time registration could warn before such deadlines pass,
-  or prepare the data. Parked until it is known who files it today, which worker types occur
-  (ordinary contracts and teaching staff, students, flexi-jobs) and whether the app should only warn,
-  prepare data, or file itself.
+Planned for v0.5.0 (the v0.4.0 scope was cut on 2026-12-10: what was built shipped, the rest moved
+here). Codes and labels of a payroll provider are configuration of the organisation (TOML import,
+editable in the UI, exportable), never code or shipped defaults.
+
+- **Settings UI for the catalogues** (absence kinds, activities, staff kinds) with TOML import and
+  export from the screen; the organisation, overtime and export settings in the TOML file.
+- **Shareable views:** every filter and view state in the URL (see `AGENTS.md`, "URL state").
+- **A searchable site filter** that scales to many sites; break per weekday as a select (inherit,
+  no break, fixed steps, keeps an odd value).
+- **Today:** the summary tiles open their list; a "has worked" tile (started and stopped today).
+- **Hours, first page:** start and stop (not the break), worked marked when it differs from the
+  contract (contract in brackets), overtime, site and the reason for a deviation; real tabs.
+- **Calendar per person:** a month view with the schedule, absences and overtime, editable ahead.
+- **Absence kinds** chosen per day instead of entering hours, with a payroll code per kind; public
+  holidays may be left to the payroll provider (configurable per kind).
+- **Personal agreements:** a schedule that differs for a period, approved by the manager.
+- **Overtime banking:** overtime builds a balance per person and can be taken later; accrual and
+  taking are configurable kinds with their own export codes; off, automatic or approved.
+- **Planned overtime and planned exceptions** entered ahead by managers: no early or late signal,
+  and the hours stay apart from the balance.
+- **Activities / cost centres** (for example supervision and cleaning) to split a person's hours.
+- **Validation per person**, shown and done per steering group, with an interim validation by a
+  stand-in manager; never one's own hours (a manager who also works is validated by HR or another
+  manager). An export with unvalidated people is blocked by default (`export_unvalidated = "warn"`
+  as an organisation setting).
+- **Export choice** between the schedule and the worked hours.
+- **Managers who clock their own time:** a person with a site, employee or manager, can start and
+  stop; today the people screen swaps the employee role for the manager role, which leaves a
+  manager without a site to clock at.
+- **Web Push for new messages** ("Je hebt een nieuw bericht van ..."), without the message text.
+- **Person modal** as one form with tabs and a save button (mockup 01), if the organisation wants it.
+
+Still open with the organisation: automatic versus approved overtime and limits, who validates a
+person (the steering group's manager or the local manager), whether a site's manager sees the days
+of people of other groups who worked there, a change of steering group within a month, the
+validation rhythm, when to export the schedule, how activities are chosen, who enters absences,
+whether students and flexi-jobs clock in, e-mail notice content, and the settings that may differ
+per site or person.
+
+### Parked
+
+- **Employment declarations (Dimona and similar).** Not before 0.5.0, maybe never. The employer
+  declares the start and end of employment to the social security office; for ordinary contracts
+  the payroll provider files it. Flexi-jobs and students are declared per day and corrected within
+  hours, which a time registration could warn about or prepare.
 
 ### Decided
 

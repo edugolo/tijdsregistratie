@@ -4,12 +4,13 @@ version = 4
 
 [[package]]
 name = "admin"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "crypto",
+ "orgconfig",
  "push",
  "qrcode",
  "serde",
@@ -171,7 +172,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -186,6 +187,7 @@ dependencies = [
  "i18n-embed-fl",
  "js-sys",
  "lettre",
+ "orgconfig",
  "push",
  "qrcode",
  "reqwest",
@@ -1089,7 +1091,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -2056,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2251,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "export"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "calamine",
  "chrono",
@@ -3928,6 +3930,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "orgconfig"
+version = "0.4.0"
+dependencies = [
+ "domain",
+ "serde",
+ "toml 1.2.1+spec-1.1.0",
+]
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4295,7 +4306,7 @@ dependencies = [
 
 [[package]]
 name = "push"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "http",
@@ -5436,13 +5447,14 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "store"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "crypto",
  "domain",
+ "orgconfig",
  "rand 0.10.4",
  "serde",
  "serde_json",
@@ -5598,7 +5610,7 @@ dependencies = [
 
 [[package]]
 name = "theme"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "material-colors",
  "serde_json",

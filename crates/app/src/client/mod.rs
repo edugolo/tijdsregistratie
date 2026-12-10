@@ -13,6 +13,7 @@ mod pwa;
 mod screens;
 pub mod setup;
 pub mod staff;
+mod version;
 
 use dioxus::prelude::*;
 
@@ -79,11 +80,13 @@ pub fn App() -> Element {
     employee::provide_branding();
     impersonation::provide_impersonation();
     use_hook(components::apply_stored_appearance);
+    let outdated = version::use_version_watch();
     rsx! {
         document::Stylesheet { href: THEME_CSS }
         document::Stylesheet { href: MAIN_CSS }
         pwa::PwaHead {}
         Router::<Route> {}
+        version::VersionToast { outdated }
     }
 }
 

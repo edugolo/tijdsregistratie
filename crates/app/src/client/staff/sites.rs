@@ -6,11 +6,12 @@ use uuid::Uuid;
 
 use super::field::{Field, error_id};
 use super::icons::{Icon, IconKind};
+use super::modal::Modal;
 use super::signals::{
     FollowUpSelect, INHERIT, MarginInput, OFF, OWN, SchoolSignals, SignalField, StartTimeInput,
     StopAfterInput, validate_school,
 };
-use super::unsaved::{DiscardNotice, use_unsaved};
+use super::unsaved::use_unsaved;
 use crate::api::geocode::GeoSuggestion;
 use crate::client::address_search::{AddressSearch, Look};
 use crate::client::i18n::LANGUAGE_LOADER;
@@ -273,12 +274,11 @@ struct OpenEditor {
     submitted: bool,
 }
 
-/// State of the one school editor: closed, or open for exactly one target. Switching target
-/// replaces the form; with unsaved changes it first waits for a decision (`pending`).
+/// State of the one school editor: closed, or open for exactly one target. The modal asks about
+/// unsaved changes when it is closed; asking for another target replaces the form.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct SiteEditor {
     open: Option<OpenEditor>,
-    pending: Option<Target>,
 }
 
 impl SiteEditor {
@@ -292,11 +292,6 @@ impl SiteEditor {
 
     pub fn form_mut(&mut self) -> Option<&mut RawSiteForm> {
         self.open.as_mut().map(|o| &mut o.form)
-    }
-
-    /// The target waiting for the user to confirm discarding unsaved changes.
-    pub fn pending(&self) -> Option<Target> {
-        self.pending
     }
 
     /// Name of the school being edited as it was saved; `None` for a new school.
@@ -319,7 +314,6 @@ impl SiteEditor {
     }
 
     fn replace_with(&mut self, target: Target, sites: &[SiteRow]) {
-        self.pending = None;
         if let Some(form) = Self::form_for(target, sites) {
             self.open = Some(OpenEditor {
                 target,
@@ -331,27 +325,11 @@ impl SiteEditor {
         }
     }
 
-    /// Opens `target`. Asking for the target that is already open changes nothing; switching
-    /// with unsaved changes waits for [`Self::confirm_switch`] or [`Self::keep_editing`].
+    /// Opens `target`. Asking for the target that is already open changes nothing.
     pub fn request(&mut self, target: Target, sites: &[SiteRow]) {
-        if self.target() == Some(target) {
-            self.pending = None;
-        } else if self.is_dirty() {
-            self.pending = Some(target);
-        } else {
+        if self.target() != Some(target) {
             self.replace_with(target, sites);
         }
-    }
-
-    /// Discards the unsaved changes and opens the target that was waiting.
-    pub fn confirm_switch(&mut self, sites: &[SiteRow]) {
-        if let Some(target) = self.pending {
-            self.replace_with(target, sites);
-        }
-    }
-
-    pub fn keep_editing(&mut self) {
-        self.pending = None;
     }
 
     pub fn close(&mut self) {
@@ -417,7 +395,6 @@ pub fn SitesPage(
         saved.set(false);
         editor.write().request(target, &list);
     });
-    let switch_list = sites.clone();
     rsx! {
         section { class: "st-page",
             div { class: "st-page-head",
@@ -436,47 +413,42 @@ pub fn SitesPage(
                     p { {fl!(LANGUAGE_LOADER, "sites-saved")} }
                 }
             }
-            div { class: if open_target.is_some() { "st-split st-split-open" } else { "st-split" },
-                div { class: "st-split-main",
-                    if sites.is_empty() {
-                        p { class: "st-sub", {fl!(LANGUAGE_LOADER, "sites-empty")} }
-                    } else {
-                        div { class: "st-card",
-                            ul { class: "st-list",
-                                for site in sites {
-                                    SiteListRow {
-                                        key: "{site.id}",
-                                        editing: open_target == Some(Target::Edit(site.id)),
-                                        site,
-                                        on_edit: move |id| request.call(Target::Edit(id)),
-                                        on_toggle_active,
-                                    }
-                                }
+            if sites.is_empty() {
+                p { class: "st-sub", {fl!(LANGUAGE_LOADER, "sites-empty")} }
+            } else {
+                div { class: "st-card",
+                    ul { class: "st-list",
+                        for site in sites {
+                            SiteListRow {
+                                key: "{site.id}",
+                                editing: open_target == Some(Target::Edit(site.id)),
+                                site,
+                                on_edit: move |id| request.call(Target::Edit(id)),
+                                on_toggle_active,
                             }
                         }
                     }
                 }
-                if let Some(target) = open_target {
-                    SiteEditorPanel {
-                        key: "{target:?}",
-                        editor,
-                        groups: groups.clone(),
-                        saving: saving(),
-                        on_switch: move |_| editor.write().confirm_switch(&switch_list),
-                        on_submit: move |form| {
-                            saving.set(true);
-                            on_save.call(SaveRequest {
-                                form,
-                                done: Callback::new(move |ok: bool| {
-                                    saving.set(false);
-                                    if ok {
-                                        editor.write().close();
-                                        saved.set(true);
-                                    }
-                                }),
-                            });
-                        },
-                    }
+            }
+            if let Some(target) = open_target {
+                SiteEditorPanel {
+                    key: "{target:?}",
+                    editor,
+                    groups: groups.clone(),
+                    saving: saving(),
+                    on_submit: move |form| {
+                        saving.set(true);
+                        on_save.call(SaveRequest {
+                            form,
+                            done: Callback::new(move |ok: bool| {
+                                saving.set(false);
+                                if ok {
+                                    editor.write().close();
+                                    saved.set(true);
+                                }
+                            }),
+                        });
+                    },
                 }
             }
         }
@@ -531,13 +503,12 @@ fn SiteListRow(
     }
 }
 
-/// Side panel (full-screen sheet on phones) with the form of the one open school.
+/// The modal with the form of the one open school.
 #[component]
 fn SiteEditorPanel(
     mut editor: Signal<SiteEditor>,
     groups: Vec<(Uuid, String)>,
     saving: bool,
-    on_switch: EventHandler<()>,
     on_submit: EventHandler<SiteForm>,
 ) -> Element {
     let mut locating = use_signal(|| false);
@@ -567,24 +538,20 @@ fn SiteEditorPanel(
         fl!(LANGUAGE_LOADER, "sites-locate")
     };
     rsx! {
-        aside { class: "st-panel", aria_label: "{title}",
-            header { class: "st-panel-head",
-                h2 { "{title}" }
+        Modal {
+            title,
+            on_close: move |_| editor.write().close(),
+            footer: rsx! {
                 button {
-                    class: "st-icon-btn",
-                    r#type: "button",
-                    aria_label: fl!(LANGUAGE_LOADER, "panel-close"),
-                    onclick: move |_| editor.write().close(),
-                    Icon { kind: IconKind::Close, size: 20 }
+                    class: "st-btn",
+                    r#type: "submit",
+                    form: "site-form",
+                    disabled: saving,
+                    {fl!(LANGUAGE_LOADER, "sites-form-save")}
                 }
-            }
-            if state.pending().is_some() {
-                DiscardNotice {
-                    on_discard: move |_| on_switch.call(()),
-                    on_keep: move |_| editor.write().keep_editing(),
-                }
-            }
+            },
             form {
+                id: "site-form",
                 class: "st-form",
                 novalidate: true,
                 onsubmit: move |e| {
@@ -606,6 +573,7 @@ fn SiteEditorPanel(
                     input {
                         id: "site-name",
                         class: "st-input",
+                        autofocus: true,
                         r#type: "text",
                         autocomplete: "off",
                         value: "{raw.name}",
@@ -942,20 +910,6 @@ fn SiteEditorPanel(
                         }
                     }
                 }
-                div { class: "st-inline",
-                    button {
-                        class: "st-btn",
-                        r#type: "submit",
-                        disabled: saving,
-                        {fl!(LANGUAGE_LOADER, "sites-form-save")}
-                    }
-                    button {
-                        class: "st-btn st-btn-ghost",
-                        r#type: "button",
-                        onclick: move |_| editor.write().close(),
-                        {fl!(LANGUAGE_LOADER, "sites-form-cancel")}
-                    }
-                }
             }
         }
     }
@@ -1195,28 +1149,18 @@ mod tests {
     }
 
     #[test]
-    fn switching_with_unsaved_changes_asks_first() {
+    fn asking_for_the_open_target_changes_nothing() {
         let sites = rows();
         let mut editor = SiteEditor::default();
-        editor.request(edit(1), &sites);
-        editor.form_mut().unwrap().name = "Aangepast".into();
+        editor.request(Target::New, &sites);
+        editor.form_mut().unwrap().name = "Nieuw".into();
         assert!(editor.is_dirty());
         editor.request(Target::New, &sites);
-        assert_eq!(editor.target(), Some(edit(1)), "still the same form");
-        assert_eq!(editor.pending(), Some(Target::New));
-        assert_eq!(editor.form().unwrap().name, "Aangepast");
-        editor.keep_editing();
-        assert_eq!(editor.pending(), None);
-        editor.request(Target::New, &sites);
-        editor.confirm_switch(&sites);
-        assert_eq!(editor.target(), Some(Target::New));
-        assert_eq!(editor.form(), Some(&RawSiteForm::new_site()));
-        assert!(!editor.is_dirty());
-        // Asking for the open target again changes nothing, not even the typed text.
-        editor.form_mut().unwrap().name = "Nieuw".into();
-        editor.request(Target::New, &sites);
-        assert_eq!(editor.form().unwrap().name, "Nieuw");
-        assert_eq!(editor.pending(), None);
+        assert_eq!(
+            editor.form().unwrap().name,
+            "Nieuw",
+            "not even the typed text"
+        );
     }
 
     #[test]

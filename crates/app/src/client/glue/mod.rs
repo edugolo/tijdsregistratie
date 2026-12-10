@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod geolocation;
+pub mod modal;
 pub mod platform;
 pub mod push;
 pub mod webauthn;

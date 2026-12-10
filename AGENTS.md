@@ -28,8 +28,9 @@ Read before working:
 crates/domain/   pure logic (zone check, day totals, break deduction); no IO, no async
 crates/crypto/   field encryption, Encrypted<T>, key loading and rotation
 crates/push/     Web Push: VAPID key, subscription validation, delivery (no database)
+crates/orgconfig/ organisation file (TOML): parse, validate, write; no IO, no database
 crates/app/      Dioxus fullstack app; src/client (UI), src/server (server functions, auth, repository)
-crates/admin/    operator CLI (bootstrap admin, seed sites, purge coordinates, rotate key)
+crates/admin/    operator CLI (bootstrap admin, import/export the organisation file, purge coordinates, rotate key)
 migrations/      sqlx migrations
 config/example/  example configuration
 public/          manifest, icons, service worker
@@ -87,6 +88,27 @@ Run the tests for what you touched; the full suite runs in CI.
 - No `unwrap()`/`expect()` in server code paths that handle requests; return typed errors.
 - Fix lints at the root cause; do not silence them with `allow` attributes unless justified in a comment.
 - Keep organisation-specific values (names, colours, sites, durations) in configuration.
+
+### Configuration
+
+This is open software for any organisation. Hard-code nothing that belongs to one organisation or
+one payroll provider.
+
+- The code knows neutral concepts only (absence kinds, overtime, holidays, activities, staff
+  kinds, export profiles). Codes, labels and rules of a payroll provider never appear in code,
+  defaults, tests or shipped examples; examples use fictional values.
+- Configuration is described in TOML as much as possible. TOML is an import and an export, not
+  the live source: `admin import-config` imports a file into the database (`seed-sites` is the
+  older, sites-only form), admins may then change it in the UI, and `admin export-config` writes
+  the current state back to TOML for review and version control at the organisation. Imports are idempotent and match on a stable key.
+- Every new catalogue or setting ships with an example in `config/example/` and is documented.
+
+### URL state
+
+Every filter and view state lives in the URL search params, so a page can be shared, bookmarked
+and restored with the back button: period, site, steering group, tab, section, selected person or
+day, sort. Only ids, dates and enum values go into the URL. Never put typed free text (name
+search), tokens or unsaved form input in it. Defaults are left out of the URL.
 
 ### Tests
 

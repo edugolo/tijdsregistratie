@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::field::{Field, error_id};
 use super::flow::{ErrorNotice, error_code, report_error};
 use super::icons::{Icon, IconKind};
+use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
 use super::sites::MAX_COST_CENTRE_CHARS;
 use super::unsaved::{text_changed, use_unsaved};
@@ -81,6 +82,19 @@ pub fn GroupsSection(
         h2 { {fl!(LANGUAGE_LOADER, "groups-title")} }
         p { class: "st-sub", {fl!(LANGUAGE_LOADER, "groups-intro")} }
         ErrorNotice { message }
+        div { class: "st-inline",
+            button {
+                class: "st-btn",
+                r#type: "button",
+                onclick: move |_| {
+                    let mut message = message;
+                    message.set(None);
+                    editing.set(Some(Draft { id: None, name: String::new(), cost_centre: String::new() }));
+                },
+                Icon { kind: IconKind::Plus }
+                {fl!(LANGUAGE_LOADER, "groups-add")}
+            }
+        }
         if let Some(current) = editing() {
             GroupForm {
                 key: "{current.id:?}",
@@ -90,20 +104,6 @@ pub fn GroupsSection(
                     on_changed.call(());
                 },
                 on_cancel: move |_| editing.set(None),
-            }
-        } else {
-            div { class: "st-inline",
-                button {
-                    class: "st-btn",
-                    r#type: "button",
-                    onclick: move |_| {
-                        let mut message = message;
-                        message.set(None);
-                        editing.set(Some(Draft { id: None, name: String::new(), cost_centre: String::new() }));
-                    },
-                    Icon { kind: IconKind::Plus }
-                    {fl!(LANGUAGE_LOADER, "groups-add")}
-                }
             }
         }
         if groups.is_empty() {
@@ -215,87 +215,87 @@ fn GroupForm(draft: Draft, on_saved: EventHandler<()>, on_cancel: EventHandler<(
     let cost_problem = problem() == Some(GroupFormError::CostCentre);
     let name_invalid = name_error.is_some();
     rsx! {
-        form {
-            class: "st-card st-form",
-            novalidate: true,
-            aria_label: "{title}",
-            onsubmit: move |e| {
-                e.prevent_default();
-                let (typed_name, typed_cost_centre) =
-                    match check_group_form(&name.read(), &cost_centre.read()) {
-                        Ok(checked) => checked,
-                        Err(found) => {
-                            problem.set(Some(found));
-                            return;
-                        }
-                    };
-                problem.set(None);
-                taken.set(false);
-                busy.set(true);
-                spawn(async move {
-                    let mut message = message;
-                    message.set(None);
-                    let form = SiteGroupFormDto {
-                        id,
-                        name: typed_name,
-                        cost_centre: typed_cost_centre,
-                    };
-                    match save_site_group(form).await {
-                        Ok(_) => on_saved.call(()),
-                        // The name exists already, also when only the case differs.
-                        Err(e) if error_code(&e) == Some(409) => taken.set(true),
-                        Err(e) => report_error(&e, message),
-                    }
-                    busy.set(false);
-                });
-            },
-            h3 { "{title}" }
-            ErrorNotice { message }
-            Field {
-                control_id: "group-name",
-                label: fl!(LANGUAGE_LOADER, "sites-form-name"),
-                error: name_error.clone(),
-                input {
-                    id: "group-name",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    value: "{name}",
-                    aria_invalid: name_invalid,
-                    aria_describedby: name_error.is_some().then(|| error_id("group-name")),
-                    oninput: move |e| {
-                        taken.set(false);
-                        name.set(e.value());
-                    },
-                }
-            }
-            Field {
-                control_id: "group-cost-centre",
-                label: fl!(LANGUAGE_LOADER, "groups-cost-centre"),
-                error: cost_problem.then(|| fl!(LANGUAGE_LOADER, "sites-err-cost-centre")),
-                input {
-                    id: "group-cost-centre",
-                    class: "st-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    value: "{cost_centre}",
-                    aria_invalid: cost_problem,
-                    aria_describedby: cost_problem.then(|| error_id("group-cost-centre")),
-                    oninput: move |e| cost_centre.set(e.value()),
-                }
-            }
-            div { class: "st-inline",
+        Modal {
+            title,
+            size: ModalSize::Small,
+            on_close: on_cancel,
+            footer: rsx! {
                 button {
                     class: "st-btn",
                     r#type: "submit",
+                    form: "group-form",
                     disabled: busy(),
                     {fl!(LANGUAGE_LOADER, "sites-form-save")}
                 }
-                button {
-                    class: "st-btn st-btn-ghost",
-                    r#type: "button",
-                    onclick: move |_| on_cancel.call(()),
-                    {fl!(LANGUAGE_LOADER, "sites-form-cancel")}
+            },
+            form {
+                id: "group-form",
+                class: "st-form",
+                novalidate: true,
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let (typed_name, typed_cost_centre) =
+                        match check_group_form(&name.read(), &cost_centre.read()) {
+                            Ok(checked) => checked,
+                            Err(found) => {
+                                problem.set(Some(found));
+                                return;
+                            }
+                        };
+                    problem.set(None);
+                    taken.set(false);
+                    busy.set(true);
+                    spawn(async move {
+                        let mut message = message;
+                        message.set(None);
+                        let form = SiteGroupFormDto {
+                            id,
+                            name: typed_name,
+                            cost_centre: typed_cost_centre,
+                        };
+                        match save_site_group(form).await {
+                            Ok(_) => on_saved.call(()),
+                            // The name exists already, also when only the case differs.
+                            Err(e) if error_code(&e) == Some(409) => taken.set(true),
+                            Err(e) => report_error(&e, message),
+                        }
+                        busy.set(false);
+                    });
+                },
+                ErrorNotice { message }
+                Field {
+                    control_id: "group-name",
+                    label: fl!(LANGUAGE_LOADER, "sites-form-name"),
+                    error: name_error.clone(),
+                    input {
+                        id: "group-name",
+                        autofocus: true,
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        value: "{name}",
+                        aria_invalid: name_invalid,
+                        aria_describedby: name_error.is_some().then(|| error_id("group-name")),
+                        oninput: move |e| {
+                            taken.set(false);
+                            name.set(e.value());
+                        },
+                    }
+                }
+                Field {
+                    control_id: "group-cost-centre",
+                    label: fl!(LANGUAGE_LOADER, "groups-cost-centre"),
+                    error: cost_problem.then(|| fl!(LANGUAGE_LOADER, "sites-err-cost-centre")),
+                    input {
+                        id: "group-cost-centre",
+                        class: "st-input",
+                        r#type: "text",
+                        autocomplete: "off",
+                        value: "{cost_centre}",
+                        aria_invalid: cost_problem,
+                        aria_describedby: cost_problem.then(|| error_id("group-cost-centre")),
+                        oninput: move |e| cost_centre.set(e.value()),
+                    }
                 }
             }
         }

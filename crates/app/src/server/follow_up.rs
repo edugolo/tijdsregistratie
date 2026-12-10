@@ -61,8 +61,9 @@ fn split(people: Vec<PersonHoursDto>) -> (Vec<FollowUpRowDto>, Vec<FollowUpRowDt
 }
 
 /// The follow-up of the closed period `back` periods before the last one. A manager sees the
-/// people of their own sites; another school is forbidden. Only the people of the sites count,
-/// never the days a manager reaches through a single day or a steering group.
+/// people of their own sites with all their days and, without a school filter, the people of
+/// their steering groups with only the days that belong to those groups; another school is
+/// forbidden. Days reached through a single day only never count.
 pub async fn follow_up(
     env: &StaffEnv<'_>,
     scope: &StaffScope,

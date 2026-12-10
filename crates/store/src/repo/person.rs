@@ -234,6 +234,16 @@ pub async fn ids_for_sites(pool: &PgPool, site_ids: &[Uuid]) -> Result<Vec<Uuid>
     .await?)
 }
 
+/// The ids among `ids` of people who are active, without decrypting anything.
+pub async fn active_ids_among(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM person WHERE active AND id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
 /// Employees of any of `site_ids`, sorted by name.
 pub async fn list_people_for_sites(
     pool: &PgPool,

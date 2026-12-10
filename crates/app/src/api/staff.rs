@@ -120,6 +120,15 @@ pub struct TodayRowDto {
     pub note: Option<String>,
     /// The day was stopped outside the margin around the contract (the stop that `note` explains).
     pub stop_deviation: Option<StopDeviation>,
+    /// The site where the day started was recorded; `None` when nothing was recorded.
+    #[serde(default)]
+    pub site_name: Option<String>,
+    /// That site is not one of the person's employee sites ("Andere vestiging").
+    #[serde(default)]
+    pub other_site: bool,
+    /// The person's default site: their first employee site.
+    #[serde(default)]
+    pub default_site_name: Option<String>,
 }
 
 /// Counters and lists of the "Vandaag" page.
@@ -240,6 +249,9 @@ pub struct PersonRowDto {
     pub device_linked: bool,
     /// Whether the caller may run identity actions (device, deactivate, sites) on this person.
     pub can_manage: bool,
+    /// Whether the caller may change the contract schedule and breaks: `can_manage`, or for a
+    /// manager someone of their steering groups (who has no identity actions for them).
+    pub can_schedule: bool,
     /// The person is in the caller's site scope (or the caller sees every site). A manager also
     /// lists, read only, people reached through a steering group: for those this is false.
     pub site_reach: bool,
@@ -345,14 +357,19 @@ pub async fn set_managed_steering_groups(
     .await?)
 }
 
-/// Admins and HR; the logic limits which roles each may give and to whom.
+/// Admins and HR; the logic limits which roles each may give and to whom. `site_ids` gives the
+/// sites of someone moving from an organisation role to employee or manager.
 #[post("/api/staff/people/role")]
-pub async fn set_person_role(person_id: Uuid, role: RoleDto) -> Result<(), ServerFnError> {
+pub async fn set_person_role(
+    person_id: Uuid,
+    role: RoleDto,
+    site_ids: Vec<Uuid>,
+) -> Result<(), ServerFnError> {
     use crate::server::{app_state, auth, staff};
     let scope = auth::require_staff().await?;
     let state = app_state().await?;
     let env = staff::StaffEnv::new(&state);
-    Ok(staff::set_person_role(&env, &scope, person_id, role).await?)
+    Ok(staff::set_person_role(&env, &scope, person_id, role, site_ids).await?)
 }
 
 /// Admins and HR for any sites, managers for sites and employees in their own scope.
