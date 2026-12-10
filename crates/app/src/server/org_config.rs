@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(dry.report.unwrap().created.len(), 9);
         assert_eq!(
             export(&env, &admin, &["activity".into()]).await.unwrap(),
-            "format_version = 1\n"
+            "format_version = 1\nactivity = []\n"
         );
 
         let real = import(&env, &admin, EXAMPLE, false).await.unwrap();

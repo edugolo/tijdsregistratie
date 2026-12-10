@@ -928,8 +928,10 @@ mod tests {
         "activity",
     ];
 
+    /// One key for the whole test run: a run after another one reads what the first one encrypted.
     fn keys() -> DataKeys {
-        DataKeys::parse(&generate_key_line(1)).unwrap()
+        static LINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DataKeys::parse(LINE.get_or_init(|| generate_key_line(1))).unwrap()
     }
 
     fn example() -> OrgConfig {
