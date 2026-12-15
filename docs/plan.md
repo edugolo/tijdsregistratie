@@ -1268,3 +1268,49 @@ scope: a per-person opt-out or choice of channel**; that comes with the later se
   DTO and encrypted in a full dump; audit rows; the test mail to the caller's own address; the own
   address encrypted), e2e (Instellingen > E-mail, screenshot `51-email-settings`; nothing is sent, there
   is no SMTP in CI).
+
+## Accounting for a missing registration (planned for v0.5.0, decided 2026-12-15)
+
+Feedback from a test round: when somebody forgot to start or stop, the reason and the real time
+are now settled outside the app (a phone call, a mail) and only the manager's correction is kept.
+The employee should account for it in the app and the manager decide on it, so the explanation
+and the correction stay together.
+
+Lastenboek fit: correction with a reason and an audit trail (6.x, "manuele correctie door een
+bevoegde verantwoordelijke, met registratie van de reden"), signals for missing registrations, and
+communication between manager and employee. It goes one step further: the employee proposes, the
+manager still decides; nothing changes the hours without a manager.
+
+Since 0.4.1 an open start on a past day counts nothing (it stays "Niet gestopt"), so a forgotten
+stop never adds invented hours while the claim waits.
+
+- **Employee** (`/`, and the day in "Mijn uren"): a day with a missing stop (open start on a past
+  day) or a missing start ("Geen start", or a stop without a start) shows a card "Je bent op
+  {dag} niet gestopt. Wanneer ben je gestopt?" (or "gestart") with a time and a reason. Today only
+  for a missing start (a forgotten stop today is simply stopped). One pending claim per person, day
+  and kind; the employee may withdraw it while it is pending. Not on a validated or exported day.
+- **Manager**: a notice on the existing channels (Web Push, e-mail; no reason text in the payload),
+  the day under "Aandacht nodig" on Vandaag with a chip "Voorstel: stop om 16:30", and in the day
+  detail the claim with the reason and the buttons "Goedkeuren" (the time may be changed first) and
+  "Afwijzen" (a reason is required). Recipients and scope as for the forgot-to-stop notice
+  (`deciding_managers`), HR and admins everywhere; never on one's own claim.
+- **Approve** writes the ordinary correction (`Add`, time as approved) in the same transaction,
+  with the employee's reason, and links it to the claim. **Reject** leaves the day as it is; the
+  employee sees the decision and its reason. A pending claim is an open point that blocks
+  validating the period, like a missing stop.
+- **Rules (server)**: the time lies on that local day and not in the future; a stop lies after the
+  open start, a start before the first stop; the reason has the character rules of a clock note
+  (3 to 500 characters). The employee can only claim for themselves; every decision is scope
+  checked on the server.
+- **Data model**: `registration_claim` (`id`, `person_id`, `date`, `kind` start/stop,
+  `proposed_at`, `reason_enc`, `status` pending/approved/rejected/withdrawn, `decided_by`,
+  `decided_at`, `decided_at_time` (the approved time), `decision_reason_enc`, `correction_id`,
+  `created_at`). Free text is encrypted with associated data `registration_claim || reason || id`
+  and `registration_claim || decision_reason || id`. Rows are never deleted; a guard trigger allows
+  only the one move out of `pending`. Audit rows `claim.approved` and `claim.rejected` (ids only);
+  the employee's own claim and withdrawal are not manager mutations and write none.
+- **Tests**: domain (which days may be claimed, time rules), sqlx (scope, own claim refused,
+  approve writes one correction, reject writes none, validation blocked while pending, no plaintext
+  reason in any table), e2e (employee claims a forgotten stop, manager approves, the hours follow).
+- **Open**: whether a claim may still be made for a day in a period that was reopened; a deadline
+  after which only the manager corrects (proposal: until the period is validated).

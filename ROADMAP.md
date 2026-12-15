@@ -75,6 +75,9 @@ editable in the UI, exportable), never code or shipped defaults.
 - **Managers who clock their own time:** a person with a site, employee or manager, can start and
   stop; today the people screen swaps the employee role for the manager role, which leaves a
   manager without a site to clock at.
+- **Accounting for a missing registration:** the employee proposes the real time and a reason for
+  a forgotten start or stop, the manager approves (writing the correction) or rejects it with a
+  reason (`docs/plan.md`).
 - **Web Push for new messages** ("Je hebt een nieuw bericht van ..."), without the message text.
 - **Person modal** as one form with tabs and a save button (mockup 01), if the organisation wants it.
 
