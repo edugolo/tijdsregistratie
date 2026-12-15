@@ -7,6 +7,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-15
+
+### Fixed
+
+- The day detail names the site where a start or stop was recorded ("Op de vestiging · naam"),
+  with an "Andere vestiging" mark when it is not one of the person's own sites, so it no longer
+  seems to contradict the hours overview.
+- A start that was never stopped no longer counts as worked time until the next day: on a past
+  day it counts nothing and stays reported as a missing stop, to be corrected.
+
 ## [0.4.0] - 2026-12-10
 
 ### Upgrade notes
