@@ -404,6 +404,7 @@ hours-err-overlap = Een deel van deze periode is al gevalideerd. Heropen die eer
 hours-kind-start = Gestart
 hours-kind-stop = Gestopt
 hours-zone-in = Op de vestiging
+hours-zone-in-site = Op de vestiging · { $site }
 hours-zone-uncertain = Locatie onzeker
 hours-corr-replace = { $kind }: { $from } aangepast naar { $time }
 hours-corr-replace-unknown = { $kind }: tijd aangepast naar { $time }

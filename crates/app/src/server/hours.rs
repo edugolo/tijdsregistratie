@@ -1579,8 +1579,18 @@ async fn detail(
     for id in &hint_sites {
         linked_sites.extend(site::get_site(&mut *conn, env.keys, *id).await?);
     }
+    let all_sites: HashMap<Uuid, Site> = site::list_sites(env.pool, env.keys, false)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let own_sites = employee_sites_of(env.pool, &[person_id])
+        .await?
+        .remove(&person_id)
+        .unwrap_or_default();
     let mut events = Vec::with_capacity(data.raw.len());
     for e in &data.raw {
+        let placement = site_placement(e.site_id, &own_sites, &all_sites);
         // The note and the place of an event at a site outside the manager's own are not theirs
         // to read; the time, kind, site and zone status are what checking the day needs.
         let shown = visible.is_none_or(|own| e.site_id.is_some_and(|s| own.contains(&s)));
@@ -1594,6 +1604,8 @@ async fn detail(
             kind: e.kind,
             at: ms(e.server_ts),
             site_id: e.site_id,
+            site_name: placement.site_name,
+            other_site: placement.other_site,
             zone_status: e.zone_status,
             note: shown.then(|| notes.remove(&e.id)).flatten(),
             location,
@@ -3645,6 +3657,34 @@ mod tests {
         assert_eq!(days[1].site_name.as_deref(), Some("School B"));
         assert!(days[1].other_site);
         assert_eq!(days[1].default_site_name.as_deref(), Some("School A"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_day_detail_names_the_site_of_each_event_and_marks_a_foreign_one(pool: PgPool) {
+        let k = keys();
+        let s = seed(&pool, &k).await;
+        let e = env(&pool, &k);
+        eva_monday(&pool, &k, &s).await;
+        clock(
+            &pool,
+            &k,
+            s.emp_a,
+            s.site_b,
+            EventKind::Start,
+            at(3, 7, 0),
+            ZoneStatus::InZone,
+        )
+        .await;
+        let own = day_detail(&e, &s.admin, s.emp_a, d(2), now())
+            .await
+            .unwrap();
+        assert_eq!(own.events[0].site_name.as_deref(), Some("School A"));
+        assert!(!own.events[0].other_site);
+        let foreign = day_detail(&e, &s.admin, s.emp_a, d(3), now())
+            .await
+            .unwrap();
+        assert_eq!(foreign.events[0].site_name.as_deref(), Some("School B"));
+        assert!(foreign.events[0].other_site);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
