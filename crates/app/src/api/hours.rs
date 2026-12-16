@@ -109,6 +109,10 @@ pub struct RawEventDto {
     /// Server time.
     pub at: i64,
     pub site_id: Option<Uuid>,
+    /// The name of `site_id`.
+    pub site_name: Option<String>,
+    /// The site is not one of the person's employee sites.
+    pub other_site: bool,
     pub zone_status: ZoneStatus,
     /// The employee's own explanation of a start or stop outside the zone.
     pub note: Option<String>,

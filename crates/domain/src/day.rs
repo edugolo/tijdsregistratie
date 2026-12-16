@@ -100,7 +100,8 @@ pub fn next_action(last: Option<EventKind>) -> EventKind {
 }
 
 /// Summarise a day's events. Events may be unsorted. An interval still open at the end counts
-/// until `now`; with `final_day` it is also reported as [`Anomaly::MissingStop`].
+/// until `now` on a day that is not over. With `final_day` it counts nothing (the end is unknown)
+/// and is reported as [`Anomaly::MissingStop`]; `open` and `open_since` stay as they are.
 pub fn summarize_day(
     events: &[Event],
     rule: &BreakRule,
@@ -134,9 +135,10 @@ pub fn summarize_day(
 
     let open = open_since.is_some();
     if let Some(since) = open_since {
-        gross_secs += (now - since).num_seconds().max(0);
         if final_day {
             anomalies.push(Anomaly::MissingStop);
+        } else {
+            gross_secs += (now - since).num_seconds().max(0);
         }
     }
 
@@ -334,6 +336,18 @@ mod tests {
             summarize_day(&[start(8, 0)], &RULE, t(20, 0), true).open_since,
             Some(t(8, 0))
         );
+    }
+
+    #[test]
+    fn open_interval_on_a_final_day_counts_nothing() {
+        let ev = [start(8, 0), stop(9, 0), start(10, 0)];
+        let s = summarize_day(&ev, &RULE, t(23, 0), true);
+        assert!(s.open);
+        assert_eq!(s.open_since, Some(t(10, 0)));
+        assert_eq!(s.gross_minutes, 60);
+        assert_eq!(s.anomalies, vec![Anomaly::MissingStop]);
+        let lone = summarize_day(&[start(15, 8)], &RULE, t(23, 17), true);
+        assert_eq!((lone.gross_minutes, lone.net_minutes), (0, 0));
     }
 
     #[test]
