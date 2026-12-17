@@ -113,7 +113,7 @@ flash briefly on load.
   soft shadow. Disabled state with spinner while the location is read (max 10 s; it ends sooner when the reading is accurate to 100 m).
 - **Primary button**: full width on mobile, 48 px minimum height, brand colour.
 - **Secondary button**: outlined, same size.
-- **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op de vestiging).
+- **Status chip**: small pill with icon + word (Gekoppeld, Geen toestel, Gestart, Niet op de vestiging). In the day detail the zone chip names the site ("Op de vestiging · {vestiging}"), with the "Andere vestiging" chip next to it when that is not one of the person's own sites.
 - **Notice card**: icon + one or two sentences; used for messages and warnings.
 - **Day summary card**: rows Gestart / Gestopt / Pauze / Gewerkt.
 - **Modal** (staff screens): every form that edits one thing (a person, a day, a school, a group, a

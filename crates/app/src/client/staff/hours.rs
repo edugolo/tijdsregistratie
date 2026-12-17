@@ -23,7 +23,7 @@ use super::location_hint::LocationHint;
 use super::map::matches_query;
 use super::modal::{Modal, ModalSize};
 use super::people::Confirmable;
-use super::site_chip::SiteWithChip;
+use super::site_chip::{OtherSiteChip, SiteWithChip};
 use super::timing::{date_label, local_ms, time_label, today_date};
 use super::unsaved::{text_changed, use_unsaved, use_unsaved_guard};
 use crate::api::hours::{
@@ -920,12 +920,16 @@ fn kind_label(kind: EventKind) -> String {
     }
 }
 
-fn zone_chip(zone: ZoneStatus) -> (&'static str, IconKind, String) {
+/// An in-zone chip names the site where the event was recorded.
+fn zone_chip(zone: ZoneStatus, site_name: Option<&str>) -> (&'static str, IconKind, String) {
     match zone {
         ZoneStatus::InZone => (
             "st-chip-ok",
             IconKind::Check,
-            fl!(LANGUAGE_LOADER, "hours-zone-in"),
+            match site_name {
+                Some(site) => fl!(LANGUAGE_LOADER, "hours-zone-in-site", site = site),
+                None => fl!(LANGUAGE_LOADER, "hours-zone-in"),
+            },
         ),
         ZoneStatus::OutOfZone => (
             "st-chip-warn",
@@ -1159,7 +1163,7 @@ fn DayBody(
             ul { class: "st-events",
                 for event in day.events.iter() {
                     {
-                        let (tone, icon, label) = zone_chip(event.zone_status);
+                        let (tone, icon, label) = zone_chip(event.zone_status, event.site_name.as_deref());
                         rsx! {
                             li { key: "{event.id}", class: "st-event",
                                 span { class: "st-event-main",
@@ -1169,6 +1173,9 @@ fn DayBody(
                                 span { class: "st-chip {tone}",
                                     Icon { kind: icon, size: 14 }
                                     "{label}"
+                                }
+                                if event.other_site && event.zone_status == ZoneStatus::InZone {
+                                    OtherSiteChip {}
                                 }
                                 if let Some(note) = &event.note {
                                     FreeText {
